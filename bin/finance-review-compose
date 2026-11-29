@@ -60,6 +60,12 @@ async function main() {
     }
     packet.resolved_attention = (packet.attention || []).filter((a) => a.resolved);
     packet.attention = (packet.attention || []).filter((a) => !a.resolved);
+    // A spend increase the investigation settled (two different policies, a hotel
+    // booking, not one bill that went up) leaves the Recurring table's "Amount
+    // changes" too: the same row stated again there read as the price rise the
+    // flag had just said was not one (2026-11-29, caught by the memory read).
+    const settledChanges = new Set(packet.resolved_attention.filter((a) => a.ref?.kind === "price_change").map((a) => `${a.ref.name}|${a.ref.on}`));
+    if (settledChanges.size && packet.recurring?.price_changes) packet.recurring.price_changes = packet.recurring.price_changes.filter((c) => !settledChanges.has(`${c.name}|${c.on_fmt}`));
     packet.meta.resolved = { attention: Object.keys(notes).length, questions: Object.keys(r?.questions || {}).length };
   }
 

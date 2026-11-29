@@ -121,6 +121,47 @@ worked before anything is sent.
 3. **Otherwise, the one concrete action** for the attention item: the amount,
    from which account to which, the page in the hub. Not "look into it".
 
+### Step 2b — Read the report against memory (before the check, every run)
+
+The user (2026-11-29): *"this report needs a review process that checks it against
+memory and for any inconsistency."* The packet is built from the books and the
+bank, which know nothing of plans, decisions and what was said in chat; so a
+report once told the user to "relist" a unit that memory says is being
+renovated, listed a deposit as owed that memory says was returned in full, and
+guessed a charge was an item memory says was a different order. Nothing had read
+the report against memory. Now something must.
+
+For **every subject the report names** (each property, unit, tenant, project,
+vendor, trip and person in an alert, a table row, a question or a largest-charge
+line), look up what memory and chat say **now**, not what the packet implies:
+`recall "<subject>" --events`, then `wiki search` under every name the subject
+goes by (its unit number, a tenant's nickname, the project's name), then read the
+page's latest `## Updates`. A plan, a decision, an earlier answer, or a status
+dated after the books' last entry **overrides** the packet's reading of it.
+Write `/tmp/finance-review-memory.md`: one block per subject, heading = the
+subject, body = what memory says, with its page id and date (`nothing found` is a
+block, so a skipped subject is visible). Quote nothing health-related into it.
+
+Then, for each place memory and the packet disagree:
+- a status or plan the packet cannot see → resolve the flag with the real reading
+  (`resolved: true` plus `fixed`, or the true `action`); never write an action that
+  memory contradicts;
+- a fact memory holds that the records should hold → record it (`finance-facts txn`,
+  `finance-names`), so the next run's packet carries it;
+- a record that is behind (the hub has not filed a payment the bank shows) → say so
+  in plain words, with the one thing to file, and let the code count it (a recorded
+  `deposit_refund` fact settles an unattributed refund by amount and date,
+  `lib/finance-deposit-reconcile.js applyFiledRefunds`);
+- a figure or rule the code gets wrong → a code defect: fix it if it is yours to
+  fix (with a test), else put it in your final output for `--channel improvements`
+  **and do not send the wrong figure** (Step 3).
+
+**Never edit the packet JSON** (`/tmp/finance-review-packet.json`). Its only inputs
+are the code and the resolve file below; a hand-edited packet is a report nobody
+can re-derive (a run once replaced two open questions with its own paragraph, and
+that paragraph carried a guess stated as likely fact). Never state a guess: "most
+likely X" is not a finding.
+
 Rebuild (Step 0) so repaired items drop out, and write
 `/tmp/finance-review-resolve.json` against the REBUILT packet's ids:
 
@@ -143,11 +184,14 @@ node bin/finance-review-compose --packet /tmp/finance-review-packet.json \
   --resolve /tmp/finance-review-resolve.json --out /tmp/finance-review.html > /tmp/finance-review-compose.json
 # Bash tool timeout 600000: the independent read runs on Opus.
 node bin/finance-review-check --packet /tmp/finance-review-packet.json --html /tmp/finance-review.html \
-  --out /tmp/finance-review-check.json
+  --memory /tmp/finance-review-memory.md --out /tmp/finance-review-check.json
 ```
 
-`confirmed` is true when no high or medium finding remains and the
-independent read ran. Code checks: bank wording shown as a name, breakdowns
+`confirmed` is true when no high or medium finding remains, the independent read
+ran, **and it read the memory brief** (Step 2b): a run with no brief gets a high
+`no-memory-review` finding. The independent read sees the email and the brief,
+and reports a **`memory-conflict`** (high) wherever the email says or implies
+something the brief contradicts or overtakes. Code checks: bank wording shown as a name, breakdowns
 that do not add up, a deposit whose whereabouts are unknown, an "act on" item
 with no action, the same action twice, an email Gmail would clip. The
 independent read (Opus, on the Max session, no tools) reads the email as the
@@ -156,10 +200,20 @@ answerable from the records.
 
 For each finding: fix it the Step 2 way (a name, a fact, an action), rebuild
 (Step 0), compose and check again — up to 3 rounds. What only the user can
-settle becomes a question (Step 4). A code defect (`does-not-add-up`,
-`too-long`) cannot be fixed here: put it in your final output so it reaches
-`--channel improvements`, and send. The independent read `unavailable` twice:
-send on the code checks, and say so in your final output.
+settle becomes a question (Step 4).
+
+**A `high` finding is never sent** (an inconsistency, a memory conflict, a bank
+description, a figure that does not add up, no memory read): the last gate before
+Step 5 is `node bin/finance-review-gate verify --check /tmp/finance-review-check.json`
+(`--allow-unavailable` only after the independent read could not run twice), and
+exit 4 means **do not send**. A code defect that makes a figure wrong
+(`does-not-add-up`, an inconsistency between two parts of the email) cannot be
+sent with a caveat: put it in your final output for `--channel improvements`, and
+tell the user in the phone pointer what is held and why; the review goes out when
+it is right. Medium findings left after 3 rounds go in your final output. (The
+2026-11-29 review was sent with an unresolved high `inconsistent` finding, the
+deposit table disagreeing with its own total, because this section said to send;
+it is why the gate exists.)
 
 ## Step 4 — Ask before sending; the email waits for the answers
 
@@ -197,6 +251,7 @@ sends the HTML email, labels it `personal` + **star** + read, verifies it is in
 the INBOX, then sends the phone pointer and the push.
 
 ```bash
+node bin/finance-review-gate verify --check /tmp/finance-review-check.json || exit 4   # a high finding or no memory read: do not send
 C=/tmp/finance-review-compose.json
 SHARE=$(jq -r '.share_with // [] | join(",")' agent/local/config/finance-review.json 2>/dev/null)
 # An array, not ${SHARE:+--also-to "$SHARE"}: the Bash tool's shell is zsh, which

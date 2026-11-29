@@ -16,6 +16,17 @@
 //   finance-review-gate check --week <YYYY-MM-DD>
 //        exit 0 = send now; exit 3 = hold (questions open and the window open).
 //        Prints {decision, open, hold_until}.
+//   finance-review-gate verify --check /tmp/finance-review-check.json [--allow-unavailable]
+//        the last gate before the send (the user, 2026-11-29: "this report needs a
+//        review process that checks it against memory and for any
+//        inconsistency"). exit 0 = the check holds no high finding and its
+//        independent read, with a memory brief, ran; exit 4 = DO NOT SEND: a high
+//        finding remains (an inconsistency, a conflict with memory, a bank
+//        description, a figure that does not add up), no memory brief was read,
+//        or the independent read did not run. Prints {decision, reasons[]}.
+//        --allow-unavailable: the independent read could not run twice in a row;
+//        the code checks alone then decide (the old rule), memory not having been
+//        read is still said.
 //   finance-review-gate sent --week <YYYY-MM-DD>
 //        the email went out: the hold is closed.
 //   finance-review-gate sweep
@@ -85,6 +96,17 @@ async function main() {
     console.log(JSON.stringify({ decision: "hold", open, hold_until: s.hold_until }));
     return 3;
   }
+  if (cmd === "verify") {
+    let c;
+    try { c = JSON.parse(fs.readFileSync(arg("check"), "utf8")); } catch (e) { console.error(`finance-review-gate verify: --check unreadable (${e.message})`); return 2; }
+    const reasons = [];
+    const highs = (c.findings || []).filter((f) => f.severity === "high");
+    for (const f of highs) reasons.push(`high ${f.kind}: ${String(f.problem || "").slice(0, 160)}`);
+    if (c.independent_review !== "ran" && !process.argv.includes("--allow-unavailable")) reasons.push("the independent read did not run, so nothing was read against memory");
+    if (!c.memory_reviewed && !highs.some((f) => f.kind === "no-memory-review")) reasons.push("no memory brief was read");
+    console.log(JSON.stringify({ decision: reasons.length ? "blocked" : "send", reasons, medium_left: (c.findings || []).filter((f) => f.severity === "medium").length }));
+    return reasons.length ? 4 : 0;
+  }
   if (cmd === "sent") {
     const s = read();
     if (s && (!week || s.week === week)) { s.sent_at = new Date().toISOString(); write(s); log(`sent ${s.week}`); }
@@ -103,7 +125,7 @@ async function main() {
     log(`sweep: trigger exit ${r.status} ${String(r.stderr || "").slice(0, 200)}`);
     return 0;
   }
-  console.error("usage: finance-review-gate hold --week D [--hours N] | check --week D | sent --week D | sweep");
+  console.error("usage: finance-review-gate hold --week D [--hours N] | check --week D | verify --check F [--allow-unavailable] | sent --week D | sweep");
   return 2;
 }
 
