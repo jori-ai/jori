@@ -358,3 +358,16 @@ test("nextDecision skips a recently held card and offers it again after 3 days",
   const old = [{ ...held[0], held_at: new Date(now - 4 * 86400e3).toISOString() }];
   assert.equal(dq.nextDecision({ lane: { asked: [], held: old }, now }).decision.ref, "cost:q-urgent");
 });
+
+test("two speak-gate holds on one ref prefix pause that prefix for 7 days (hum-i-20261129-01)", () => {
+  const now = Date.now();
+  const iso = (d) => new Date(now - d * 86400e3).toISOString();
+  const items = [{ ref: "imp:c", source: "improvement", question: "q" }];
+  const lane = { asked: [], held: [
+    { ref: "imp:a", held_at: iso(1), by: "speak-gate" },
+    { ref: "imp:b", held_at: iso(2), by: "speak-gate" },
+  ] };
+  assert.equal(dq.nextDecision({ items, lane, now }).decision, null);
+  const one = { asked: [], held: [{ ref: "imp:a", held_at: iso(1), by: "speak-gate" }] };
+  assert.equal(dq.nextDecision({ items, lane: one, now }).decision?.ref, "imp:c");
+});
