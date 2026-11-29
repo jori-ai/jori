@@ -1129,6 +1129,11 @@ struct ContentView: View {
             }
             #endif
             .defaultScrollAnchor(.bottom)
+            // Keep the latest message pinned when the stream's height changes
+            // under the viewport, and pull it back if it ever lands on empty
+            // space (Claudette and Alex opened blank, 2026-11-28).
+            .modifier(BottomPinned(messageCount: viewModel.messages.count,
+                                   onBlank: { scrollToBottomTick &+= 1 }))
             .modifier(ScrolledUpReader(isScrolledUp: $isScrolledUp))
             .onChange(of: isScrolledUp) { _, up in
                 if !up { unseenCount = 0 }
@@ -1979,6 +1984,44 @@ private struct WindowReader: NSViewRepresentable {
 
 /// Reports whether the conversation is scrolled away from its newest message.
 /// Needs the scroll-geometry API (iOS 18 / macOS 15); a no-op before that.
+/// The two halves of keeping a long conversation on its latest message.
+///
+/// `defaultScrollAnchor(.bottom)` only places the first offset. When the
+/// stream's height changes afterwards (the server's page merged into the
+/// cached one, a quoted parent resolved, a bubble measured taller than the
+/// LazyVStack estimated), the offset stayed where it was and the viewport
+/// could end up past the end of the content: a conversation that opened as a
+/// blank screen with only the header and the composer, no bubbles and no
+/// "Load earlier" button. On 2026-11-28 that hit Claudette and Alex, the
+/// only two conversations long enough to have a hidden older page.
+///
+/// - `.sizeChanges` anchored to the bottom keeps the latest message in place
+///   as the content grows or shrinks.
+/// - If the visible rect still ends up entirely outside the content while
+///   there are messages, `onBlank` asks for the same deferred scroll to the
+///   latest message a rotation uses.
+private struct BottomPinned: ViewModifier {
+    let messageCount: Int
+    let onBlank: () -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, macOS 15.0, *) {
+            content
+                .defaultScrollAnchor(.bottom, for: .sizeChanges)
+                .onScrollGeometryChange(for: Bool.self) { geo in
+                    let height = geo.contentSize.height
+                    guard height > 0 else { return false }
+                    // Past the end, or (pulled) entirely above the start.
+                    return geo.visibleRect.minY > height - 24 || geo.visibleRect.maxY < 24
+                } action: { _, blank in
+                    if blank && messageCount > 0 { onBlank() }
+                }
+        } else {
+            content
+        }
+    }
+}
+
 private struct ScrolledUpReader: ViewModifier {
     @Binding var isScrolledUp: Bool
 
