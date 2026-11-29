@@ -23,7 +23,7 @@
 //   watch-catalog-enrich [--max 1000] [--refresh-days 120] [--omdb-max 700] [--omdb-days 60]
 // Daily 09:40 via cron-run (--max 1000); idempotent. Playbook: agent/ops-agent/jobs/watch-catalog-enrich.md
 
-import { rest, hasTmdb, omdbRecord } from "../lib/watch-db.mjs";
+import { rest, hasTmdb, omdbRecord, catalogLinkPatches } from "../lib/watch-db.mjs";
 
 const arg = (n, d) => { const i = process.argv.indexOf(`--${n}`); return i >= 0 ? parseInt(process.argv[i + 1], 10) : d; };
 const MAX = arg("max", 1000);
@@ -58,7 +58,7 @@ async function allRows(q) {
   const out = [];
   for (let off = 0; ; off += 1000) { const p = await rest(`${q}&order=id&limit=1000&offset=${off}`); out.push(...p); if (p.length < 1000) return out; }
 }
-const catRows = await allRows("watch_catalog?select=kind,tmdb_id");
+const catRows = await allRows("watch_catalog?select=id,kind,tmdb_id,title_id,seen,not_for_us");
 const inCat = new Set(catRows.map((r) => `${r.kind}:${r.tmdb_id}`));
 const missing = titles.filter((t) => !inCat.has(`${t.kind === "show" ? "show" : "movie"}:${t.tmdb_id}`));
 if (missing.length) {
@@ -71,6 +71,12 @@ if (missing.length) {
   })) });
 }
 console.log(`synced ${missing.length} list titles into the catalog`);
+// A film the movie database already held when it joined the list was skipped above (the insert
+// ignores duplicates) and stayed unlinked, so "also new this week" and the batches offered
+// films already watched. Link those rows now.
+const links = catalogLinkPatches(titles, catRows);
+for (const { id, patch } of links) await rest(`watch_catalog?id=eq.${id}`, { method: "PATCH", prefer: "return=minimal", body: patch });
+console.log(`linked ${links.length} existing catalog rows to their list titles`);
 
 const genreMap = new Map((await tmdb("genre/movie/list"))?.genres?.map((g) => [g.id, g.name]) || []);
 const stale = new Date(Date.now() - REFRESH_DAYS * 86400000).toISOString();

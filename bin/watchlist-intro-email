@@ -62,10 +62,14 @@ async function catalogRows(tmdbIds) {
   return new Map(rows.map((r) => [r.tmdb_id, r]));
 }
 /** New in theaters or on digital in the last 7 days, not on the list, model ≥ NEW_MIN_P. */
-async function newThisWeek() {
+async function newThisWeek(listTitles) {
   const since = new Date(Date.now() - 7 * 86400000).toISOString().slice(0, 10);
-  const rows = await rest(`watch_catalog?select=tmdb_id,imdb_id,title,year,poster_path,overview,genres,model_p,imdb_rating,in_theaters,providers,theatrical_date,digital_date&kind=eq.movie&title_id=is.null&not_for_us=eq.false&model_p=gte.${NEW_MIN_P}&and=(or(seen.is.null,seen.eq.false),or(digital_date.gte.${since},theatrical_date.gte.${since}))&order=model_p.desc&limit=${NEW_MAX}`);
-  return rows;
+  // Over-fetch, then drop anything already on the list by TMDB id: the catalog's title_id link can
+  // lag (a film the movie database held before it joined the list stayed unlinked until the
+  // nightly sync linked it), and a film they already watched was recommended as new (2026-11-29).
+  const onList = new Set(listTitles.filter((t) => t.kind !== "show" && t.tmdb_id != null).map((t) => t.tmdb_id));
+  const rows = await rest(`watch_catalog?select=tmdb_id,imdb_id,title,year,poster_path,overview,genres,model_p,imdb_rating,in_theaters,providers,theatrical_date,digital_date&kind=eq.movie&title_id=is.null&not_for_us=eq.false&model_p=gte.${NEW_MIN_P}&and=(or(seen.is.null,seen.eq.false),or(digital_date.gte.${since},theatrical_date.gte.${since}))&order=model_p.desc&limit=${NEW_MAX + 20}`);
+  return rows.filter((r) => !onList.has(r.tmdb_id)).slice(0, NEW_MAX);
 }
 const RESEND = (() => { const i = process.argv.indexOf("--resend-days"); return i >= 0 ? parseInt(process.argv[i + 1], 10) : 0; })();
 const pendingFor = (titles) => selectPending(RESEND ? titles.map((t) => ({ ...t, intro_emailed_at: null })) : titles, RESEND ? { lookbackDays: RESEND } : {})
@@ -75,7 +79,8 @@ const HOME = os.homedir();
 const log = (m) => console.log(`${new Date().toISOString()} ${m}`);
 
 if (CHECK) {
-  const n = pendingFor((await loadAll()).titles).length + (MOVIES ? (await newThisWeek()).length : 0);
+  const checkData = await loadAll();
+  const n = pendingFor(checkData.titles).length + (MOVIES ? (await newThisWeek(checkData.titles)).length : 0);
   console.log(`${n} pending`);
   process.exit(n ? 0 : 3);
 }
@@ -183,7 +188,7 @@ let pending = pendingFor(data.titles);
 const cat = MOVIES ? await catalogRows(pending.map((t) => t.tmdb_id).filter(Boolean)) : new Map();
 // Best predicted first (movies; shows keep newest-first).
 if (MOVIES) pending = [...pending].sort((a, b) => (cat.get(b.tmdb_id)?.model_p ?? 0) - (cat.get(a.tmdb_id)?.model_p ?? 0));
-const fresh = MOVIES ? await Promise.all((await newThisWeek()).map(freshFacts)) : [];
+const fresh = MOVIES ? await Promise.all((await newThisWeek(data.titles)).map(freshFacts)) : [];
 if (!pending.length && !fresh.length) { log("nothing new"); process.exit(0); }
 const batch = pending.slice(0, MAX_PER_EMAIL);
 log(`${pending.length} pending; introducing ${batch.length}: ${batch.map((t) => t.name).join(", ")}`);
