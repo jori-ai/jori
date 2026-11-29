@@ -998,23 +998,23 @@ struct ContentView: View {
 
     @ViewBuilder
     private var messagesList: some View {
-        // LazyVStack on iOS avoids a scene-update watchdog kill on fast scroll
-        // (Markdown rendering hundreds of bubbles eagerly pegs the main thread).
-        // But LazyVStack breaks `defaultScrollAnchor(.bottom)` and `scrollTo` on
-        // macOS — off-screen items aren't realized, so the view lands at the
-        // top and the latest messages appear to be missing. macOS doesn't have
-        // the same watchdog, so a plain VStack is safe there.
-        #if os(macOS)
+        // A plain VStack on every platform. The drawn window is capped at
+        // `renderLimit` (60 bubbles, more only when the user asks for earlier
+        // ones), so eager layout stays bounded. The iPhone used a LazyVStack,
+        // and with a long conversation (more bubbles than fit, plus a hidden
+        // older page) it opened as a blank screen on 2026-11-28: header and
+        // composer, no bubbles, no "Load earlier" button, while the Mac's
+        // VStack showed the same conversation fine. LazyVStack also breaks
+        // `defaultScrollAnchor(.bottom)` and `scrollTo` (off-screen rows
+        // aren't realized), which every fix below kept working around.
         VStack(spacing: 2) { messagesListContent }
+            #if os(macOS)
             .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, 12)
-        #else
-        LazyVStack(spacing: 2) { messagesListContent }
+            #else
             .padding(.horizontal, 12)
+            #endif
             .padding(.top, 8)
             .padding(.bottom, 12)
-        #endif
     }
 
     @ViewBuilder
