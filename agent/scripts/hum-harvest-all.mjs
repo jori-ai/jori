@@ -38,6 +38,7 @@ import { recallForCandidates } from "./hum-wiki-recall.mjs";
 import { loadTimeline, checkClaims } from "../../lib/claim-facts.mjs";
 import { buildIntent } from "../../lib/hum-intent.mjs";
 import { preRankFilter } from "../../lib/hum-vetoes.mjs";
+import { withKernelLanes } from "../../lib/hum-kernel-lanes.mjs";
 import { orderQuestionsFirst, questionBacklog, pacingScale, questionSlotBusy } from "../../lib/question-pacing.mjs";
 import { splitCandidates, SPLIT_TOPIC } from "../../lib/coherence-check.mjs";
 import { createRequire } from "node:module";
@@ -55,7 +56,7 @@ const HUM_LANES = localConfig("hum-lanes", {
   ],
   operational: [
     "watchdog", "secret_failures", "tasks", "calendar", "email_followups", "travel",
-    "watchlist-approval",
+    "watchlist-approval", "messages_unanswered",
   ],
 });
 
@@ -177,7 +178,7 @@ function runHarvester(topic, scriptPath, situationJson, timeoutMs, { preview = f
 }
 
 async function main() {
-  const registry = readJson(REGISTRY, { topics: [] });
+  const registry = withKernelLanes(readJson(REGISTRY, { topics: [] }));
   const state = readJson(STATE, {});
   const args = new Set(process.argv.slice(2));
   const forceAll = args.has("--force");

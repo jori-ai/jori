@@ -9,6 +9,7 @@ import { createClient } from "@supabase/supabase-js";
 import { sendApnsPush, sendClearPush } from "../../lib/apns-push.mjs";
 import { writeFileAtomic } from "../../lib/atomic-write.js";
 import { autoRecallBlock, useWarmJudge } from "../../lib/auto-recall.mjs";
+import { liveMessagesTurn } from "../../lib/live-messages.mjs";
 import { WarmClaude } from "../../lib/warm-claude.mjs";
 import { cardReplyHint } from "../../lib/card-reply-hint.mjs";
 import { spoolEvent } from "../../lib/hum-events.mjs";
@@ -1088,7 +1089,12 @@ async function handleIncomingMessage(row) {
     // The conversation the user wrote in, so a job started for this request can
     // answer there (`jori tasks run … --reply-to <id>`, lib/reply-to.cjs).
     const conversationLine = row.conversation_id ? `\n[Conversation: ${row.conversation_id}]` : "";
-    const builtContent = `${recallBlock}${convoBlock}${replyBlock}${humBlock}${improvementBlock}${foundBlock}${answerBlock}New message from ${OWNER}:\n\n${text}\n\n[Current time: ${localTimeStr} ${tzAbbr}]${locationLine}${shareLine}${conversationLine}`;
+    // Every iMessage / WhatsApp / Slack message since the agent's last turn
+    // (lib/live-messages.mjs): plain file reads, fail-soft to "". Its state
+    // advances only once this turn has been handed over (live.commit below).
+    const live = liveMessagesTurn({ tz: tz !== "unknown" ? tz : null, ownerLabel: OWNER_LABEL });
+    profLog(msgId, "t1c_live_messages", `live=${live.block ? "yes" : "no"}`);
+    const builtContent = `${recallBlock}${live.block}${convoBlock}${replyBlock}${humBlock}${improvementBlock}${foundBlock}${answerBlock}New message from ${OWNER}:\n\n${text}\n\n[Current time: ${localTimeStr} ${tzAbbr}]${locationLine}${shareLine}${conversationLine}`;
     const DISPATCH_URL = process.env.JORI_DISPATCH_URL;
 
     if (DISPATCH_URL) {
@@ -1103,6 +1109,7 @@ async function handleIncomingMessage(row) {
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         profLog(msgId, "t2_notified", "via HTTP dispatch");
         advanceCursor(row.created_at);
+        live.commit();
       } catch (httpErr) {
         console.error(`[phone-channel] HTTP dispatch failed (${httpErr.message}), falling back to MCP notification`);
         await mcp.notification({
@@ -1111,6 +1118,7 @@ async function handleIncomingMessage(row) {
         });
         profLog(msgId, "t2_notified", "via MCP fallback");
         advanceCursor(row.created_at);
+        live.commit();
       }
     } else {
       // Legacy mode: MCP channel notification (interactive Claude only).
@@ -1123,6 +1131,7 @@ async function handleIncomingMessage(row) {
       });
       profLog(msgId, "t2_notified");
       advanceCursor(row.created_at);
+      live.commit();
     }
   } catch (err) {
     // Do NOT advance lastSeenAt — sweep will retry this message.
