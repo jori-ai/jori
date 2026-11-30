@@ -17,16 +17,17 @@ function reader(files) {
   return (file) => files[path.basename(file)] || [];
 }
 
-test("only important/urgent rows between 45 min and 36 h; urgent past 24 h is message-followup's", () => {
+test("only important/urgent rows between 30 min and 36 h; urgent past 24 h is message-followup's", () => {
   const rows = waitingRows([
     judged({ message_id: "a" }),
     judged({ message_id: "b", level: "normal" }),
-    judged({ message_id: "c", sent_at: iso(NOW - 10 * 60e3) }),
+    judged({ message_id: "c", sent_at: iso(NOW - 25 * 60e3) }),
+    judged({ message_id: "g", sent_at: iso(NOW - 35 * 60e3) }),
     judged({ message_id: "d", sent_at: iso(NOW - 40 * H) }),
     judged({ message_id: "e", level: "urgent", sent_at: iso(NOW - 25 * H) }),
     judged({ message_id: "f", level: "urgent", sent_at: iso(NOW - 2 * H) }),
   ], NOW);
-  assert.deepEqual(rows.map((r) => r.message_id).sort(), ["a", "f"]);
+  assert.deepEqual(rows.map((r) => r.message_id).sort(), ["a", "f", "g"]);
 });
 
 test("a message the user answered in that chat is not offered", () => {
