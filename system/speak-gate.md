@@ -13,7 +13,7 @@ The user, 2026-11-10: proactive messages reached them without a real review. The
 ONE gate every message to the user passes, whatever its route (app, push, email to the user). Four questions:
 
 1. **True & current**: every claim holds against the sources right now, and the message is still relevant. A claim that something MATCHES (a listing fits a watch, a charge is a known payee) needs the match itself checked.
-2. **Self-resolve**: could the assistant answer it itself, or close the item without asking? If so, `resolve` with the answer found. If asking is right but the question is the wrong one, `rewrite`.
+2. **Self-resolve**: could the assistant answer it itself, or close the item without asking? If so, `resolve` with the answer found. If asking is right but the question is the wrong one, `rewrite`. **An inference is not an answer (2026-11-30):** a question that asks the user to confirm or name what the records only guess (a stop's guessed name, a proximity match, anything the source calls a guess) is sent, because the guess is what it checks; the gate resolves only from the user's own words, a record they confirmed or a hard source for that very time and place, and an answer found for another day or window never settles this one. (A location question about an unconfirmed stop was held as "already identified" from the resolver's own guess, and the user asked why nobody asked.)
 3. **Phrasing**: one point; a question is one decision with choices and a recommendation; short, plain, no internal jargon, no hedging.
 4. **Value**: new to the user, actionable or genuinely interesting, timely. The user's standing rules override the gate's sense of value.
 

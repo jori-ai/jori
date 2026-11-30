@@ -471,3 +471,40 @@ test("the rewrite check's prompt names an identity as a claim that needs an addr
   assert.match(p, /who a person is \(a full name, a company, a relationship\)/);
   assert.match(p, /never by a first name that happens to match/);
 });
+
+// ─── An inference is not an answer ─────────────────────────────────────────
+// A question asking the owner to confirm something the records only GUESS must reach the
+// owner. The self-resolve step read a stop's guessed name as the answer, held the question
+// as already answered, and the owner then asked why nobody asked.
+
+function proactivePrompt(kind) {
+  const { bin, seen } = fakeClaude();
+  const r = spawnSync(process.execPath, [path.join(ROOT, "bin", "speak-gate.mjs")], {
+    input: JSON.stringify({ message: "Around 11 you stopped for about 25 minutes on Example Ave. Was that the grocery store?", kind, as_of: "2026-11-01T12:00:00Z" }),
+    encoding: "utf8", timeout: 120000,
+    env: { ...process.env, SPEAK_GATE_NO_LOG: "1", SPEAK_GATE_NO_LESSONS: "1", SUPABASE_SERVICE_ROLE_KEY: "", SUPABASE_ANON_KEY: "", SPEAK_GATE_CLAUDE_BIN: bin },
+  });
+  assert.equal(JSON.parse(r.stdout.trim().split("\n").pop()).verdict, "send");
+  return readFileSync(seen, "utf8");
+}
+
+test("a proactive question about a guess is to be sent, not resolved from the guess", () => {
+  const p = proactivePrompt("proactive");
+  for (const part of [
+    "AN INFERENCE IS NOT AN ANSWER",
+    "that guess is exactly what the question checks",
+    "or a hard source for that very time and place",
+    "another day or another window is not an answer for this one",
+  ]) assert.ok(p.includes(part), `the judge's prompt carries: ${part}`);
+});
+
+test("a reply's prompt does not carry the self-resolve step", () => {
+  assert.ok(!proactivePrompt("reply").includes("AN INFERENCE IS NOT AN ANSWER"));
+});
+
+test("an answer the gate found earlier settles the same day's question only", () => {
+  // The found-answers block prints only when there are some, so pin the label at its source.
+  const src = readFileSync(path.join(ROOT, "bin", "speak-gate.mjs"), "utf8");
+  assert.ok(src.includes("the same question about the same day or window again is a re-ask"));
+  assert.ok(src.includes("the same place or topic on another day is a new question"));
+});
