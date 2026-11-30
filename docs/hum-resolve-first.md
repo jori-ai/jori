@@ -103,6 +103,10 @@ A `covered` drop is handled like any drop (exit **12**), and a `covered` caveat 
 
 `silent_root_cause: "resolved_first"` covers exit 12 in the tick trace (`jobs/hum.md`, `lib/hum-tick-core.mjs`), and `hum-explore` treats it as a structural silence.
 
+## Where-were-you questions: the location store decides (2026-11-30)
+
+For a question about a stop (lane `location_context` with a stop id in its context: `supporting_data.visit_id` or our own `location_ask:<id>` key), a verdict that would not ask (drop, or an FYI instead of the question) stands only when code finds the stop already named in the location store (`lib/location-stop-named.mjs`: the asked row `user-confirmed`/`named`, a named row or confirmed-stops entry within 60 m covering at least half of the stop's window, or a confirmed-stops entry saved for this ask). The location rule and the stop-window rule are always in the prompt, even where an installation replaces `rule_resolved` with its own wording. Otherwise the question is sent as written; if the model found a place NAMED in the records (`place_named` in its reply), the question carries one line offering it as a guess. Nothing is remembered as settled when the guard overrides (`location_guard.overrode` in the log). The cause: two questions about one stop were dropped on Nov 29 from an errand that named no place (the drop-off emails' time even fell inside the next stop), and a dropped question writes nothing back. The prompt now also says a time on mail or a receipt places something only inside that stop's own window. A store that cannot be read means "not named": the question goes out.
+
 ## Not re-asking
 
 Settled answers go to `data/hum-resolve-first.jsonl` (`lib/hum-resolve-first-store.mjs`):
@@ -141,5 +145,5 @@ Most questions the gate had to catch came from the dream (`jobs/dream.md` Step 5
 ## Not done here
 
 - The rule files are outside what the self-improvement pipeline may edit, so these need a human edit: a one-line pointer to this gate in `agent/CLAUDE.md` § Outbound Precheck; a pointer to `jobs/hum-operations.md` § Step 0c (`hum-resolve-first forget`) in `chat-agent/CLAUDE.md` § Hum Inbound Handling; and a line in `docs/agent-effort-policy.md` recording this per-send Opus call (its "never burn Opus on a frequent job" guidance predates it; the user asked for the best model here, ~10–20 calls a day, plus since 2026-11-10 a second reading for each question the first could not settle, a handful a day). The policy itself lives in `jobs/hum.md`, `jobs/hum-operations.md`, this doc and `system/architecture.md`.
-- A resolved location ask is dropped from the live queue, but the answer is not written to the location record, so the daily summary's Corrections block can still list the stop.
+- A resolved location ask is dropped from the live queue only when the location store already names the stop (see § Where-were-you questions); the gate itself still writes nothing to the location record.
 - Non-hum proactive senders (`location-ambient`, digests, watcher pings) are not gated. Neither are questions sent outside hum (the finance review's own questions, invite and purchase asks, a job asking how to classify an email): those jobs wait on the reply and some carry reply-recognition text a rewrite would break, so gating them is a separate decision. The same gate could serve them by giving their sends a `hum:`-style intent, but that is a separate decision.

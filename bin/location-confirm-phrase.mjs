@@ -95,7 +95,7 @@ async function main() {
     "Plain text, no markdown, no emoji, ≤240 chars.";
   const user =
     `Local time: ${localTime}. The user has been here about ${Math.round(ask.duration_min)} minutes.\n` +
-    `Best guess: ${lead.name}${ty(lead)}\n` +
+    `Best guess: ${lead.name}${ty(lead)}${lead.history ? ` (a place the user has confirmed before: ${lead.history.times === 1 ? "once" : `${lead.history.times} times`}${lead.history.last_date ? `, last on ${lead.history.last_date}` : ""}; say so)` : ""}\n` +
     (alts.length ? `Other options: ${alts.map(c => c.name + ty(c)).join("; ")}\n` : "") +
     "";
 

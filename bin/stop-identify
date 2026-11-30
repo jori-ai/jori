@@ -470,6 +470,10 @@ CONFIDENCE = {
     "singular":        0.82,  # the only venue at all within 30m
     "lodging-night":   0.75,  # a night on the booked dates; nothing yet places the booking
     "lodging-inferred": 0.70,  # long stays say the user sleeps here; nothing says what it IS
+    # The user's own confirmed place, recognised by geometry at a footprint's
+    # reach (lib/stop_candidates.py) — wider than `recurring`'s 25 m, so it is
+    # asked as one tap with the place as the default, never skipped.
+    "known-place":     0.78,
 }
 
 
@@ -937,16 +941,47 @@ def classify(visit, key, saved, tz=None, prev=None):
             return _resolve(out, stay["name"], "lodging-night", stay["reason"])
 
     # 4. Density — one plausible venue, or a tie that only a tap can break.
+    # One list for every asker (lib/stop_candidates.py): Google within 30 m,
+    # OSM places by their own size ALWAYS (a supermarket's car park is not
+    # within 30 m of its pin, and one Google hit in the plaza used to hide it),
+    # and the user's own confirmed places within a footprint's reach, with how
+    # often and when they confirmed each.
     try:
         from places_nearby import nearby
-        cands = nearby(lat, lon, radius=int(ASK_RADIUS_M), max_results=20)
+        google = nearby(lat, lon, radius=int(ASK_RADIUS_M), max_results=20)
     except Exception:
-        cands = []
-    if not cands:
-        cands = _osm_fallback_candidates(lat, lon, ASK_RADIUS_M)
+        google = []
+    unified = _unified_candidates(lat, lon, google)
+    if unified is not None:
+        cands = unified["candidates"]
+    else:
+        cands = google or _osm_fallback_candidates(lat, lon, ASK_RADIUS_M)
     plausible = [c for c in cands
                  if not ((set(c.get("types") or []) | {c.get("primary_type") or ""})
                          & (DEMOTED_TYPES | ADDRESS_TYPES))]
+    known = [c for c in plausible if c.get("source") == "confirmed_history"]
+    others = [c for c in plausible if c.get("source") != "confirmed_history"]
+    recog = (unified or {}).get("recognised")
+    if known:
+        out["known_places"] = [{"name": c["name"], **(c.get("history") or {})} for c in known]
+    # The user's own place, recognised by geometry (one known place in range,
+    # and this stop is at it for a place of its size). Confirmed with one tap,
+    # never named silently: a wider ring is a guess until the user says so.
+    # Another venue right at the stop (within 30 m) means the guess is not
+    # decisive, so it leads the list with no default instead.
+    if recog and not unified.get("ambiguous"):
+        at_door = [c for c in others if c["distance_m"] <= ASK_RADIUS_M]
+        how = ("within %.0fm of the user's own confirmation" % recog["known"]["distance_m"]
+               if recog["how"] == "near_confirmation" else
+               "confirmed inside %s's outline (%s), and this stop is within its reach"
+               % (recog["place"]["name"], recog["place"].get("kind") or "?"))
+        if not at_door:
+            r = _resolve(out, recog["name"], "known-place",
+                         f"the user's own place again: {how}; {history_label(recog['known'])}")
+            if r.get("options"):
+                r["options"][0]["sublabel"] = history_label(recog["known"])
+            return r
+        out["recognised_known_place"] = recog["name"]
     # A destination prior, because distance and review count alone default a
     # 23-minute morning coffee to a laundry (22m) over a coffee shop (20m). Somewhere you SPEND 15+ minutes is
     # overwhelmingly somewhere that serves you something or sells you something,
@@ -961,8 +996,10 @@ def classify(visit, key, saved, tz=None, prev=None):
         if t & SERVICE_TYPES:
             return 2
         return 1
-    plausible.sort(key=lambda c: (prior(c), round(c["distance_m"] / 20),
-                                  -(c.get("reviews") or 0)))
+    others.sort(key=lambda c: (prior(c), round(c["distance_m"] / 20),
+                               -(c.get("reviews") or 0)))
+    # The user's own places lead the list, nearest first; then the rest.
+    plausible = known + others
     out["n_candidates"] = len(plausible)
     if not plausible:
         # `options`, not `choices` — `segment-ask` (the only consumer) skips
@@ -982,7 +1019,10 @@ def classify(visit, key, saved, tz=None, prev=None):
                        "sublabel": "no nearby venue found"}],
                    default_id="__lodging__" if stay else None)
         return out
-    if len(plausible) == 1:
+    # Singular stays what it always was: the only venue at all, within 30 m.
+    # A known place further out, or a large place's car park, is offered, never
+    # named silently on its own.
+    if len(plausible) == 1 and not known and plausible[0]["distance_m"] <= ASK_RADIUS_M:
         c = plausible[0]
         return _resolve(out, c["name"], "singular",
                         f"the only venue within {ASK_RADIUS_M:.0f}m ({c['distance_m']:.0f}m)")
@@ -993,12 +1033,15 @@ def classify(visit, key, saved, tz=None, prev=None):
     stay = lodging()
     opts = ([_lodging_choice(stay)] if stay else []) + [
         {"id": c.get("place_id") or c["name"], "label": c["name"],
-         "sublabel": f"{round(c['distance_m'])}m · {c.get('type_display') or c.get('primary_type') or ''}".strip(" ·"),
+         "sublabel": c.get("sublabel") or f"{round(c['distance_m'])}m · {c.get('type_display') or c.get('primary_type') or ''}".strip(" ·"),
          "distance_m": round(c["distance_m"])}
         for c in plausible[:MAX_CHOICES - (1 if stay else 0)]]
     opts.append({"id": "__other__", "label": "Somewhere else", "value": OTHER_VALUE,
                  "sublabel": "type it instead"})
-    decisive = not stay and (len(plausible) == 1 or (
+    # A known place leading the list is never a default here: the ones that
+    # earn one were confirmed above, and two different ones in range is the
+    # dense-street case, where only the user can say which.
+    decisive = not stay and not known and (len(plausible) == 1 or (
         prior(plausible[0]) < prior(plausible[1])
         or plausible[1]["distance_m"] - plausible[0]["distance_m"] >= 10))
     # One tap for "this wasn't a stop at all" — a walk past a café is
@@ -1015,8 +1058,37 @@ def classify(visit, key, saved, tz=None, prev=None):
                # default: see the note by DESTINATION_TYPES.
                default_id=opts[0]["id"] if decisive else None,
                reason=f"{len(plausible)} plausible venues within {ASK_RADIUS_M:.0f}m — distance cannot separate them"
+                      + (f"; the user's own place(s) first: {', '.join(c['name'] for c in known)}" if known else "")
                       + (f"; and the booking: {stay['reason']}" if stay else ""))
     return out
+
+
+def _unified_candidates(lat, lon, google):
+    """lib/stop_candidates.py over Google's rows, OSM within a footprint's
+    reach and the confirmed-stops history. None when it cannot run (then the
+    old Google-else-OSM list is used)."""
+    try:
+        import stop_candidates
+        osm = _osm_nearby(lat, lon, int(stop_candidates.FOOTPRINT_RADIUS_M + 30))
+        return stop_candidates.stop_candidates(
+            lat, lon, google=google, osm=osm,
+            entries=stop_candidates.load_confirmed(before=os.environ.get("JORI_CONFIRMED_BEFORE")))
+    except Exception as e:
+        print(f"[stop-identify] unified candidates failed: {e}", file=sys.stderr)
+        return None
+
+
+def _osm_nearby(lat, lon, radius):
+    try:
+        import osm_places
+        return osm_places.nearby(lat, lon, radius=radius)
+    except Exception:
+        return []
+
+
+def history_label(k):
+    import stop_candidates
+    return stop_candidates.history_label(k)
 
 
 def main():
