@@ -213,3 +213,25 @@ test("a stop under ten minutes, or a window under ten minutes, stays covered", a
 test("kill switch: JORI_PENDING_ENRICH_HIDDEN=0 restores the old coverage test", async () => {
   assert.deepEqual(await pendingIds([hiddenStop()], { env: { JORI_PENDING_ENRICH_HIDDEN: "0" } }), []);
 });
+
+test("the hidden stop a queued question stands for is named on the question, so it can be shown", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "pending-enrich-hidden-ids-"));
+  fs.mkdirSync(path.join(home, "data"), { recursive: true });
+  fs.writeFileSync(path.join(home, "data/location-pending-enrich.json"), JSON.stringify({ pending: [HIDDEN_ROW] }));
+  const script = `const { loadUnaskedPendingEnrich } = require(${JSON.stringify(path.join(ROOT, "lib/resolve-day.js"))})._internal;
+    console.log(JSON.stringify(loadUnaskedPendingEnrich("2099-03-08", ${JSON.stringify([hiddenStop(), hiddenStop({ id: "s-9", start_ts_ms: T("20:00:00"), end_ts_ms: T("21:00:00") })])}, false, [], new Set())));`;
+  const r = spawnSync(process.execPath, ["-e", script], { env: { ...process.env, JORI_HOME: home }, encoding: "utf8" });
+  fs.rmSync(home, { recursive: true, force: true });
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout.trim().split("\n").pop());
+  assert.deepEqual(out.map(u => u.hidden_stop_ids), [["s-2"]], "only the stop over the question's window");
+});
+
+test("a hidden dwell a queued question is open about is drawn; without the question it stays hidden", () => {
+  const { _internal } = require(path.join(ROOT, "lib/daily-summary-render.js"));
+  assert.equal(_internal.isMainStop(hiddenStop()), false, "under the half-hour bar, name not settled");
+  assert.equal(_internal.isMainStop(hiddenStop({ open_question_dwell: "pending-enrich-x" })), true);
+});
