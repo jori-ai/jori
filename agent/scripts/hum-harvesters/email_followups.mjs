@@ -6,7 +6,7 @@ import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
 import { readStdinJson, emit, emitNull, stampRun, PREVIEW } from "./_common.mjs";
-import { pickTopOpenP1, followupUrgency } from "../../../lib/p1-followups.mjs";
+import { pickTopOpenP1, followupUrgency, normaliseAsked, askedOut, recordAsk } from "../../../lib/p1-followups.mjs";
 
 const require = createRequire(import.meta.url);
 const { getAccessToken, fetchWithRetry, describeError } = require("../../../lib/google-auth.js");
@@ -19,7 +19,7 @@ const STALE_DAYS = 7;
 const ASKED_FILE = installTools("data/hum-email-followups-stale-asked.json");
 
 function readAsked() {
-  try { return JSON.parse(fs.readFileSync(ASKED_FILE, "utf8")) || {}; } catch { return {}; }
+  try { return normaliseAsked(JSON.parse(fs.readFileSync(ASKED_FILE, "utf8"))); } catch { return {}; }
 }
 
 async function gmail(endpoint, token) {
@@ -41,10 +41,11 @@ try {
     threads.push(await gmail(`/threads/${t.id}?format=metadata&metadataHeaders=Subject&metadataHeaders=From`, token));
   }
   const { open: allOpen } = pickTopOpenP1(threads, p1.id);
-  // A P1 open 7+ days is asked about once ("still need it?"), then left alone so
-  // younger P1s surface instead of the same stale one re-emitting every hour.
+  // A P1 open 7+ days is asked about ("still need it?") on up to 3 distinct days,
+  // then left alone so younger P1s surface instead of the same stale one
+  // re-emitting every hour. One emit that loses the ranking does not use it up.
   const asked = readAsked();
-  const open = allOpen.filter((m) => m.ageDays < STALE_DAYS || !asked[m.messageId]);
+  const open = allOpen.filter((m) => m.ageDays < STALE_DAYS || !askedOut(asked, m.messageId));
   const oldest = open[0] || null;
   if (!oldest) {
     stampRun("email_followups", false);
@@ -55,7 +56,7 @@ try {
   if (oldest.ageDays >= STALE_DAYS) {
     if (!PREVIEW) {
       fs.mkdirSync(path.dirname(ASKED_FILE), { recursive: true });
-      fs.writeFileSync(ASKED_FILE, JSON.stringify({ ...asked, [oldest.messageId]: new Date().toISOString() }, null, 1));
+      fs.writeFileSync(ASKED_FILE, JSON.stringify(recordAsk(asked, oldest.messageId, new Date().toISOString().slice(0, 10)), null, 1));
     }
     emit({
       topic: "email_followups",

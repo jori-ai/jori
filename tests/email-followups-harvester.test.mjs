@@ -2,7 +2,7 @@
 import { SYNTHETIC } from "./synthetic-instance.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { pickOldestOpenP1, pickTopOpenP1, followupUrgency } from "../lib/p1-followups.mjs";
+import { pickOldestOpenP1, pickTopOpenP1, followupUrgency, normaliseAsked, askedOut, recordAsk } from "../lib/p1-followups.mjs";
 
 const NOW = Date.parse("2026-10-09T12:00:00Z");
 const d = (days) => String(NOW - days * 86400000);
@@ -55,4 +55,13 @@ test("own-mail addresses can be passed explicitly; none configured skips nothing
   own.payload.headers[1].value = "Bot <bot@example.org>";
   assert.equal(pickTopOpenP1([{ id: "t", messages: [own] }], "Label_1", NOW, 1, { ownAddresses: ["bot@example.org"] }).top, null);
   assert.equal(pickTopOpenP1([{ id: "t", messages: [own] }], "Label_1", NOW, 1, { ownAddresses: [] }).top.messageId, "g");
+});
+
+test("a stale ask is used up after 3 distinct days, not at the first emit; legacy entries count as one day", () => {
+  let a = normaliseAsked({ old: "2026-11-26T10:00:00Z" });
+  assert.equal(askedOut(a, "old"), false);
+  a = recordAsk(recordAsk(a, "old", "2026-11-27"), "old", "2026-11-28");
+  assert.equal(askedOut(a, "old"), true);
+  assert.equal(recordAsk(a, "old", "2026-11-28").old.days.length, 3);
+  assert.equal(askedOut(a, "never"), false);
 });
