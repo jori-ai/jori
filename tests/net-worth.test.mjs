@@ -124,3 +124,28 @@ test("why real estate moved: per holding, each model's total and whether it coun
   assert.ok(html.includes("alpha") && html.includes("RentCast counts for 2 of 2 parcels (last month 0 of 2)"));
   assert.match(html, /−\$200 sits in alpha/);
 });
+
+test("a parcel merged into another since last month: last month's total still counts both, and the note says how the figure was reached", () => {
+  const parcels = [{ id: "d1", holding: "duplex", owned: true, former_ids: ["d2"] }];
+  const row = (parcel_id, source, estimate) => ({ parcel_id, source, estimate, low_confidence: false });
+  const why = propertyWhy({
+    parcels,
+    nowRows: [row("d1", "zillow", 560)],
+    prevRows: [row("d1", "zillow", 550), row("d2", "zillow", 350)],
+    nowItems: [{ label: "duplex", value: 555, sub: "purchase price", note: "Held at the $555 price paid." }],
+    prevItems: [{ label: "duplex", value: 900, sub: "sum of parcels · zillow" }],
+  });
+  assert.equal(why[0].models.zillow.was.sum, 900); // 550 + 350, not 550
+  assert.equal(why[0].delta, -345);
+  const html = renderHtml(now, prevWithDetail, { property: { rules_note: "RULES." } }, { propertyWhy: why });
+  assert.ok(html.includes("Held at the $555 price paid."));
+  assert.ok(html.includes("The valuation rules changed this month"));
+  assert.ok(html.includes("RULES."));
+});
+
+test("a re-issue opens with the correction, and escapes it", () => {
+  const html = renderHtml(now, null, {}, { correction: "Replaces the 7:22 email. <b>x</b>" });
+  assert.ok(html.indexOf("Replaces the 7:22 email.") < html.indexOf("February 2026"));
+  assert.ok(html.includes("&lt;b&gt;x&lt;/b&gt;"));
+  assert.ok(!renderHtml(now, null, {}, {}).includes("#2f6fd0"));
+});

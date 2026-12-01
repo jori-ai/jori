@@ -45,6 +45,7 @@
 //   net-worth --email         also send the monthly update to the recipients
 //   net-worth --dry-run       compute + print; no snapshot, no email
 //   net-worth --no-snapshot   print (and optionally email) without writing
+//   net-worth --email --correction "<text>"   re-issue: "(corrected)" in the subject, the text on top
 
 const fs = require("node:fs");
 const os = require("node:os");
@@ -61,6 +62,10 @@ const DRY_RUN = FLAGS.has("--dry-run");
 const JSON_OUT = FLAGS.has("--json");
 const WANT_EMAIL = FLAGS.has("--email");
 const NO_SNAPSHOT = FLAGS.has("--no-snapshot") || DRY_RUN;
+// --correction "<text>": this email replaces one already sent. The subject says "(corrected)" and the
+// text opens the email, so a reader who got the first one knows what to disregard.
+const CORRECTION = (() => { const i = ARGV.indexOf("--correction"); return i >= 0 && ARGV[i + 1] ? ARGV[i + 1] : null; })();
+const escHtml = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); // lang-regex-ok: escaping markup characters
 
 const CFG = localConfig("investments", {}).net_worth || null;
 const TZ = instance().tz;
@@ -202,7 +207,9 @@ async function gather(cfg) {
     detail[prop.label || "Real estate"] = propertyBreakdown(prop).map((h) => ({
       label: (h.holding || "").replace(/_/g, " "), // lang-regex-ok: formatting a machine id for display
       value: num(h.value),
-      sub: h.basis ? `${String(h.basis).replace(/_/g, " ")}${h.contributors && h.contributors.length ? ` · ${h.contributors.join(" + ")}` : ""}` : null, // lang-regex-ok: same
+      sub: h.basis ? `${String(h.basis).replace(/_/g, " ")}${h.contributors && h.contributors.length && !(h.contributors.length === 1 && h.contributors[0] === "purchase") ? ` · ${h.contributors.join(" + ")}` : ""}` : null, // lang-regex-ok: same
+      // how the figure was reached (lib/property-reconcile.js), shown under "Why real estate moved"
+      note: h.treatment || null,
     }));
   }
   sources.forEach((s, i) => {
@@ -339,6 +346,8 @@ const SOURCE_NAME = { zillow: "Zillow", rentcast: "RentCast" };
  */
 function propertyWhy({ nowRows, prevRows, parcels, nowItems, prevItems }) {
   const holdingOf = new Map((parcels || []).filter((p) => p.owned !== false).map((p) => [p.id, p.holding]));
+  // parcels merged into another since (a duplex once valued as two): last month's total still counts them
+  const formerOf = new Map((parcels || []).filter((p) => p.owned !== false).map((p) => [p.id, p.former_ids || []]));
   const holdings = [...new Set([...holdingOf.values()])];
   const label = (h) => String(h).replace(/_/g, " "); // lang-regex-ok: formatting a machine id for display
   const out = [];
@@ -350,19 +359,20 @@ function propertyWhy({ nowRows, prevRows, parcels, nowItems, prevItems }) {
     const delta = item.value - was.value;
     const models = {};
     for (const src of Object.keys(SOURCE_NAME)) {
-      const total = (rows) => {
-        const r = ids.map((id) => (rows || []).find((x) => x.parcel_id === id && x.source === src));
+      const total = (rows, withFormer) => {
+        const use = withFormer ? [...ids, ...ids.flatMap((id) => formerOf.get(id) || [])] : ids;
+        const r = use.map((id) => (rows || []).find((x) => x.parcel_id === id && x.source === src));
         return r.every(Boolean) ? { sum: r.reduce((t, x) => t + Number(x.estimate), 0), left_out: r.filter((x) => x.low_confidence).length, of: r.length } : null;
       };
-      const n = total(nowRows), b = total(prevRows);
+      const n = total(nowRows, false), b = total(prevRows, true);
       if (n || b) models[src] = { now: n, was: b };
     }
-    out.push({ holding: h, label: label(h), now: item.value, was: was.value, delta, basis_now: item.sub || null, basis_was: was.sub || null, models });
+    out.push({ holding: h, label: label(h), now: item.value, was: was.value, delta, basis_now: item.sub || null, basis_was: was.sub || null, note_now: item.note || null, models });
   }
   return out.sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
 }
 
-function propertyWhyHtml(why, now, prev) {
+function propertyWhyHtml(why, now, prev, rulesNote) {
   if (!why || !why.length) return "";
   const total = why.reduce((t, w) => t + w.delta, 0);
   // a holding is "counted differently" when a model counted for a different number of its parcels
@@ -386,20 +396,26 @@ function propertyWhyHtml(why, now, prev) {
     const col = w.delta > 0 ? "#1a7f37" : w.delta < 0 ? "#b3261e" : "#666";
     const diffs = Object.entries(w.models).filter(([, m]) => m.now && m.was && countedOf(m.now) !== countedOf(m.was))
       .map(([src, m]) => `${SOURCE_NAME[src]} counts for ${countedOf(m.now)} of ${m.now.of} parcels (last month ${countedOf(m.was)} of ${m.was.of})`);
-    const basis = diffs.length
-      ? `<div style="color:#7a4b00;font-size:12px">Counted differently: ${diffs.join("; ")}.</div>`
-      : differs(w) ? `<div style="color:#7a4b00;font-size:12px">Counted differently: ${w.basis_was} last month, ${w.basis_now} now.</div>` : "";
+    // the valuation tool's own account of how this month's figure was reached, when it gave one
+    const basis = w.note_now
+      ? `<div style="color:#7a4b00;font-size:12px">${w.note_now}</div>`
+      : diffs.length
+        ? `<div style="color:#7a4b00;font-size:12px">Counted differently: ${diffs.join("; ")}.</div>`
+        : differs(w) ? `<div style="color:#7a4b00;font-size:12px">Counted differently: ${w.basis_was} last month, ${w.basis_now} now.</div>` : "";
     return `<tr>
       <td style="padding:6px 12px;border-bottom:1px solid #f2f2f2;vertical-align:top">${w.label}
         <div style="color:#999;font-size:12px">${modelLine(w)}</div>${basis}</td>
       <td style="padding:6px 12px;border-bottom:1px solid #f2f2f2;text-align:right;white-space:nowrap;vertical-align:top;color:${col}">${w.delta === 0 ? "—" : `${w.delta > 0 ? "▲" : "▼"} ${usd0(Math.abs(w.delta))}${p != null ? ` <span style="color:#888;font-size:12px">(${pctText(p)})</span>` : ""}`}</td>
     </tr>`;
   }).join("");
-  const lead = basisMoved.length
-    ? `Of the ${signed(total)} net change, ${signed(movedSum)} sits in ${basisMoved.map((w) => w.label).join(" and ")}, where a valuation model counted for more parcels than last month (its range was too wide to count then); the other ${why.length - basisMoved.length} propert${why.length - basisMoved.length === 1 ? "y" : "ies"} together moved ${signed(total - movedSum)}.`
-    : `Net change ${signed(total)}; no property's set of counted valuation models changed since last month.`;
+  const allMoved = basisMoved.length === why.length;
+  const lead = !basisMoved.length
+    ? `Net change ${signed(total)}; no property's set of counted valuation models changed since last month.`
+    : allMoved && rulesNote
+      ? `Net change ${signed(total)}. The valuation rules changed this month, so each property below is partly the market and partly how it is now counted; the note under each says how its figure was reached.`
+      : `Of the ${signed(total)} net change, ${signed(movedSum)} sits in ${basisMoved.map((w) => w.label).join(" and ")}, where the figure is reached differently from last month (the note under each says how); the other ${why.length - basisMoved.length} propert${why.length - basisMoved.length === 1 ? "y" : "ies"} together moved ${signed(total - movedSum)}.`;
   return `<h2 style="margin:30px 0 4px;font-size:17px;letter-spacing:-0.2px">Why real estate moved</h2>
-  <p style="margin:0 0 10px;font-size:13px;color:#666;line-height:1.5">${lead} A model's estimate is left out of the reconciliation when its stated range is wider than 80% of the estimate.</p>
+  <p style="margin:0 0 10px;font-size:13px;color:#666;line-height:1.5">${lead} A model's estimate is left out of the reconciliation when its stated range is wider than 80% of the estimate.${rulesNote ? ` ${rulesNote}` : ""}</p>
   <table style="border-collapse:collapse;width:100%;font-size:14px;margin:0 0 20px"><tbody>${rows}</tbody></table>`;
 }
 
@@ -485,7 +501,10 @@ function renderHtml(now, prev, cfg, extras = {}) {
   const footer = cfg.footer_note ? ` ${cfg.footer_note}` : "";
 
   const cardDelta = d("card_debt");
+  const correctionBlock = extras.correction
+    ? `<p style="margin:0 0 20px;padding:12px;background:#eef6ff;border-left:3px solid #2f6fd0;font-size:14px;color:#1d3d6b;line-height:1.5">${escHtml(extras.correction)}</p>` : "";
   return `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;max-width:640px;color:#222">
+  ${correctionBlock}
   <p style="margin:0 0 4px;color:#666;font-size:13px">${monthName(now.as_of_date)}</p>
   <h1 style="margin:0 0 2px;font-size:34px;letter-spacing:-0.5px">${usd0(now.net_worth)}</h1>
   <p style="margin:0 0 22px;font-size:15px;color:${colour(netDelta)}">
@@ -525,7 +544,7 @@ function renderHtml(now, prev, cfg, extras = {}) {
   ${pendingBlock}
   ${staleBlock}
 
-  ${propertyWhyHtml(extras.propertyWhy, now, prev)}
+  ${propertyWhyHtml(extras.propertyWhy, now, prev, cfg.property && cfg.property.rules_note)}
   <h2 style="margin:34px 0 4px;font-size:17px;letter-spacing:-0.2px">Every account</h2>
   <p style="margin:0 0 16px;font-size:13px;color:#888">The same money, itemised.</p>
   ${detailBlocks}
@@ -624,14 +643,14 @@ async function main() {
   }
 
   if (WANT_EMAIL) {
-    const html = renderHtml(now, prev, CFG, await buildExtras(now, prev, CFG));
+    const html = renderHtml(now, prev, CFG, { ...(await buildExtras(now, prev, CFG)), correction: CORRECTION });
     const tmp = path.join(os.tmpdir(), `net-worth-${now.as_of_date}.html`);
     fs.writeFileSync(tmp, html);
     if (DRY_RUN) {
       log(`\n(dry-run — HTML written to ${tmp}, not sent)`);
       return;
     }
-    const subject = `Net worth update — ${monthName(now.as_of_date)}: ${usd0(now.net_worth)}`;
+    const subject = `Net worth update — ${monthName(now.as_of_date)}${CORRECTION ? " (corrected)" : ""}: ${usd0(now.net_worth)}`;
     execFileSync(EMAIL_SEND, ["--to", recipients.join(","), "--subject", subject, "--body-file", tmp, "--html"], { stdio: "inherit" });
     log(`\nEmailed to ${recipients.join(", ")}`);
   }
