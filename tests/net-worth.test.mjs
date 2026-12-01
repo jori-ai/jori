@@ -93,7 +93,7 @@ test("each itemised row carries last month's change in amount and percent; a new
 test("a section with no earlier itemised detail gets no change column, and a renamed section matches by its rows", () => {
   const before = withChange(prev, "Brokerage", [{ label: "Joint", value: 1 }]);   // prev has no itemised detail
   assert.equal(before.tracked, false);
-  const renamed = withChange(prevWithDetail, "Wefunder", [{ label: "Stake", value: 12_000 }]);
+  const renamed = withChange(prevWithDetail, "Stakes", [{ label: "Stake", value: 12_000 }]);
   assert.equal(renamed.tracked, true);
   assert.equal(renamed.rows[0].was, 10_000);
 });
