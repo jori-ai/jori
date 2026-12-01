@@ -373,7 +373,8 @@ function structural(html) {
   // 6b. a call the day settled that the report does not carry. Its
   // line is emitted by the skeleton (class "call", our own markup), so a
   // shortfall means a stale skeleton or a hand-edited report.
-  const callLines = html.split('class="call"').length - 1;
+  // a call is a bullet (class "call") or, when its record placed it, a meeting block of its own (data-call)
+  const callLines = (html.split('class="call"').length - 1) + (html.split('data-call="1"').length - 1);
   if ((day.calls || []).length > callLines) {
     findings.push({
       kind: "missing", severity: "high", fix_by: "fork",
