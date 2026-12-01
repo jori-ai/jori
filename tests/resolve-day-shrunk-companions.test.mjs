@@ -189,6 +189,37 @@ test("no note for a short stay, a late row under two hours in, a name the user's
   assert.equal("companion_joins" in off, false);
 });
 
+// A person on the stop that ended just before this one began came along: a late first row (a ship
+// at sea logs no row for hours) says when the phone first logged them, not when they arrived.
+const CARRY_ROWS = () => [{ arrived_at: "2026-10-24T13:03:00Z", departed_at: "2026-10-24T13:08:00Z", ...LLR(0, 0), companions: ["Olin"] }];
+const BEFORE = (over = {}) => ({ id: "s-8", start: "09:00", end: "12:40", tz: "UTC",
+  start_ts_ms: iso("2026-10-24T09:00:00Z"), end_ts_ms: iso("2026-10-24T12:40:00Z"), ...FLAT, companions: ["Olin"], ...over });
+const LATER = (over = {}) => ({ id: "s-9", start: "12:45", end: "20:00", tz: "UTC",
+  start_ts_ms: iso("2026-10-24T12:45:00Z"), end_ts_ms: iso("2026-10-24T20:00:00Z"), ...FLAT, companions: ["Olin"], ...over });
+
+test("a person on the stop that ended minutes before this one began has no 'from' time", () => {
+  const stop = LATER({ start: "09:00", start_ts_ms: iso("2026-10-24T09:00:00Z") });
+  const before = BEFORE({ id: "s-7", start: "05:00", end: "08:55", start_ts_ms: iso("2026-10-24T05:00:00Z"), end_ts_ms: iso("2026-10-24T08:55:00Z") });
+  annotateCompanionJoins([before, stop], CARRY_ROWS());
+  assert.equal("companion_joins" in stop, false, "they came along from the stop before");
+  const alone = LATER({ start: "09:00", start_ts_ms: iso("2026-10-24T09:00:00Z") });
+  annotateCompanionJoins([alone], CARRY_ROWS());
+  assert.deepEqual(alone.companion_joins, { Olin: "13:03" }, "with no stop before, the first row still dates them");
+});
+
+test("a stop before that ended long before, or without that person, does not carry them", () => {
+  const late = LATER({ start: "09:00", start_ts_ms: iso("2026-10-24T09:00:00Z") });
+  annotateCompanionJoins([BEFORE({ start: "04:00", end: "08:20", start_ts_ms: iso("2026-10-24T04:00:00Z"), end_ts_ms: iso("2026-10-24T08:20:00Z") }), late], CARRY_ROWS());
+  assert.deepEqual(late.companion_joins, { Olin: "13:03" }, "a 40-minute gap is not coming along");
+  const other = LATER({ start: "09:00", start_ts_ms: iso("2026-10-24T09:00:00Z") });
+  annotateCompanionJoins([BEFORE({ companions: ["Paige"], start: "05:00", end: "08:55", start_ts_ms: iso("2026-10-24T05:00:00Z"), end_ts_ms: iso("2026-10-24T08:55:00Z") }), other], CARRY_ROWS());
+  assert.deepEqual(other.companion_joins, { Olin: "13:03" }, "someone else on the stop before says nothing about this person");
+  const off = LATER({ start: "09:00", start_ts_ms: iso("2026-10-24T09:00:00Z") });
+  process.env.JORI_JOIN_CARRY = "0";
+  try { annotateCompanionJoins([BEFORE({ start: "05:00", end: "08:55", start_ts_ms: iso("2026-10-24T05:00:00Z"), end_ts_ms: iso("2026-10-24T08:55:00Z") }), off], CARRY_ROWS()); } finally { delete process.env.JORI_JOIN_CARRY; }
+  assert.deepEqual(off.companion_joins, { Olin: "13:03" }, "the switch restores the first-row time");
+});
+
 test("the header reads the guest's time, and only when it is after the stop's own start", () => {
   const day = { date: "2026-10-24", tz: "UTC", stops: [] };
   const stop = { id: "s-9", start: "00:00", end: "18:10", place: { name: "Home" }, companions: ["Paige", "Olin"],
