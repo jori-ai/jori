@@ -412,3 +412,61 @@ test("two step outs in one gap, and the kill switch", () => {
   try { assert.equal(mergeTouchingSameName([before, a, b, after]).stops.length, 4); }
   finally { delete process.env.JORI_TOUCH_MERGE_STEP_OUT; }
 });
+
+// One stay aboard a moving vessel is one stop (2026-12-01). A ship at sea logs a fresh "place"
+// whenever the phone's reading moves, so a night aboard came out as two same-named stops 8 minutes
+// and 23 km apart with a false "Drove 8 min" line between them. Two stops carrying a name the user
+// gave are one stay when the gap is under the near-gap bar and their positions imply a speed no
+// ground trip makes (impossibleHop). A real drive, a long gap or a geocoder name stays two stops.
+test("two stops with one user-given name 23 km and 8 minutes apart are one stay", () => {
+  const first = stop("s-1", "The Ferry, at sea", "10:47:00", "17:13:00", { ...LL(0, 0), companions: ["Paige"] });
+  const second = stop("s-2", "The Ferry, at sea", "17:21:00", "18:00:00",
+    { ...LL(2000, 22800), place: { name: "The Ferry, at sea", source: "confirmed_stop", confidence: 1 } });
+  const { stops, merged } = mergeTouchingSameName([first, second]);
+  assert.equal(stops.length, 1, "one stay");
+  assert.equal(stops[0].id, "s-1");
+  assert.equal(stops[0].end, hm(U("18:00:00")));
+  assert.equal(stops[0].place.source, "user_confirmed", "the stronger name stays");
+  assert.deepEqual(stops[0].companions, ["Paige"]);
+  assert.deepEqual(merged[0].absorbed, ["s-2"]);
+});
+
+test("a drive between two same-named places is not merged: the pace is a car's", () => {
+  // 8 km in 10 minutes is 48 km/h, a real trip.
+  const a = stop("s-1", "The Corner Shop", "14:00:00", "15:00:00", { ...LL(0, 0) });
+  const b = stop("s-2", "The Corner Shop", "15:10:00", "16:00:00", { ...LL(0, 8000) });
+  assert.equal(mergeTouchingSameName([a, b]).stops.length, 2);
+});
+
+test("the same distance with a long gap is a return, not an impossible hop", () => {
+  const a = stop("s-1", "The Corner Shop", "14:00:00", "15:00:00", { ...LL(0, 0) });
+  const b = stop("s-2", "The Corner Shop", "15:40:00", "16:00:00", { ...LL(0, 23000) });
+  assert.equal(mergeTouchingSameName([a, b]).stops.length, 2);
+});
+
+test("a name the user did not give, or two different names, are never merged on an impossible hop", () => {
+  const guess = (id, from, to, n) => stop(id, "A Cafe", from, to, { ...LL(0, n), place: { name: "A Cafe", source: "google_places", confidence: 0.8 } });
+  assert.equal(mergeTouchingSameName([guess("s-1", "14:00:00", "15:00:00", 0), guess("s-2", "15:08:00", "16:00:00", 23000)]).stops.length, 2);
+  const a = stop("s-1", "The Ferry, at sea", "14:00:00", "15:00:00", { ...LL(0, 0) });
+  const b = stop("s-2", "The Harbor Flat", "15:08:00", "16:00:00", { ...LL(0, 23000) });
+  assert.equal(mergeTouchingSameName([a, b]).stops.length, 2);
+});
+
+test("JORI_TOUCH_MERGE_IMPOSSIBLE_KMH=0 turns the impossible-hop merge off", () => {
+  const modPath = path.join(ROOT, "lib/resolve-day.js");
+  const prior = process.env.JORI_TOUCH_MERGE_IMPOSSIBLE_KMH;
+  process.env.JORI_TOUCH_MERGE_IMPOSSIBLE_KMH = "0";
+  try {
+    // The constant is read when the module loads; a fresh load sees the switch.
+    delete require.cache[require.resolve(modPath)];
+    const off = require(modPath)._internal.mergeTouchingSameName;
+    const a = stop("s-1", "The Ferry, at sea", "10:47:00", "17:13:00", { ...LL(0, 0) });
+    const b = stop("s-2", "The Ferry, at sea", "17:21:00", "18:00:00",
+      { ...LL(2000, 22800), place: { name: "The Ferry, at sea", source: "confirmed_stop", confidence: 1 } });
+    assert.equal(off([a, b]).stops.length, 2);
+  } finally {
+    if (prior === undefined) delete process.env.JORI_TOUCH_MERGE_IMPOSSIBLE_KMH;
+    else process.env.JORI_TOUCH_MERGE_IMPOSSIBLE_KMH = prior;
+    delete require.cache[require.resolve(modPath)];
+  }
+});
