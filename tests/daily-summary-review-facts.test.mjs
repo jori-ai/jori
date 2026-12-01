@@ -346,3 +346,19 @@ test("the fact sheet lists the step counter's walks inside a stop as the support
   process.env.JORI_REVIEW_STEP_WALKS = "0";
   try { assert.doesNotMatch(pack(day.steps), /STEP-COUNTER WALKS/); } finally { delete process.env.JORI_REVIEW_STEP_WALKS; }
 });
+
+// Every walk line the report prints needs its source in the fact sheet: a list cut short left the
+// seventh line of a long day with nothing behind it, and the reviewer called it invented.
+test("the fact sheet lists every step-counter walk the report prints, not only the first six", () => {
+  const T0 = Date.parse("2026-03-02T00:00:00Z"), at = (h, m = 0) => T0 + (h * 60 + m) * 60000;
+  const stop = { id: "ship", start: "08:00", end: "23:00", start_ts_ms: at(8), end_ts_ms: at(23), duration_min: 900, place: { name: "Ship", source: "user_confirmed" } };
+  const walks = [8, 9, 10, 11, 12, 13, 14, 15].map((h) => ({ kind: "in_stop", stop_id: "ship", leg_id: null, start_ms: at(h, 10), end_ms: at(h, 22), mins: 12, steps: 600 + h }));
+  const day = { date: "2026-03-02", tz: "UTC", stops: [stop], path: { tz: "UTC", stats: {}, spine: [] }, steps: { total: 9000, walks } };
+  const text = R.factPack({ date: "2026-03-02", manifest: { stops: [{ id: "ship", title: "Ship", companions: [] }] }, day, statements: {}, corrections: [] });
+  const line = text.split("\n").find((l) => l.startsWith("STEP-COUNTER WALKS INSIDE A STOP"));
+  assert.ok(line, text);
+  for (const h of [8, 9, 10, 11, 12, 13, 14, 15]) {
+    const clock = `${h > 12 ? h - 12 : h}:10${h >= 12 ? "pm" : "am"} to ${h > 12 ? h - 12 : h}:22${h >= 12 ? "pm" : "am"}, 12 min, ${600 + h} steps`;
+    assert.ok(line.includes(clock), `missing ${clock}: ${line}`);
+  }
+});
