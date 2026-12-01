@@ -33,7 +33,7 @@ const require = createRequire(import.meta.url);
 process.env.JORI_TZ = "America/New_York";
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
 const { applySpineVerdicts, mergeTouchingSameName, mergeSplitVisits, reclaimMisplacedPhotos, applyVisitCompanions, pruneShrunkCompanions,
-        overlayConfirmedVisits, reclaimTargetIds, extendThroughSilence, mergeDuplicateStops } =
+        overlayConfirmedVisits, reclaimTargetIds, extendThroughSilence, mergeDuplicateStops, reconcileStopTimeline } =
   require(path.join(ROOT, "lib/resolve-day.js"))._internal;
 
 const U = (hms) => Date.parse(`2026-10-16T${hms}Z`);
@@ -464,6 +464,62 @@ test("JORI_TOUCH_MERGE_IMPOSSIBLE_KMH=0 turns the impossible-hop merge off", () 
     const b = stop("s-2", "The Ferry, at sea", "17:21:00", "18:00:00",
       { ...LL(2000, 22800), place: { name: "The Ferry, at sea", source: "confirmed_stop", confidence: 1 } });
     assert.equal(off([a, b]).stops.length, 2);
+  } finally {
+    if (prior === undefined) delete process.env.JORI_TOUCH_MERGE_IMPOSSIBLE_KMH;
+    else process.env.JORI_TOUCH_MERGE_IMPOSSIBLE_KMH = prior;
+    delete require.cache[require.resolve(modPath)];
+  }
+});
+
+// The timeline reconciler paid for a trip the stay never made (2026-12-01). With the map-matcher down
+// the path is straight lines between fixes, so the trace gave a crossing pace for the 23 km hop
+// between the two same-named halves of a night aboard; the reconciler then trimmed both to make
+// room for it, the 8-minute gap became 41 minutes, past the merge's near-gap bar, and the night
+// stayed two stops. With the matched path it priced the hop at walking pace, called it an
+// impossible demand and left both alone, so the same day built two ways.
+const ferryHalves = () => [
+  stop("s-1", "The Ferry, at sea", "17:00:00", "17:13:00", { ...LL(0, 0) }),
+  stop("s-2", "The Ferry, at sea", "17:21:00", "18:00:00",
+    { ...LL(2000, 22800), place: { name: "The Ferry, at sea", source: "confirmed_stop", confidence: 1 } }),
+];
+// A routed leg across the gap at 24 km/h: the pace a straight-line trace of a ship gives.
+const crossingTrace = () => ({ segments: [{ legs: [
+  { t0: U("17:00:00"), t1: U("17:30:00"), lat0: LL(0, 0).lat, lon0: LL(0, 0).lon, lat1: LL(2000, 22800).lat, lon1: LL(2000, 22800).lon, m: 12000 },
+] }] });
+
+test("the reconciler leaves two same-named stops on an impossible hop alone, so they merge as one stay", () => {
+  const stops = ferryHalves();
+  const { adjustments } = reconcileStopTimeline(stops, crossingTrace());
+  assert.deepEqual(adjustments, [], "no travel is owed between the two halves of one stay");
+  assert.equal(stops[0].end_ts_ms, U("17:13:00"));
+  assert.equal(stops[1].start_ts_ms, U("17:21:00"));
+  assert.equal(mergeTouchingSameName(stops).stops.length, 1, "and the merge then joins them");
+});
+
+test("the reconciler still pays for a real trip between two same-named places", () => {
+  // 8 km in a 10-minute gap is a car's pace: a drive, so room is made for it as before.
+  const a = stop("s-1", "The Corner Shop", "14:00:00", "15:00:00", { ...LL(0, 0) });
+  const b = stop("s-2", "The Corner Shop", "15:05:00", "16:00:00", { ...LL(0, 8000) });
+  const { adjustments } = reconcileStopTimeline([a, b], { segments: [{ legs: [
+    { t0: U("14:50:00"), t1: U("15:10:00"), lat0: LL(0, 0).lat, lon0: LL(0, 0).lon, lat1: LL(0, 8000).lat, lon1: LL(0, 8000).lon, m: 8000 },
+  ] }] });
+  assert.equal(adjustments.length, 1);
+});
+
+test("a name the user did not give is still reconciled on an impossible hop", () => {
+  const stops = ferryHalves();
+  for (const s of stops) s.place = { name: "A Cafe", source: "google_places", confidence: 0.8 };
+  assert.equal(reconcileStopTimeline(stops, crossingTrace()).adjustments.length, 1);
+});
+
+test("JORI_TOUCH_MERGE_IMPOSSIBLE_KMH=0 reconciles the same-stay hop again", () => {
+  const modPath = path.join(ROOT, "lib/resolve-day.js");
+  const prior = process.env.JORI_TOUCH_MERGE_IMPOSSIBLE_KMH;
+  process.env.JORI_TOUCH_MERGE_IMPOSSIBLE_KMH = "0";
+  try {
+    delete require.cache[require.resolve(modPath)];
+    const off = require(modPath)._internal.reconcileStopTimeline;
+    assert.equal(off(ferryHalves(), crossingTrace()).adjustments.length, 1);
   } finally {
     if (prior === undefined) delete process.env.JORI_TOUCH_MERGE_IMPOSSIBLE_KMH;
     else process.env.JORI_TOUCH_MERGE_IMPOSSIBLE_KMH = prior;
