@@ -346,7 +346,7 @@ async function main() {
     && (l1.verdict === "rest" || (l1.features.longest_hidden_min ?? 0) >= JEV_MAX_HIDDEN_MIN);
   if (homeLoop && homeLoop.verdict === "passage" && !loopOverruled) {
     verdict = "passage"; layer = "home-loop"; reason = homeLoop.reason;
-  } else if (l1.verdict === "inconclusive" && !turnaround && !has("--no-jev")) {
+  } else if (l1.verdict === "inconclusive" && !turnaround && !(l1.features && l1.features.vehicle_pause) && !has("--no-jev")) {
     const { buildState, judgeWindow } = await import("../lib/stop-passage-jev.mjs");
     const near = photos.filter((p) => Date.parse(p.taken_at) >= start - ppad && Date.parse(p.taken_at) <= end + ppad && p.self_captured !== false);
     let messages = [];
