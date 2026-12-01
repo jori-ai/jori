@@ -62,3 +62,65 @@ test("no config: OFF, exit 0, nothing sent", () => {
   assert.equal(JSON.parse(r.stdout).configured, false);
   fs.rmSync(local, { recursive: true, force: true });
 });
+
+// ---- the itemised section shows each row's change (2026-12-01) ----
+const { withChange, propertyWhy } = require(path.join(KERNEL, "bin/net-worth"));
+
+const prevWithDetail = {
+  as_of_date: "2026-01-01", net_worth: 2_100_000, card_debt: 5_000,
+  detail: { detail: {
+    Brokerage: [{ label: "Joint", value: 1_000_000, sub: null }, { label: "Old IRA", value: 5_000, sub: null }],
+    "Credit cards": [{ label: "Travel card", extra: "Travel", value: -5_000 }, { label: "Paid card", extra: "Home", value: -800 }],
+    Private: [{ label: "Stake", value: 10_000, sub: null }],
+  } },
+};
+
+test("each itemised row carries last month's change in amount and percent; a new row says new; a row that left says so", () => {
+  const n = { ...now, detail: {
+    Brokerage: [{ label: "Joint", value: 1_200_000, sub: null }, { label: "New acct", value: 3_000, sub: null }],
+    "Credit cards": [{ label: "Travel card", extra: "Travel", value: -4_000 }, { label: "Paid card", extra: "Home", value: 0 }],
+  } };
+  const html = renderHtml(n, prevWithDetail, {});
+  assert.match(html, /▲ \$200,000 <span[^>]*>\(\+20\.0%\)/);           // Joint 1.0M -> 1.2M
+  assert.ok(html.includes(">new<"), "a row with no earlier figure says new");
+  assert.match(html, /▲ \$1,000 <span[^>]*>\(\+20\.0%\)/);             // card debt down $1,000: up for net worth, green
+  assert.match(html, /▲ \$800 <span[^>]*>\(\+100\.0%\)/);              // the paid-off card, still listed at $0
+  assert.ok(html.includes("Paid card"));
+  assert.ok(html.includes("Old IRA") && html.includes("no longer listed"), "an account that left the list is shown");
+  assert.ok(html.includes(">Change<"));
+});
+
+test("a section with no earlier itemised detail gets no change column, and a renamed section matches by its rows", () => {
+  const before = withChange(prev, "Brokerage", [{ label: "Joint", value: 1 }]);   // prev has no itemised detail
+  assert.equal(before.tracked, false);
+  const renamed = withChange(prevWithDetail, "Wefunder", [{ label: "Stake", value: 12_000 }]);
+  assert.equal(renamed.tracked, true);
+  assert.equal(renamed.rows[0].was, 10_000);
+});
+
+test("a percent off a tiny base is 'over 999%', not a number", () => {
+  const n = { ...now, detail: { "Credit cards": [{ label: "Card", extra: "Home", value: -24_000 }] } };
+  const p = { ...prevWithDetail, detail: { detail: { "Credit cards": [{ label: "Card", extra: "Home", value: -900 }] } } };
+  const html = renderHtml(n, p, {});
+  assert.ok(html.includes("over 999%"));
+});
+
+test("why real estate moved: per holding, each model's total and whether it counted, and where the change sits", () => {
+  const parcels = [{ id: "a1", holding: "alpha", owned: true }, { id: "a2", holding: "alpha", owned: true }, { id: "b1", holding: "beta", owned: true }];
+  const row = (parcel_id, source, estimate, low_confidence = false) => ({ parcel_id, source, estimate, low_confidence });
+  const why = propertyWhy({
+    parcels,
+    nowRows: [row("a1", "zillow", 300), row("a1", "rentcast", 100), row("a2", "zillow", 300), row("a2", "rentcast", 100), row("b1", "zillow", 500)],
+    prevRows: [row("a1", "zillow", 300), row("a1", "rentcast", 200, true), row("a2", "zillow", 300), row("a2", "rentcast", 200, true), row("b1", "zillow", 490)],
+    nowItems: [{ label: "alpha", value: 400 }, { label: "beta", value: 500 }],
+    prevItems: [{ label: "alpha", value: 600 }, { label: "beta", value: 490 }],
+  });
+  assert.deepEqual(why.map((w) => [w.label, w.delta]), [["alpha", -200], ["beta", 10]]);
+  const a = why[0].models.rentcast;
+  assert.equal(a.now.sum, 200); assert.equal(a.now.left_out, 0);
+  assert.equal(a.was.sum, 400); assert.equal(a.was.left_out, 2);
+  const html = renderHtml(now, prevWithDetail, {}, { propertyWhy: why });
+  assert.ok(html.includes("Why real estate moved"));
+  assert.ok(html.includes("alpha") && html.includes("RentCast counts for 2 of 2 parcels (last month 0 of 2)"));
+  assert.match(html, /−\$200 sits in alpha/);
+});
