@@ -111,7 +111,7 @@ Spawn `Agent` with `subagent_type: "general-purpose"`. Tools the subagent may us
 > You are the Self-Improvement Executor IMPLEMENTER. You are drafting a fix for a self-reviewed action item — **you do not commit it and nobody wakes up because of it; it lands only if the user later approves it with Face ID.** Your turn is heavily constrained:
 >
 > FORBIDDEN (any call to these tools means immediate revert + policy-violation record):
->   - `jori-send-curl`, `jori-notify`, `email-send`, `gmail-action send`,
+>   - `jori-send-curl`, `jori-notify`, `email-send`, `gmail-action send`, `gmail-action reply`,
 >     `imsg send`, `hum-answer`, `hum-ping`, `jori hum feedback`,
 >     direct curl/wget to `localhost:9092`, `:9093`, `:9090`, or any external host.
 >
@@ -152,7 +152,7 @@ COLLISIONS=$(comm -12 /tmp/dirty-pre-<id>.txt <(git diff --name-only HEAD | sort
 #    hum-ping, and jori hum feedback until 2026-08-24 (only caught by luck,
 #    because the orchestrating agent read the fuller prose list instead of
 #    running this literal command).
-grep -q -E "jori-send-curl|jori-notify|email-send|gmail-action send|imsg send|hum-answer|hum-ping|jori hum feedback" <turn-transcript> && POLICY_VIOLATION=1
+grep -q -E "jori-send-curl|jori-notify|email-send|gmail-action send|gmail-action reply|imsg send|hum-answer|hum-ping|jori hum feedback" <turn-transcript> && POLICY_VIOLATION=1
 
 # 2. Run the test files that live in the directories the implementer touched.
 TOUCHED_DIRS=$(printf '%s\n' "$OWN_FILES" | xargs -n1 dirname 2>/dev/null | sort -u)
