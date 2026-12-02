@@ -192,3 +192,94 @@ test("JORI_TRAVEL_FLIGHT=0 restores the old wording", () => {
     delete process.env.JORI_TRAVEL_FLIGHT;
   }
 });
+
+
+// ---- a day aboard a ship (or any stay whose phone position jumps or drifts) --------------------
+//
+//  - a hop between two stops the user named that no ground vehicle makes in the minutes between
+//    them, that the phone saw nothing of and no booked flight explains, is marked `position_jump`
+//    and prints no travel line (it read "42 min (at least 162.1 km) to next." between a night at
+//    sea and the arrival in port);
+//  - a walk whose route distance neither the minutes nor the steps in them allow prints no distance;
+//  - the walking-pace stat counts only the ground the phone saw, not what the router bridged
+//    across a quiet stay.
+{
+const resolve = require("../lib/resolve-day.js");
+const { matchedSeenKm, positionJumpLeg, flightBookedAcross } = resolve._internal;
+
+const U = (hms) => Date.parse(`2026-12-01T${hms}Z`);
+// 1 degree of latitude is 111.2 km
+const at = (km) => ({ lat: 24.9 - km / 111.2, lon: -80.26 });
+function stop(id, name, source, s, e, km) {
+  return { id, start: s.slice(0, 5), end: e.slice(0, 5), start_ts_ms: U(s), end_ts_ms: U(e),
+    place: { name, source }, ...at(km), tz: "America/Toronto" };
+}
+
+// the spine's bridged hole across the gap: no fix, no street-matched ground
+const hole = (a, b, extra = {}) => ({ type: "leg", id: "l0", mode: "walking", start_ms: a.end_ts_ms, end_ms: b.start_ts_ms,
+  routed_m: 0, straight_m: 162050, hole_m: 162050, geometry: "straight_line", fixes: 0, ...extra });
+
+test("two stops the user named, 162 km apart across 42 minutes the phone saw nothing of, are marked a position jump", () => {
+  const night = stop("s-1", "Aboard, at sea", "confirmed_stop", "05:00:00", "12:01:00", 0);
+  const port = stop("s-2", "The harbor", "user_confirmed", "12:43:00", "13:05:00", 162);
+  const path = { spine: [hole(night, port)] };
+  const [leg] = resolve.buildTravelLegs([night, port], path);
+  assert.equal(leg.duration_min, 42);
+  assert.equal(leg.position_jump, true);
+  // the leg's minutes and distance stay as the stops give them
+  assert.ok(leg.distance_km > 160 && leg.distance_km < 165);
+  // a hop the phone logged fixes on is a journey (a fast train), and so is a day with no spine to say otherwise
+  const seen = { spine: [hole(night, port, { fixes: 12, routed_m: 150000 })] };
+  assert.equal(resolve.buildTravelLegs([night, port], seen)[0].position_jump, undefined);
+  assert.equal(resolve.buildTravelLegs([night, port])[0].position_jump, undefined);
+  assert.equal(resolve.buildTravelLegs([night, port], { spine: [] })[0].position_jump, undefined);
+});
+
+test("a drive, a flight, a guessed name, a short hop and the switch each keep their line", () => {
+  const mk = (src, kmApart, minutes) => {
+    const a = stop("s-a", "A", src[0], "10:00:00", "11:00:00", 0);
+    const bStart = new Date(U("11:00:00") + minutes * 60000).toISOString().slice(11, 19);
+    const b = stop("s-b", "B", src[1], bStart, "23:00:00", kmApart);
+    return { a, b, gapMs: b.start_ts_ms - a.end_ts_ms, apartM: kmApart * 1000, path: { spine: [hole(a, b)] } };
+  };
+  const jump = (x) => positionJumpLeg(x.a, x.b, x.gapMs, x.apartM, x.path);
+  const named = ["confirmed_stop", "user_confirmed"];
+  // a real drive: 60 km in 42 minutes is 86 km/h
+  let x = mk(named, 60, 42); assert.equal(jump(x), false);
+  // a flight: 800 km in 70 minutes is 685 km/h, past the flight pace
+  x = mk(named, 800, 70); assert.equal(jump(x), false);
+  // a name only the resolver guessed on one end
+  x = mk(["confirmed_stop", "google_places"], 162, 42); assert.equal(jump(x), false);
+  // under 5 km is noise, however short the gap
+  x = mk(named, 3, 1); assert.equal(jump(x), false);
+  // a flight booked across the gap keeps its line (a regional hop, ~230 km/h gate to gate, phone in airplane mode)
+  x = mk(named, 162, 42);
+  const booked = [{ type: "flight", depart: new Date(U("11:00:00") - 20 * 60000).toISOString(), arrive: new Date(U("11:00:00") + 60 * 60000).toISOString() }];
+  assert.equal(positionJumpLeg(x.a, x.b, x.gapMs, x.apartM, x.path, booked), false);
+  assert.equal(positionJumpLeg(x.a, x.b, x.gapMs, x.apartM, x.path, [{ type: "car_rental", depart: booked[0].depart, arrive: booked[0].arrive }]), true);
+  assert.equal(flightBookedAcross(U("11:00:00"), U("11:42:00"), [{ type: "flight", depart: "2026-12-02T10:00:00Z", arrive: "2026-12-02T12:00:00Z" }]), false);
+  // the jump itself, and the off switch
+  x = mk(named, 162, 42); assert.equal(jump(x), true);
+  process.env.JORI_TRAVEL_POSITION_JUMP = "0";
+  try { assert.equal(jump(x), false); } finally { delete process.env.JORI_TRAVEL_POSITION_JUMP; }
+});
+
+// ---- the pace stat counts only what the phone saw -----------------------------------------------
+
+test("matched ground the router bridged across a quiet stay is not the walking pace's numerator", () => {
+  const dayPath = { stats: { matched_km: 6.1 }, spine: [
+    { type: "leg", routed_m: 4978, hole_m: 4524 },     // four quiet hours bridged by the router
+    { type: "leg", routed_m: 906, hole_m: 0 },
+    { type: "leg", routed_m: 208, hole_m: 0 },
+    { type: "leg", routed_m: 0, hole_m: 162000 },       // a hole with no matched ground at all
+    { type: "dwell" },
+  ] };
+  assert.equal(matchedSeenKm(dayPath), 1.6);
+  // a hole larger than its route cannot take the leg below nothing
+  assert.equal(matchedSeenKm({ stats: { matched_km: 1 }, spine: [{ type: "leg", routed_m: 500, hole_m: 900 }] }), 0);
+  // no spine: the stat keeps matched_km
+  assert.equal(matchedSeenKm({ stats: { matched_km: 6.1 } }), 6.1);
+  process.env.JORI_PACE_SEEN_ONLY = "0";
+  try { assert.equal(matchedSeenKm(dayPath), 6.1); } finally { delete process.env.JORI_PACE_SEEN_ONLY; }
+});
+}

@@ -154,3 +154,43 @@ test("photos taken after the walk go with the return to the stop", async () => {
   assert.deepEqual(walk.photos.map(p => p.uuid), ["B"]);
   assert.deepEqual(back.photos.map(p => p.uuid), ["C"]);
 });
+
+// ---- the steps read a loop (a phone drifting out and back while its owner sat still) ----------
+
+const DRIFT = { ...LL(0, 1400) };   // 1.4 km off, and back
+
+function driftDay() {
+  const dayPath = pathOf([
+    ["12:00:00", FLAT], ["12:10:00", FLAT], ["12:50:00", DRIFT], ["13:30:00", FLAT], ["13:40:00", FLAT],
+  ]);
+  const stops = [stop("s-1", "09:00:00", "12:10:00", FLAT, "The berth"), stop("s-2", "13:45:00", "20:00:00", FLAT, "The berth")];
+  return { dayPath, stops };
+}
+
+test("a loop of fixes with next to no steps behind it is the phone drifting, not a walk", async () => {
+  const { dayPath, stops } = driftDay();
+  // without step readings the loop is a walk, as it always was
+  const base = await detectGapLoops(structuredClone(stops), dayPath, noFeatures);
+  assert.ok(base.stops.some(s => s.excursion), "no readings: the fixes alone make it a walk");
+  // 190 steps over ~2.8 km of route: the loop is rejected, whatever the fixes say
+  const drift = await detectGapLoops(structuredClone(stops), dayPath, { ...noFeatures, stepsIn: () => 190 });
+  assert.equal(drift.stops.some(s => s.excursion), false);
+  assert.ok(drift.loops.some(l => l.emitted === false && /drifted/.test(l.reason)));
+  // thousands of steps: a real walk, kept
+  const walked = await detectGapLoops(structuredClone(stops), dayPath, { ...noFeatures, stepsIn: () => 3600 });
+  assert.ok(walked.stops.some(s => s.excursion));
+  // a ride out and back takes few steps too, but at a pace above the drift bar (here ~5.6 km/h over the loop) it is not drift
+  const ride = pathOf([["12:00:00", FLAT], ["12:10:00", FLAT], ["12:25:00", DRIFT], ["12:40:00", FLAT], ["13:40:00", FLAT]]);
+  const rideStops = [stop("s-1", "09:00:00", "12:10:00", FLAT, "The berth"), stop("s-2", "13:45:00", "20:00:00", FLAT, "The berth")];
+  const rode = await detectGapLoops(structuredClone(rideStops), ride, { ...noFeatures, stepsIn: () => 40 });
+  assert.ok(rode.stops.some(s => s.excursion), "a ride's loop is kept");
+  // an unread window (null) is never "no steps"
+  const unread = await detectGapLoops(structuredClone(stops), dayPath, { ...noFeatures, stepsIn: () => null });
+  assert.ok(unread.stops.some(s => s.excursion));
+  // the off switch
+  process.env.JORI_LOOP_STEPS = "0";
+  try {
+    const off = await detectGapLoops(structuredClone(stops), dayPath, { ...noFeatures, stepsIn: () => 190 });
+    assert.ok(off.stops.some(s => s.excursion));
+  } finally { delete process.env.JORI_LOOP_STEPS; }
+});
