@@ -318,6 +318,24 @@ test("0.6 miles in five minutes beside 432 steps prints no distance, and the hea
   assert.equal(printedWalkMeters(d, [from, to]), 0);
 });
 
+test("a short walk between two stops at one place names no streets and no distance; a longer one keeps its line", () => {
+  const near = (e) => ({ ...e, lat: 10.1, lon: 20.2 });
+  const A = near(from), B = { ...near(to), lat: 10.1004 };          // 44 m apart
+  const stroll = { ...leg, routed_m: 200, straight_m: 150, walked_m: 200, steps: 567 };
+  const d = (l, b = B) => ({ ...day(null), stops: [A, b], path: { spine: [l], stats: {} } });
+  const line = text(movementHtml(d(stroll), A, B));
+  assert.match(line, /between stops, 567 steps/);
+  assert.doesNotMatch(line, /miles|along/);
+  assert.equal(printedWalkMeters(d(stroll), [A, B]), 0);
+  // a route over 250 m, or stops 60 m or more apart, is a walk with a line
+  assert.match(text(movementHtml(d({ ...stroll, routed_m: 300, walked_m: 300 }), A, B)), /Walked 0\.2 miles along First Street/);
+  const far = { ...B, lat: 10.1011 };                               // 120 m apart
+  assert.match(text(movementHtml(d(stroll, far), A, far)), /Walked 0\.1 miles along First Street/);
+  process.env.JORI_WALK_SAME_PLACE = "0";
+  try { assert.match(text(movementHtml(d(stroll), A, B)), /Walked 0\.1 miles along First Street/); }
+  finally { delete process.env.JORI_WALK_SAME_PLACE; }
+});
+
 test("the same route over steps that can cover it keeps its distance", () => {
   const d = day(stepsOf([190, 190, 190, 190, 190, 190]));   // ~1,100 steps over the same minutes
   const line = text(movementHtml(d, from, to));
