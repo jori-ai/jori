@@ -59,11 +59,11 @@ test("a meeting at the home stop splits it into blocks: Home, Meeting, Home", ()
   assert.deepEqual(heads, [
     "7:00am · Home",
     "9:30am · Team standup · 30 min · at Home",
-    "10:00am · Home",
+    "10:00am · Home · continued",
     "11:00am · Dan / Sam catch-up · 1h · at Home",
-    "12:00pm · Home",
+    "12:00pm · Home · continued",
     "2:00pm · Plumber · 1h · at Home",
-    "3:00pm · Home",
+    "3:00pm · Home · continued",
     "7:05pm · Bistro Example",
   ]);
   // the stop's prose prints once, in its first block; no journey between blocks of one stop
@@ -125,7 +125,7 @@ test("a time the user stated for an event replaces the calendar's on every copy,
   assert.ok(heads(d).includes("2:00pm · Cooking · 2h 30m · at Home"), heads(d).join(" | "));
   const applied = applyCorrectionEventTimes(d, [{ said_at: iso("19:25"), text: "I was cooking from 1pm to 4:30pm", events: { Cooking: { from: iso("13:00"), to: iso("16:30") } } }]);
   assert.equal(applied.length, 2, "the busy list's copy and the stop's copy");
-  assert.deepEqual(heads(d), ["7:45am · Home", "1:00pm · Cooking · 3h 30m · at Home", "4:30pm · Home"]);
+  assert.deepEqual(heads(d), ["7:45am · Home", "1:00pm · Cooking · 3h 30m · at Home", "4:30pm · Home · continued"]);
   assert.equal(home.calendar_event.duration_min, 210);
   assert.equal((attendedEvents(d).byStop["s-1"] || []).length, 1, "still one event, not the corrected one beside the original");
 });

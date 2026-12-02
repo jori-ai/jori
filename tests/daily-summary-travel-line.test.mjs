@@ -283,3 +283,53 @@ test("matched ground the router bridged across a quiet stay is not the walking p
   try { assert.equal(matchedSeenKm(dayPath), 6.1); } finally { delete process.env.JORI_PACE_SEEN_ONLY; }
 });
 }
+
+// ---- the email draws no line for a position jump, and no distance a walk's clock and steps contradict ----
+{
+const { movementHtml, printedWalkMeters } = _internal;
+const text = (h) => h.replace(/<[^>]+>/g, "");
+const U = (hms) => Date.parse(`2026-12-01T${hms}Z`);
+
+test("a leg marked position_jump prints no travel line; an unmarked one keeps it", () => {
+  const a = { id: "s-1", end: "12:01", end_ts_ms: U("17:01:00"), tz: "America/Toronto" };
+  const b = { id: "s-2", start: "12:43", start_ts_ms: U("17:43:00"), tz: "America/Toronto" };
+  const l = { from: "s-1", to: "s-2", duration_min: 42, distance_km: 162.1, mode: null };
+  const d = { date: "2026-12-01", tz: "America/Toronto", path: { spine: [] } };
+  assert.match(text(travelHtml(l, a, b, d)), /42 min .*to next\./);
+  assert.equal(travelHtml({ ...l, position_jump: true }, a, b, d), "");
+});
+
+const W0 = U("15:57:11"), W1 = U("16:02:53");   // five and a half minutes
+const walker = (id, e) => ({ id, start_ts_ms: e, end_ts_ms: e, start: "00:00", end: "00:00", tz: "America/Toronto", place: { name: id, source: "user_confirmed" } });
+const from = { ...walker("s-from", W0), end_ts_ms: W0, start_ts_ms: W0 - 20 * 60000 };
+const to = { ...walker("s-to", W1), start_ts_ms: W1, end_ts_ms: W1 + 20 * 60000 };
+const leg = { type: "leg", id: "l0", mode: "walking", start_ms: W0, end_ms: W1, routed_m: 906, straight_m: 605, walked_m: 906,
+  geometry: "map_matched", holes: [], hole_m: 0, fixes: 6, streets: ["First Street"], steps: 432 };
+const stepsOf = (perMin) => ({ total: 5000, covered: { from_ms: W0 - 3600000, to_ms: W1 + 3600000 },
+  per_min: { from_ms: Math.floor(W0 / 60000) * 60000, counts: perMin } });
+const day = (steps) => ({ date: "2026-12-01", tz: "America/Toronto", stops: [from, to], steps, path: { spine: [leg], stats: {} } });
+
+test("0.6 miles in five minutes beside 432 steps prints no distance, and the header does not count it", () => {
+  const d = day(stepsOf([86, 86, 86, 86, 86, 86]));
+  const line = text(movementHtml(d, from, to));
+  assert.doesNotMatch(line, /miles/);
+  assert.match(line, /between stops/);
+  assert.match(line, /steps/);
+  assert.equal(printedWalkMeters(d, [from, to]), 0);
+});
+
+test("the same route over steps that can cover it keeps its distance", () => {
+  const d = day(stepsOf([190, 190, 190, 190, 190, 190]));   // ~1,100 steps over the same minutes
+  const line = text(movementHtml(d, from, to));
+  assert.match(line, /Walked 0\.6 miles/);
+  assert.ok(printedWalkMeters(d, [from, to]) > 800);
+});
+
+test("with no step readings the route's distance stands, and the switch restores it", () => {
+  assert.match(text(movementHtml(day(null), from, to)), /Walked 0\.6 miles/);
+  process.env.JORI_WALK_STEPS_CEILING = "0";
+  try { assert.match(text(movementHtml(day(stepsOf([86, 86, 86, 86, 86, 86])), from, to)), /Walked 0\.6 miles/); }
+  finally { delete process.env.JORI_WALK_STEPS_CEILING; }
+});
+
+}
