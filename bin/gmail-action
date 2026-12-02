@@ -615,7 +615,7 @@ async function listIds(query, max = 500) {
 // sent? Answered from Gmail's own thread structure, not from language:
 // a message is a reply to the user when its thread already contains an older
 // message carrying the `SENT` label (i.e. one the user sent from their Gmail, or
-// that `gmail-action send --from <user address>` sent on their behalf).
+// that `gmail-action send|reply --from <user address>` sent on their behalf).
 // `email-send` traffic from the agent's own address goes via SMTP, never SENT, so an
 // agent-originated digest is correctly NOT counted as "an email the user sent".
 //
