@@ -123,3 +123,27 @@ test("dry run sends and records nothing", async () => {
   assert.equal(sent.email.length, 0);
   assert.ok(!fs.existsSync(stateFile));
 });
+
+test("listing pages: a followed weekly article is read and its events become rows; a failing page is skipped", async () => {
+  const reads = [];
+  const read = async (url) => {
+    reads.push(url);
+    if (url === "https://guide.example/broken") throw new Error("timeout");
+    if (url === "https://paper.example/arts") return { text: "index", links: [{ text: "Other story", href: "https://paper.example/x" }, { text: "The 15 Best Things to Do This Week", href: "https://paper.example/week-15" }] };
+    return { text: `page ${url}`, links: [] };
+  };
+  const run = async ({ prompt }) => ({ events: prompt.includes("week-15")
+    ? [{ title: "Street Fair", date: "2030-01-05", time: "", venue: "Main St", area: "Town", price: "Free", url: "https://paper.example/week-15", category: "festival" },
+       { title: "Old Thing", date: "2029-12-01", time: "", venue: "Hall", area: "", price: "", url: "", category: "music" }]
+    : [] });
+  const logs = [];
+  const rows = await R.pageRows("south", { metro: "metro_b", listing_pages: [
+    { url: "https://paper.example/arts", label: "Paper weekly", follow: "best things to do" },
+    { url: "https://guide.example/broken", label: "Broken" },
+  ] }, { today: "2030-01-01", w: { ahead_to: 180 }, run, log: (m) => logs.push(m), pageText: read });
+  assert.deepEqual(reads.sort(), ["https://guide.example/broken", "https://paper.example/arts", "https://paper.example/week-15"]);
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].title, "Street Fair");
+  assert.equal(rows[0].price_min, 0);
+  assert.ok(logs.some((l) => /Broken failed: timeout/.test(l)));
+});
