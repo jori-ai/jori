@@ -107,7 +107,7 @@ You (the agent) never run this sweep. If asked whether a P1 was closed by an uns
 A user requirement: replying to a P1 email closes it and its task. `bin/p1-reply-sweep` runs as **code** at the top of `trigger-p1-resolution-scan.sh`, every 30 min, before the unstar sweep. It lists live P1 threads (`label:p1 is:starred newer_than:30d`, REST `threads.list`), fetches only the threads whose `historyId` moved since the last tick (state: `data/p1-reply-sweep-seen.json`), and applies one structural rule from `lib/p1-reply.js`: **if the newest non-draft message in the thread carries Gmail's `SENT` label, every starred `p1` message older than it is resolved.** Each is handed to `p1-downgrade <id> --source reply`, which unlabels/unstars as usual and closes the linked Google Task.
 
 What that rule means in practice:
-- The user's reply from Gmail, or a `gmail-action send --from <owner address>` on their behalf, resolves the P1. A saved draft does not.
+- The user's reply from Gmail, or a `gmail-action reply <id> … --from <owner address>` on their behalf (it sends into the same thread), resolves the P1. A saved draft does not, and neither does a `gmail-action send`, which starts a new thread.
 - An inbound that lands *after* the reply keeps the thread live (newest message is not SENT) — and intake's `reply-to-me` has already re-stamped that inbound `p1` + star, so the task the new answer needs is created by normal triage.
 - The agent's own `email-send` replies go out over its own relay, never `SENT`, so they never count as the user replying.
 - The sweep is silent: no phone ping. A failed downgrade leaves that thread's watermark unadvanced, so it is retried next tick. Kill switch: `data/.p1-reply-sweep-off`.

@@ -57,7 +57,7 @@ email-send --to <to> --subject <subj> [--body <text> | --body-file <path>] [--ht
 
 ## Option C — use Gmail directly (on-behalf-of)
 
-If you want some emails sent FROM the user's actual Gmail (not from a Jori sender), that's a separate path — see the `gmail-action send --from <your address> ...` pattern in `agent/CLAUDE.md` § Outbound Email Policy. Requires the same Gmail OAuth flow as inbound triage (`docs/integrations/gmail.md`). Strict rule: only used when the user explicitly asks the agent to email a third party as themselves.
+If you want some emails sent FROM the user's actual Gmail (not from a Jori sender), that's a separate path — see the `gmail-action send --from <your address> ...` (new thread) and `gmail-action reply <messageId> ... --from <your address>` (answer in the same thread) patterns in `agent/CLAUDE.md` § Outbound Email Policy. Requires the same Gmail OAuth flow as inbound triage (`docs/integrations/gmail.md`). Strict rule: only used when the user explicitly asks the agent to email a third party as themselves.
 
 ## Mail to your own address skips the provider
 

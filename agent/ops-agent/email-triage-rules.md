@@ -185,7 +185,7 @@ This is a machine fact, not a judgment call, so ask the machine:
 ~/Dev/jori/bin/gmail-action reply-to-me <messageId>   # exit 0 = yes, 3 = no, 1 = error
 ```
 
-It answers from Gmail's own thread structure — the thread already contains an **older `SENT` message**, i.e. one the user sent from their Gmail or one `gmail-action send --from <the user's address>` sent on their behalf. (`email-send` traffic from Jori's own address goes out through SMTP2Go and never lands in `SENT`, so an agent-originated digest is correctly not counted as "an email the user sent.")
+It answers from Gmail's own thread structure — the thread already contains an **older `SENT` message**, i.e. one the user sent from their Gmail or one `gmail-action send` / `gmail-action reply` sent on their behalf with `--from <the user's address>`. (`email-send` traffic from Jori's own address goes out through SMTP2Go and never lands in `SENT`, so an agent-originated digest is correctly not counted as "an email the user sent.")
 
 **Exit 0 → P1**, whatever the sender (the JSON's `via` says whether the evidence is the thread or a recent SENT to that exact address — see § support case below), and regardless of any P2/P3 fast-path below. Standard Step 5 P1 handling: topical label + star + `p1`, **leave unread**, notify, create the task. (The one variant: when the responder is Jori's own address — Jori answering the user — it is still P1 + star + unread, but **no notify and no task**, per the Jori self-sent rule in Step 4. Pinging the user about Jori's own email is a loop.) The rationale is that they write to a person only when they want something back, so the answer is the most time-sensitive mail in the inbox — and it was routinely landing under a vendor/personal P3 fast-path.
 
@@ -441,7 +441,7 @@ This only applies to genuine instructions — a plain acknowledgment ("thanks", 
 **Never send an acknowledgment email into any thread.** This includes brief "On it", "Noted", "Got it", or "Plan: ..." replies into Gmail threads. Email conversations are not the phone channel — chat-style acks clutter threads and are never appropriate. Work silently. Only reply via `email-send` (via `email-inbound.md`) when you have a substantive result or response to deliver.
 
 ### Tools reference
-- `~/Dev/jori/bin/gmail-action` — label, archive, mark-read, star, unstar, draft, draft-reply via Gmail REST API (auto-refreshes OAuth token). `spam <messageId>` / `not-spam <messageId>` move a message into or out of Gmail's Spam folder (guarded, see Step 3). Also `reply-to-me <messageId>` — the Step 4a always-P1 check (exit 0 = it answers something the user sent, 3 = it doesn't, 1 = error → fail open)
+- `~/Dev/jori/bin/gmail-action` — label, archive, mark-read, star, unstar, draft, draft-reply via Gmail REST API (it also sends on the user's behalf, `send` and threaded `reply`, never as part of triage) (auto-refreshes OAuth token). `spam <messageId>` / `not-spam <messageId>` move a message into or out of Gmail's Spam folder (guarded, see Step 3). Also `reply-to-me <messageId>` — the Step 4a always-P1 check (exit 0 = it answers something the user sent, 3 = it doesn't, 1 = error → fail open)
 - `~/Dev/jori/bin/email-mem` — add/search/list/remove/test classification memories (SQLite FTS5)
 - `~/Dev/jori/bin/spam-filter` — block/allow/unblock/list sender and topic patterns (`block --scam --message <id>` for a confirmed scam, see Step 0b; `check --json` reports whether an entry is a scam)
 - `~/Dev/jori/data/spam-blocklist.json` — current blocklist data
