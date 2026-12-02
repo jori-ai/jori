@@ -46,7 +46,9 @@ test("windows: week, month (once), ahead only when new, free inside its horizon"
 });
 
 test("away note names the trip inside the next month only", () => {
-  assert.match(R.awayNote(["2026-12-23", "2026-12-24", "2027-01-01"], { today: TODAY }), /Dec 23 – Jan 1/);
+  assert.match(R.awayNote(["2026-12-23", "2026-12-24", "2026-12-25"], { today: TODAY }), /away Dec 23 – Dec 25,/);
+  // Two trips with home days between are two ranges, not one.
+  assert.match(R.awayNote(["2026-12-05", "2026-12-06", "2026-12-07", "2026-12-23", "2026-12-24"], { today: TODAY }), /away Dec 5 – Dec 7 and Dec 23 – Dec 24,/);
   assert.equal(R.awayNote(["2027-03-01"], { today: TODAY }), "");
 });
 
@@ -99,7 +101,7 @@ test("runReport: gates, grounds and caps the picks, renders and remembers", asyn
   assert.match(html, /runs through/);
   assert.match(html, /check availability/);
   assert.match(html, /Free/);
-  assert.match(html, /You&#39;re away|You're away/);
+  assert.match(html, /you&#39;re away Dec 24|you're away Dec 24/);
   assert.equal(sent.label[0], sent.email[0].subject);
   assert.match(sent.pointer[0].pointer, /1 this week/);
   const state = JSON.parse(fs.readFileSync(stateFile, "utf8"));
