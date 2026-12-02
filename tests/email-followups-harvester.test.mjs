@@ -2,7 +2,7 @@
 import { SYNTHETIC } from "./synthetic-instance.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { pickOldestOpenP1, pickTopOpenP1, followupUrgency, normaliseAsked, askedOut, recordAsk } from "../lib/p1-followups.mjs";
+import { pickOldestOpenP1, pickTopOpenP1, followupUrgency, normaliseAsked, askedOut, recordAsk, judgeNeedsReply, needsReplyState, interpretNeedsReply } from "../lib/p1-followups.mjs";
 
 const NOW = Date.parse("2026-10-09T12:00:00Z");
 const d = (days) => String(NOW - days * 86400000);
@@ -64,4 +64,15 @@ test("a stale ask is used up after 3 distinct days, not at the first emit; legac
   assert.equal(askedOut(a, "old"), true);
   assert.equal(recordAsk(a, "old", "2026-11-28").old.days.length, 3);
   assert.equal(askedOut(a, "never"), false);
+});
+
+test("needs-reply judge: confirmation is informational, a request needs a reply, errors fail open", async () => {
+  const hotel = { messageId: "h", subject: "Your booking is confirmed", from: "res@hotel.example", snippet: "Reservation 123, check-in Dec 3" };
+  const ask = { messageId: "q", subject: "Quick question", from: "a@b.c", snippet: "Can you send me the lease?" };
+  const decide = async ({ state }) => ({ value: state.subject.startsWith("Your booking") ? "informational" : "needs_reply" });
+  assert.equal(await judgeNeedsReply(hotel, { decide }), "informational");
+  assert.equal(await judgeNeedsReply(ask, { decide }), "needs_reply");
+  assert.equal(await judgeNeedsReply(hotel, { decide: async () => { throw new Error("down"); } }), "needs_reply");
+  assert.equal(needsReplyState(ask).body_start, "Can you send me the lease?");
+  assert.deepEqual(interpretNeedsReply({ needs_reply: { choice: "informational", confidence: 0.9 } }), { value: "informational", confidence: 0.9 });
 });
