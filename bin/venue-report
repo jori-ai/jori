@@ -1,0 +1,38 @@
+#!/usr/bin/env node
+// venue-report — run one scheduled entertainment report end to end, no agent turn.
+//
+//   venue-report <name> [--dry-run] [--html <file>]
+//   venue-report --list
+//
+// Reports are this installation's (agent/local/config/venue-report.json
+// `reports` / `reports_file`; lib/venue-events/report.mjs). One that is not
+// configured is off: exit 0, nothing run. --dry-run prints the picks (and with
+// --html writes the email it would send) and sends / records nothing.
+//
+// Its model calls run on the Max subscription (lib/max-judge.js), so a
+// schedule kicks it inside the GUI session: agent/scripts/trigger-venue-report.sh
+// → launchd ai.claude.venue-report.
+
+import fs from "node:fs";
+import { reportConfig, runReport } from "../lib/venue-events/report.mjs";
+
+const args = process.argv.slice(2);
+const cfg = reportConfig();
+if (args.includes("--list")) { console.log(Object.keys(cfg.reports).join("\n")); process.exit(0); }
+const name = args.find((a) => !a.startsWith("--") && args[args.indexOf(a) - 1] !== "--html");
+if (!name) { console.error(`usage: venue-report <${Object.keys(cfg.reports).join("|") || "name"}> [--dry-run] [--html <file>]`); process.exit(2); }
+const rc = cfg.reports[name];
+if (!rc) { console.log(JSON.stringify({ report: name, reason: "report not configured (agent/local/config/venue-report.json)" })); process.exit(0); }
+const dryRun = args.includes("--dry-run");
+const htmlOut = args.includes("--html") ? args[args.indexOf("--html") + 1] : null;
+const stamp = () => new Date().toISOString();
+try {
+  const t0 = Date.now();
+  const res = await runReport(name, rc, { dryRun, voice: cfg.voice, log: (m) => console.error(`${stamp()} ${m}`) });
+  if (htmlOut && res.html) fs.writeFileSync(htmlOut, res.html);
+  const { html, ...rest } = res;
+  console.log(JSON.stringify({ report: name, ...rest, ms: Date.now() - t0 }, null, dryRun ? 2 : 0));
+} catch (e) {
+  console.error(`${stamp()} [${name}] FAILED: ${e?.stack || e}`);
+  process.exit(e?.fatal ? 3 : 1);
+}

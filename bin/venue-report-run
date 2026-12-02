@@ -1,0 +1,12 @@
+#!/bin/bash
+# venue-report-run — every configured venue report, one after another
+# (launchd ai.claude.venue-report). `venue-report-run <name>` runs one.
+# A report decides itself whether it has anything to send.
+cd "$(dirname "$0")/.." || exit 1
+NODE="${JORI_NODE:-node}"
+names="${1:-$("$NODE" bin/venue-report --list)}"
+code=0
+for n in $names; do
+  "$NODE" bin/venue-report "$n" || code=$?
+done
+exit $code
