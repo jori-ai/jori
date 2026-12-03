@@ -690,7 +690,7 @@ Full descriptions: hum-detail.md § State files.
 | `data/hum-lane-quiesce-state.json` | auto-quiesce streaks (`lib/hum-lane-quiesce.mjs`); `jori hum lane enable <name>` re-enables a lane |
 | `data/hum-cache/<topic>.json` | per-topic harvester cache (incl. `situation-memo.json`) |
 | `data/hum-last-harvest.json` | latest COMMIT-mode harvest — `hum-run-log append` copies its candidates into the trace |
-| `data/decision-lane-state.json` | `decisions` lane: `asked[]` (`{ref, at, message_id, prompt_id, answered_at?}`) and the built card per ref (`cards`); written by `decision-ask` / `decision-answer` (`lib/decision-queue.mjs`). The decisions themselves live in `improvement-plan-state.json` / `cost-efficiency-review-state.json` `questions[]`, and the answer is written back there |
+| `data/decision-lane-state.json` | `decisions` lane: `asked[]` (`{ref, at, message_id, prompt_id, answered_at?}`), the built card per ref (`cards`), and `held[]` (`{ref, held_at, by, reason, times}`: a card the precheck or speak gate held is left out for 3 days, or for 14 once it has been held twice within 14 days); written by `decision-ask` / `decision-answer` (`lib/decision-queue.mjs`). The decisions themselves live in `improvement-plan-state.json` / `cost-efficiency-review-state.json` `questions[]`, and the answer is written back there |
 | `data/hum-seen.json` | per-subject dedup |
 | `data/hum-feedback.jsonl` | reactions |
 | `data/hum-runs.jsonl` | append-only decision log |
