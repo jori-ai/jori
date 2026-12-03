@@ -346,6 +346,18 @@ def _replies(message_ids):
     return by
 
 
+def _answer_kind(reply, prompt):
+    """How the user answered a card: "tapped" when the reply is one of OUR option labels
+    (or values) verbatim, else "typed" (their own words, threaded to the card). Set
+    membership over our own strings, never a reading of what they meant (Rule #0b).
+    A typed reply is still the card's answer: it was written to THIS card, and the chat
+    agent files it with the card's own command (lib/card-reply-hint.mjs)."""
+    said = (reply.get("content") or "").strip()
+    labels = {o.get("label") for o in prompt.get("options", [])}
+    labels |= {o.get("value") for o in prompt.get("options", []) if o.get("value")}
+    return "tapped" if said in labels else "typed"
+
+
 GUESS_KINDS = {"location_stop"}  # cards whose default `findme guess` knows how to apply
 
 
@@ -385,8 +397,9 @@ def cmd_sweep(a):
     for row, p in items:
         mid = str(row["id"])
         rs = replies.get(mid, [])
-        if any(r.get("role") == "user" for r in rs):
-            skipped.append((mid, "answered by tap"))
+        ans = next((r for r in rs if r.get("role") == "user"), None)
+        if ans:
+            skipped.append((mid, f"answered by {'tap' if _answer_kind(ans, p) == 'tapped' else 'typed reply'}"))
             continue
         if any((r.get("metadata") or {}).get("choice_default") for r in rs):
             skipped.append((mid, "old sweep line (nothing was recorded)"))
@@ -425,10 +438,12 @@ def cmd_list(a):
     for row, p in items:
         mid = str(row["id"])
         rs = replies.get(mid, [])
-        tap = next((r["content"] for r in rs if r.get("role") == "user"), None)
+        ans = next((r for r in rs if r.get("role") == "user"), None)
+        tap = ans["content"] if ans else None
+        how = _answer_kind(ans, p) if ans else None
         dflt = next(((r.get("metadata") or {}).get("choice_default") for r in rs
                      if (r.get("metadata") or {}).get("choice_default")), None)
-        state = (f"tapped: {tap}" if tap else
+        state = (f"{how}: {tap}" if tap else
                  (f"open (old sweep line claimed {dflt}; nothing was recorded)" if dflt else "open"))
         print(f"{row['created_at'][:19]}  {mid[:8]}  {p.get('kind'):<16} {state}")
         for o in p["options"]:
