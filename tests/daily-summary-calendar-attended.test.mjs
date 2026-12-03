@@ -343,3 +343,63 @@ test("the email and the wiki page print a continuation's prose under its own hea
   assert.ok(!render.assemble(skeleton, { prose: { "s-1": "MORNING" } }).includes("{{PROSE"));
   assert.ok(!render.assemble(skeleton, { prose: { "s-1~1": "NOT PRINTED" } }).includes("NOT PRINTED"));
 });
+
+// A meeting its record says only PARTLY happened is not worded as one that took place. A recurring
+// video call whose room was open 21 minutes with only the user in it (the invitee had declined) read
+// "took place on Zoom" under "Events not matched", and as a plain block with no word of it inside a
+// stop, so the review rejected the day. The record carries the reason in its own words; the block's
+// line and the unmatched list now say "only partly took place" with it (JORI_RECORD_PARTLY_NOTE=0
+// restores the plain wording).
+const PARTLY_REASON = "The room was open 10:00-10:21am with only you in it; Pat declined the invite and no one else joined.";
+const partlyRecord = (over = {}) => ({ summary: "Sync with Pat", calendar: { start: iso("10:00"), end: iso("10:30"), location: "https://zoom.example/j/1" },
+  happened: { value: "partly" }, where: { mode: "virtual", platform: "zoom", stop_id: "s-1" },
+  start: iso("10:00"), end: iso("10:21"), participants: { names: [] }, what: null, reason: PARTLY_REASON, ...over });
+const partlyDay = (rec, withStop = true) => ({ date: "2026-11-25", tz: TZ, tzs: [TZ],
+  stops: withStop ? [stop("s-1", "08:00", "18:00", "Home", { address: "12 Palm Way, Springfield" })] : [],
+  travel_legs: [], unmatched_calendar_events: [], calendar_busy: [], meeting_records: { status: "ok", records: [rec] } });
+const flatText = (html) => html.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
+
+test("a partly-held meeting block carries the record's reason under its header", () => {
+  const d = partlyDay(partlyRecord());
+  const page = flatText(render.assemble(render.buildSkeleton(d, {}), { prose: {} }));
+  assert.match(page, /Only partly took place: The room was open 10:00-10:21am with only you in it; Pat declined the invite and no one else joined\./);
+  assert.match(render.buildMarkdown(d, { prose: {} }), /Only partly took place: The room was open/);
+});
+
+test("a meeting that fully happened keeps its own line and gains no partly note", () => {
+  const d = partlyDay(partlyRecord({ happened: { value: "yes" }, what: { text: "You went over the plan." }, participants: { names: ["Pat"] } }));
+  const page = flatText(render.assemble(render.buildSkeleton(d, {}), { prose: {} }));
+  assert.match(page, /You went over the plan\./);
+  assert.ok(!/partly/i.test(page), page);
+});
+
+test("a partly-held meeting with its own line keeps it and adds the reason; with no reason it still says partly", () => {
+  const own = flatText(render.assemble(render.buildSkeleton(partlyDay(partlyRecord({ what: { text: "You looked at the roadmap alone." } })), {}), { prose: {} }));
+  assert.match(own, /You looked at the roadmap alone\. Only partly took place: The room was open/);
+  const bare = flatText(render.assemble(render.buildSkeleton(partlyDay(partlyRecord({ reason: null })), {}), { prose: {} }));
+  assert.match(bare, /Only partly took place\./);
+});
+
+test("a partly-held meeting no stop holds is listed as only partly taking place, never as taking place", () => {
+  const d = partlyDay(partlyRecord({ where: { mode: "virtual", platform: "zoom", stop_id: null } }), false);
+  const listed = eventsNotMatched(d);
+  assert.equal(listed.length, 1);
+  assert.match(listed[0]._note, /^only partly took place on Zoom \(The room was open 10:00-10:21am with only you in it; Pat declined/);
+});
+
+test("a long partly reason is cut at a word boundary, and no dash the outbound gate refuses reaches the page", () => {
+  const long = `${"The room stayed open while nobody joined, ".repeat(12)}and then it closed — nobody came.`;
+  const page = render.assemble(render.buildSkeleton(partlyDay(partlyRecord({ reason: long })), {}), { prose: {} });
+  const line = flatText(page).match(/Only partly took place: (.*?)(?: \d{1,2}:\d{2}|$)/)[1];
+  assert.ok(line.endsWith("..."), line.slice(-40));
+  assert.ok(!/[—–]/.test(page));
+  assert.ok(line.length <= 270, String(line.length));
+});
+
+test("JORI_RECORD_PARTLY_NOTE=0 restores the plain wording", () => {
+  process.env.JORI_RECORD_PARTLY_NOTE = "0";
+  try {
+    assert.equal(eventsNotMatched(partlyDay(partlyRecord({ where: { mode: "virtual", platform: "zoom", stop_id: null } }), false))[0]._note, "took place on Zoom");
+    assert.ok(!/partly/i.test(flatText(render.assemble(render.buildSkeleton(partlyDay(partlyRecord()), {}), { prose: {} }))));
+  } finally { delete process.env.JORI_RECORD_PARTLY_NOTE; }
+});
