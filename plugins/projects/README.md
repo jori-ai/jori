@@ -34,10 +34,16 @@ counterpart for the things the user works on.
   `jobs/project-work.md`, `bin/project-work-trigger`) within a weekly share of
   the allowance, and every result comes back for review (a draft PR, a Face-ID
   card, an unshared Google Doc).
+- **Outside trackers:** a project with a tracker of its own (a quotes board,
+  an issue tracker) stays in step with it: that tracker's tool records each
+  change with `projects update add --project <id> --text … [--ref <key>]`. It
+  goes into the ledger, shows at once under the page's code-written
+  `## Just in`, and queues the page; the nightly job folds it into the page and
+  its tasks, then `projects update fold` clears it.
 - **Turn on:** `jori plugin enable projects`.
 - **Settings:** `agent/local/config/projects.json` (defaults in `config.defaults.json`).
 - **Needs:** `gog` signed in for Calendar and Tasks; the wiki.
-- **Commands:** `plugins/projects/bin/projects gather|list|show|write-section|create|reviewed|task …`.
+- **Commands:** `plugins/projects/bin/projects gather|list|show|write-section|create|reviewed|task …|update add|list|fold`.
 - **Tells the user:** one email when a project page is added, adopted or
   changes status (and on the first run); a Sunday review; a review email when
   Jori finished project work; follow-ups on slipped tasks through the hum.

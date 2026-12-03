@@ -18,6 +18,9 @@
 //                   follow-up a week each.
 //   Jori's work     workQueue() and workBudget(): which tasks Jori may work on
 //                   tonight, and how much of the week's allowance that lane spent.
+//   Outside updates addUpdate() … foldUpdates(): a change in a tracker the project
+//                   keeps elsewhere, recorded in `updates`, shown on the page under
+//                   `## Just in` and queued (`meta.refresh`) for the nightly turn.
 //
 // Deciding what a task is, who owns it, and whether it is done is the model's
 // (Rule #0b); this file only stores, syncs and renders.
@@ -376,6 +379,146 @@ function injectTasks(section, tasksMd) {
   return kept.map((c) => c.join("\n").replace(/\n+$/, "")).join("\n\n").trim(); // lang-regex-ok: trailing newlines of a markdown chunk
 }
 
+// ── outside updates: progress recorded in another tracker ─────────────────────
+//
+// A project can have a tracker of its own outside Jori (a quotes board, an
+// issue tracker). When that tracker changes, its tool records the change here
+// (`projects update add`) so the project's record and its page keep up with
+// it: the update goes into the ledger, the project joins the refresh queue,
+// and the page's code-written `## Just in` section shows it at once. The
+// nightly projects turn reads the queue in its bundle, folds each update into
+// the page's own sections (and the tasks it settles), then marks it folded
+// (`projects update fold`), which takes it off `## Just in`. Code only stores
+// and renders; what an update means for the project is the turn's to decide.
+
+const UPDATES_HEADING = "## Just in";
+const UPDATE_KEEP_DAYS = 30;
+const UPDATES_ON_PAGE = 12;
+
+function newUpdateId(updates) {
+  const taken = new Set(updates.map((u) => u.id));
+  for (;;) {
+    const id = `pu-${crypto.randomBytes(3).toString("hex")}`;
+    if (!taken.has(id)) return id;
+  }
+}
+
+function clipText(s, n) {
+  const t = String(s == null ? "" : s).split("\n").map((l) => l.trim()).filter(Boolean).join(" ").trim();
+  return t.length > n ? `${t.slice(0, n - 1)}…` : t;
+}
+
+/**
+ * Record one change from an outside tracker and queue the project's page for
+ * the nightly refresh. Idempotent on `ref`: the same change recorded twice
+ * (the tool's own write, then a later sweep of the tracker) is kept once.
+ */
+function addUpdate(ledger, f, { now = Date.now() } = {}) {
+  if (!f || !f.project) throw new Error("--project is required");
+  const text = clipText(f.text, 400);
+  if (!text) throw new Error("--text is required (what changed)");
+  if (!Array.isArray(ledger.updates)) ledger.updates = [];
+  if (!ledger.meta.refresh) ledger.meta.refresh = {};
+  const ref = f.ref ? String(f.ref) : null;
+  if (ref) {
+    const dup = ledger.updates.find((u) => u.project === f.project && u.ref === ref);
+    if (dup) return { update: dup, duplicate: true };
+  }
+  const recorded = new Date(now).toISOString();
+  const at = f.at && !Number.isNaN(Date.parse(f.at)) ? new Date(f.at).toISOString() : recorded;
+  const u = {
+    id: newUpdateId(ledger.updates), project: f.project, at,
+    source: clipText(f.source || "outside", 60), subject: f.subject ? clipText(f.subject, 120) : null,
+    text, ref, by: f.by || null, recorded_at: recorded, folded_at: null,
+  };
+  ledger.updates.push(u);
+  const q = ledger.meta.refresh[f.project] || { queued_at: recorded, updates: 0 };
+  q.updates += 1;
+  q.last_at = recorded;
+  ledger.meta.refresh[f.project] = q;
+  return { update: u, duplicate: false };
+}
+
+/** A project's updates the nightly turn has not folded into the page yet, oldest first. */
+function pendingUpdates(ledger, projectId) {
+  return (ledger.updates || []).filter((u) => u.project === projectId && !u.folded_at)
+    .sort((a, b) => a.at.localeCompare(b.at) || a.recorded_at.localeCompare(b.recorded_at));
+}
+
+/** The projects waiting for a refresh, with their pending updates (longest waiting first). */
+function refreshQueue(ledger) {
+  const q = (ledger.meta && ledger.meta.refresh) || {};
+  return Object.entries(q)
+    .map(([project, v]) => ({
+      project, queued_at: v.queued_at, last_at: v.last_at || v.queued_at,
+      updates: pendingUpdates(ledger, project).map((u) => ({ id: u.id, at: u.at, source: u.source, subject: u.subject, text: u.text })),
+    }))
+    .sort((a, b) => String(a.queued_at).localeCompare(String(b.queued_at)) || a.project.localeCompare(b.project));
+}
+
+/**
+ * The page has caught up with a project's updates: mark them folded and take
+ * the project off the refresh queue. Folded updates older than a month are
+ * pruned. Returns how many were folded.
+ */
+function foldUpdates(ledger, projectId, { now = Date.now(), by = null, through = null } = {}) {
+  const stampAt = new Date(now).toISOString();
+  // `through`: only the updates recorded by then (the bundle the turn read); a
+  // later one stays pending, on the page and in the queue.
+  const until = through && !Number.isNaN(Date.parse(through)) ? Date.parse(through) : Infinity;
+  let n = 0;
+  for (const u of ledger.updates || []) {
+    if (u.project === projectId && !u.folded_at && Date.parse(u.recorded_at) <= until) { u.folded_at = stampAt; u.folded_by = by || "projects"; n += 1; }
+  }
+  if (ledger.meta && ledger.meta.refresh) {
+    const left = pendingUpdates(ledger, projectId);
+    if (!left.length) delete ledger.meta.refresh[projectId];
+    else ledger.meta.refresh[projectId] = { queued_at: left[0].recorded_at, last_at: left[left.length - 1].recorded_at, updates: left.length };
+  }
+  const cutoff = now - UPDATE_KEEP_DAYS * DAY_MS;
+  if (Array.isArray(ledger.updates)) ledger.updates = ledger.updates.filter((u) => !u.folded_at || Date.parse(u.folded_at) >= cutoff);
+  return n;
+}
+
+/** `## Just in`: the project's pending outside updates, newest first, or null when there are none. */
+function renderUpdatesSection(ledger, projectId, { max = UPDATES_ON_PAGE } = {}) {
+  const pending = pendingUpdates(ledger, projectId).slice().reverse();
+  if (!pending.length) return null;
+  const tz = instanceValue("tz") || "UTC";
+  const day = (iso) => { try { return new Date(iso).toLocaleDateString("en-CA", { timeZone: tz }); } catch { return String(iso).slice(0, 10); } };
+  const lines = [UPDATES_HEADING];
+  for (const u of pending.slice(0, max)) {
+    lines.push(`- ${day(u.at)} · ${u.source}${u.subject ? ` · ${u.subject}` : ""}: ${u.text}`);
+  }
+  if (pending.length > max) lines.push(`- … and ${pending.length - max} earlier`);
+  return lines.join("\n");
+}
+
+// Put the code-written `## Just in` section into a block's sections, right
+// after `## Tasks` (else after `## What you might need`); an older copy is
+// replaced, and with no pending updates it is removed. Markdown structure only.
+function injectUpdates(section, updatesMd) {
+  const chunks = [];
+  for (const line of String(section || "").split("\n")) {
+    if (line.startsWith("## ") || !chunks.length) chunks.push([line]);
+    else chunks[chunks.length - 1].push(line);
+  }
+  const kept = chunks.filter((c) => c[0].trim() !== UPDATES_HEADING);
+  if (updatesMd) {
+    let i = kept.findIndex((c) => c[0].trim() === "## Tasks");
+    if (i === -1) i = kept.findIndex((c) => c[0].trim() === "## What you might need");
+    const at = i === -1 ? kept.length : i + 1;
+    kept.splice(at, 0, [...updatesMd.split("\n"), ""]);
+  }
+  return kept.map((c) => c.join("\n").replace(/\n+$/, "")).join("\n\n").trim(); // lang-regex-ok: trailing newlines of a markdown chunk
+}
+
+/** Every code-written section of a project's block (`## Tasks`, `## Just in`), rendered from the ledger. */
+function injectCode(section, ledger, projectId, { now = Date.now() } = {}) {
+  const withTasks = injectTasks(section, renderTasksSection(ledger, projectId, { now }));
+  return injectUpdates(withTasks, renderUpdatesSection(ledger, projectId));
+}
+
 // ── Google Tasks sync ────────────────────────────────────────────────────────
 
 function gtaskNotes(t, projectName) {
@@ -571,6 +714,7 @@ function bundleView(ledger, projects, { now = Date.now(), cfg = {} } = {}) {
     tasks,
     slipped: slipped(ledger, { now, nudgeEveryDays: cfg.nudge_every_days || 7 }),
     deep_review: deepReviewList(projects, ledger, { n: cfg.deep_reviews_per_night || 5, now }),
+    refresh: refreshQueue(ledger),
     work_budget: workBudget({ now, cap: cfg.work_weekly_share ?? 0.05 }),
   };
 }
@@ -582,6 +726,7 @@ module.exports = {
   slipped, markNudged, deepReviewList,
   workQueue, approveWork, startWork, recordWork, workBudget,
   renderTasksSection, injectTasks,
+  UPDATES_HEADING, addUpdate, pendingUpdates, refreshQueue, foldUpdates, renderUpdatesSection, injectUpdates, injectCode,
   syncGoogle, gogTasksAdapter, markerIn, gtaskNotes, bundleView,
   joriCompletionTest,
 };

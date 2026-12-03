@@ -39,9 +39,20 @@
 //   projects task work-budget [--json]   The project-work lane's share of the week so far.
 //   projects task sync [--dry-run]       Two-way sync with Google Tasks. Network: un-sandboxed only.
 //
+// Outside updates (a tracker the project keeps elsewhere, e.g. a quotes board):
+//   projects update add --project <id> --text "<what changed>" [--source "<tracker>"]
+//                       [--subject "<who or what>"] [--ref <key>] [--at <ISO>] [--by <who>]
+//                                        Record it in the ledger, queue the page for the nightly
+//                                        refresh, and show it under `## Just in` now. --ref makes
+//                                        it idempotent (the same change recorded twice is kept once).
+//   projects update list [--project <id>] [--all] [--json]   Pending updates (--all: folded too) and the queue.
+//   projects update fold --project <id> [--through <ISO>] [--by <who>]   The page has caught up: mark its
+//                                        updates folded (with --through, only those recorded by then: the
+//                                        bundle's generated_at), take them off the queue and `## Just in`.
+//
 // The block holds `## Goal` and `## What you might need` (both required) and
-// whatever else the playbook asks for; `## Tasks` is always written by code from
-// the ledger. Everything outside the block is left as it is.
+// whatever else the playbook asks for; `## Tasks` and `## Just in` are always
+// written by code from the ledger. Everything outside the block is left as it is.
 
 "use strict";
 
@@ -321,7 +332,44 @@ function taskCmd(sub) {
   return 1;
 }
 
+// Outside updates (lib/project-tasks.js § outside updates): a tracker the
+// project keeps elsewhere records its changes here, the page shows them under
+// `## Just in` at once, and the nightly turn folds them in.
+function updateCmd(sub) {
+  const project = str("project");
+  if (sub === "add") {
+    if (!project) die("update add needs --project <page id>");
+    const row = ws().getPage(project);
+    if (!row) die(`no wiki page ${project}`, 3);
+    if (pr.frontmatterOf(row).entity !== "project") die(`${project} is not a project page`, 3);
+    const r = pt.withLock((l) => pt.addUpdate(l, {
+      project, text: str("text"), source: str("source"), subject: str("subject"), ref: str("ref"), at: str("at"), by: str("by"),
+    }));
+    const refreshed = r.duplicate ? [] : refresh([project]);
+    console.log(JSON.stringify({ id: r.update.id, project, duplicate: r.duplicate, queued: !r.duplicate, refreshed }));
+    return 0;
+  }
+  if (sub === "list") {
+    const l = pt.load();
+    const rows = (l.updates || []).filter((u) => (flag("all") || !u.folded_at) && (!project || u.project === project))
+      .sort((a, b) => b.at.localeCompare(a.at));
+    if (flag("json")) { console.log(JSON.stringify({ updates: rows, queue: pt.refreshQueue(l) }, null, 1)); return 0; }
+    for (const u of rows) console.log(`${u.id}  ${u.at.slice(0, 16)}  ${u.folded_at ? "folded " : "pending"}  ${u.project.padEnd(36)} ${u.source}${u.subject ? ` · ${u.subject}` : ""}: ${u.text}`);
+    return 0;
+  }
+  if (sub === "fold") {
+    if (!project) die("update fold needs --project <page id>");
+    const n = pt.withLock((l) => pt.foldUpdates(l, project, { by: str("by"), through: str("through") }));
+    console.log(JSON.stringify({ project, folded: n, refreshed: n ? refresh([project]) : [] }));
+    return 0;
+  }
+  console.error("usage: projects update add|list|fold (see the header of this file)");
+  return 1;
+}
+
 function main() {
+  if (cmd === "update") return updateCmd(args[1]);
+
   if (cmd === "gather") {
     const out = flag("out") || path.join(installTools(), "data", "projects", "bundle.json");
     const b = pr.gather({ deepAll: !!flag("deep-all") });
@@ -373,7 +421,7 @@ function main() {
     if (!row) die(`no wiki page ${id}`);
     if (row.pin_locked) die(`${id} is pin_locked; ask through the hum instead`, 3);
     if (["day", "week", "month"].includes(row.type)) die(`${id} is an episodic page`, 3);
-    const withTasks = pt.injectTasks(section, pt.renderTasksSection(pt.load(), id));
+    const withTasks = pt.injectCode(section, pt.load(), id);
     const withBlock = pr.renderBlock(row.raw_md, { section: withTasks, status });
     const { frontmatterText, body } = store.splitFrontmatter(withBlock);
     const fm = { ...store.parseFrontmatterText(frontmatterText), entity: "project", project_status: status };
@@ -394,7 +442,7 @@ function main() {
       description: flag("description"),
       scope: typeof flag("scope") === "string" ? flag("scope") : null,
       intro: readArg(flag("intro"), "--intro"),
-      section: pt.injectTasks(readArg(flag("section"), "--section"), pt.renderTasksSection(pt.load(), id)),
+      section: pt.injectCode(readArg(flag("section"), "--section"), pt.load(), id),
       status: flag("status"),
     });
     const out = store.savePage(id, raw, { editedBy: flag("by") || "projects" });

@@ -44,6 +44,7 @@ $P list --json
 | `ledger.tasks[]` | The project task ledger: every open task and those closed in the last 14 days (`id`, `project`, `title`, `owner` user/jori/other, `due`, `status`, `why`, `slips`, `jori` {mode, size, state, approved, result}, `on_task_list`). |
 | `ledger.slipped[]` | The user's open tasks past their date that have not been followed up in the last week (`days_late`, `times_slipped`). |
 | `ledger.deep_review[]` | Tonight's deep-review rotation: the active and upcoming projects reviewed longest ago. |
+| `ledger.refresh[]` | Projects whose outside tracker changed since their page was last written (`project`, `queued_at`, `updates[]`: `at`, `source`, `subject`, `text`), recorded by that tracker's tool with `projects update add`. Each update is newer evidence than anything else in the bundle about that project: refresh these pages first (Step 5). |
 | `ledger.work_budget` | Jori's project-work lane: `share` of the weekly allowance spent in 7 days against its `cap`. |
 | `weekday` | Tonight's weekday (Sunday = the weekly review, Step 8). |
 | `deep_all` | `true` on an on-demand run (`projects-trigger --deep-all`): every live project is in `ledger.deep_review`, and the point of the run is the deep review, above all the work Jori can take on. Do Step 4 for all of them; skip the Sunday email. |
@@ -134,7 +135,15 @@ The block (headings exactly as written here; the first two are required, and `wr
 - **`## Related`** (when any): other wiki pages about this project or a parent one, `[[id|Name]]`.
 - **`## Open`** (when any): what is not known.
 
-- **`## Tasks`** is written by code from the ledger every time the block is saved. Do not write it; anything under that heading in your section is replaced.
+- **`## Tasks`** and **`## Just in`** are written by code from the ledger every time the block is saved. Do not write them; anything under those headings in your section is replaced.
+
+**Pages in `ledger.refresh` first.** Each queued update is a change the project's own tracker recorded today (a firm's stage moved, a visit date set, a quote in): fold it into the sections it changes (a date into `## Coming up`, what happened into `## Lately`, a need met or a new one in `## What you might need`), close or add the tasks it settles (Step 4), and drop whatever it makes stale (a walkthrough listed as unconfirmed that is now confirmed). Then, after `write-section`, mark the page caught up:
+
+```bash
+$P update fold --project <id> --through <the bundle's generated_at>
+```
+
+That takes the updates you read off `## Just in` and the queue; one recorded after the bundle was gathered stays for the next night. Fold only a page you rewrote tonight; a project whose page you could not write stays queued for the next night.
 
 Rules for every line:
 - **Start from the current block, never from scratch.** What the dream or the user corrected stays corrected unless newer evidence overturns it; a `(dream: …)` line is never dropped for being absent from tonight's sources.
@@ -217,7 +226,7 @@ Then `digest-deliver` with `--pointer "<the most important thing slipping or due
 ## Guardrails
 
 - **Wiki, the task ledger and the hum reservoir only.** Never create, edit or complete a calendar event; never call `gog` (the user's task list changes only through the ledger, by `projects-task-sync`); never message anyone but the run email.
-- Writes go only through `projects write-section|create|reviewed`, `projects task …`, `wiki-people concept-add`, `hum-ideas-append` and the Step 8 `digest-deliver`. Never hand-edit the block markers, never edit text outside the block on an existing page (other writers own it), never touch `day`/`week`/`month` or `pin_locked` pages (`write-section` refuses them; ask instead).
+- Writes go only through `projects write-section|create|reviewed`, `projects task …`, `projects update fold`, `wiki-people concept-add`, `hum-ideas-append` and the Step 8 `digest-deliver`. Never hand-edit the block markers, never edit text outside the block on an existing page (other writers own it), never touch `day`/`week`/`month` or `pin_locked` pages (`write-section` refuses them; ask instead).
 - Never delete, merge or retire a project page; a finished project is `done`.
 - No health specifics, contact details or verbatim message text on a page; financial specifics only per `settings.money_on_pages`, and never account numbers.
 - Rule #0b: deciding what is one project and what the user meant is your judgment as a model; never add keyword matching over titles to this pipeline.
