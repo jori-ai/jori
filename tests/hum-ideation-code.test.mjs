@@ -264,3 +264,128 @@ test("claim-check text keeps subject, rationale and why_now as separate sentence
     "Cancel the analytics trial is due Oct 15 -- is that the billing day? A new task. Due within a week!",
   );
 });
+
+// ── Rule 13: an idea claim-check dropped is remembered for 72 hours and the
+// same idea, reworded, is refused before claim-check runs again; a different
+// follow-up on the same matter is not. Rule 13 has its own bar (0.92) because it
+// compares whole checked texts, where a real follow-up scores about 0.86. A
+// stand-in claim-check counts its calls; an Ollama-shaped HTTP server returns
+// fixed vectors so each pair's cosine is exact: the dropped idea, a reworded
+// repeat at 0.95, and a follow-up at 0.865.
+import http from "node:http";
+import { spawn } from "node:child_process";
+
+{
+  const DIM = 8;
+  const unit = (i) => Array.from({ length: DIM }, (_, k) => (k === i ? 1 : 0));
+  const VECS = {
+    "zq-dropped": unit(0),
+    "zq-repeat": [0.95, Math.sqrt(1 - 0.95 ** 2), 0, 0, 0, 0, 0, 0],
+    "zq-followup": [0.865, 0, Math.sqrt(1 - 0.865 ** 2), 0, 0, 0, 0, 0],
+  };
+  const vecFor = (prompt) => {
+    for (const [tag, v] of Object.entries(VECS)) if (String(prompt).includes(tag)) return v;
+    return unit(7); // anything else: unrelated to all of the above
+  };
+  async function fixedEmbedder() {
+    const server = http.createServer((req, res) => {
+      let body = "";
+      req.on("data", (c) => { body += c; });
+      req.on("end", () => {
+        const { prompt } = JSON.parse(body || "{}");
+        res.setHeader("content-type", "application/json");
+        res.end(JSON.stringify({ embedding: vecFor(prompt) }));
+      });
+    });
+    await new Promise((r) => server.listen(0, "127.0.0.1", r));
+    return { url: `http://127.0.0.1:${server.address().port}`, close: () => new Promise((r) => server.close(r)) };
+  }
+  function stubClaimCheck(dir, verdicts) {
+    const calls = path.join(dir, "cc-calls.txt");
+    const p = path.join(dir, "claim-check-stub.mjs");
+    fs.writeFileSync(p, `#!/usr/bin/env node
+import fs from "node:fs";
+const n = (fs.existsSync(${JSON.stringify(calls)}) ? fs.readFileSync(${JSON.stringify(calls)}, "utf8").split("\\n").filter(Boolean).length : 0);
+fs.appendFileSync(${JSON.stringify(calls)}, "call\\n");
+const v = ${JSON.stringify(verdicts)};
+console.log(JSON.stringify(v[Math.min(n, v.length - 1)]));
+`);
+    fs.chmodSync(p, 0o755);
+    return { p, calls: () => (fs.existsSync(calls) ? fs.readFileSync(calls, "utf8").split("\n").filter(Boolean).length : 0) };
+  }
+  function appendAsync(dir, ideas, env) {
+    return new Promise((resolve) => {
+      const child = spawn(process.execPath, [path.join(HERE, "../bin/hum-ideas-append")], { env: { ...process.env, JORI_DATA_DIR: dir, ...env } });
+      let out = "";
+      child.stdout.on("data", (c) => { out += c; });
+      child.on("close", () => resolve(JSON.parse(out.trim().split("\n").pop())));
+      child.stdin.end(ideas.map((i) => JSON.stringify(i)).join("\n"));
+    });
+  }
+  // The tag rides in the rationale, so it is part of the checked text Rule 13 compares.
+  const carReturn = (tag, over = {}) => good({ id: `idea-20261001-${tag}`, category: "travel-prep", subject: "Rental car return is listed 11:00 Oct 9 but the flight leaves 9:40", rationale: `the car is due back after the flight leaves (${tag})`, why_now: "the trip is Friday", ...over });
+  const DROP = { verdict: "drop", reasons: ["The user replied 2026-10-02 to this exact conflict: drop it early."] };
+  const PASS = { verdict: "pass", reasons: [] };
+
+  test("Rule 13: a reworded repeat (0.95) of a dropped idea is refused without asking claim-check again", async () => {
+    const dir = mk();
+    const emb = await fixedEmbedder();
+    const cc = stubClaimCheck(dir, [DROP, PASS]);
+    const env = { OLLAMA_URL: emb.url, HUM_IDEAS_CLAIM_CHECK: cc.p };
+    try {
+      const r1 = await appendAsync(dir, [carReturn("zq-dropped")], env);
+      assert.deepEqual(r1.rejected.map((r) => r.rule), ["claim-check-drop"]);
+      const ledger = fs.readFileSync(path.join(dir, "hum-ideas-dropped.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+      assert.equal(ledger.length, 1);
+      assert.equal(ledger[0].idea_id, "idea-20261001-zq-dropped");
+      assert.ok(ledger[0].reason.includes("drop it early"), ledger[0].reason);
+      const hours = (Date.parse(ledger[0].until) - Date.parse(ledger[0].ts)) / 3600e3;
+      assert.ok(hours > 71.9 && hours < 72.1, `kept 72 hours (${hours})`);
+
+      const r2 = await appendAsync(dir, [carReturn("zq-repeat")], env);
+      assert.deepEqual(r2.rejected.map((r) => r.rule), ["rule-13-recently-dropped"]);
+      assert.ok(r2.rejected[0].detail.startsWith("cosine 0.950"), r2.rejected[0].detail);
+      assert.equal(cc.calls(), 1, "claim-check was not asked again");
+
+      // What materially changed overrides it, as for Rules 1/10/11.
+      const r3 = await appendAsync(dir, [carReturn("zq-repeat", { id: "idea-20261003-car", supporting_data: { supersedes_reason: "the rental company moved the return to 08:00" } })], env);
+      assert.equal(cc.calls(), 2);
+      assert.deepEqual(r3.written, ["idea-20261003-car"]);
+    } finally { await emb.close(); }
+  });
+
+  test("Rule 13: a different follow-up on the same matter (0.865) is not refused; it goes to claim-check", async () => {
+    const dir = mk();
+    const emb = await fixedEmbedder();
+    const cc = stubClaimCheck(dir, [DROP, PASS]);
+    const env = { OLLAMA_URL: emb.url, HUM_IDEAS_CLAIM_CHECK: cc.p };
+    try {
+      await appendAsync(dir, [carReturn("zq-dropped")], env);
+      const r = await appendAsync(dir, [carReturn("zq-followup", { subject: "Rental car pickup on the way back needs a booking", why_now: "the return leg is next week" })], env);
+      assert.deepEqual(r.rejected, [], "0.865 is under Rule 13's 0.92 bar");
+      assert.deepEqual(r.written, ["idea-20261001-zq-followup"]);
+      assert.equal(cc.calls(), 2, "the follow-up was judged by claim-check");
+    } finally { await emb.close(); }
+  });
+
+  test("Rule 13: an expired drop no longer blocks and is pruned; a down embedder fails open", async () => {
+    const dir = mk();
+    const old = carReturn("zq-dropped");
+    fs.writeFileSync(path.join(dir, "hum-ideas-dropped.jsonl"), JSON.stringify({ ts: "2026-11-01T00:00:00Z", idea_id: "old", subject: old.subject, text: claimCheckText(old), reason: "old", until: "2026-11-04T00:00:00Z" }) + "\n");
+    const emb = await fixedEmbedder();
+    const cc = stubClaimCheck(dir, [PASS]);
+    try {
+      const r = await appendAsync(dir, [carReturn("zq-repeat")], { OLLAMA_URL: emb.url, HUM_IDEAS_CLAIM_CHECK: cc.p });
+      assert.deepEqual(r.written, ["idea-20261001-zq-repeat"]);
+      assert.equal(cc.calls(), 1);
+      assert.equal(fs.readFileSync(path.join(dir, "hum-ideas-dropped.jsonl"), "utf8"), "", "the expired row was pruned");
+    } finally { await emb.close(); }
+
+    const dir2 = mk();
+    fs.writeFileSync(path.join(dir2, "hum-ideas-dropped.jsonl"), JSON.stringify({ ts: new Date().toISOString(), idea_id: "x", subject: old.subject, text: claimCheckText(old), reason: "r", until: new Date(Date.now() + 3600e3).toISOString() }) + "\n");
+    const cc2 = stubClaimCheck(dir2, [PASS]);
+    const r2 = await appendAsync(dir2, [carReturn("zq-repeat")], { OLLAMA_URL: "http://127.0.0.1:9", HUM_IDEAS_CLAIM_CHECK: cc2.p });
+    assert.deepEqual(r2.written, ["idea-20261001-zq-repeat"], "no embedder: Rule 13 is skipped, claim-check decides");
+    assert.equal(cc2.calls(), 1);
+  });
+}

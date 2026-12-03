@@ -176,6 +176,7 @@ The Supabase schema lives in the kernel at `system/migrations/` (apply with `bin
 | `data/hum-ideas.jsonl` | Append-only ideas reservoir + consumption + **expiry** + reaction log. See `system/hum-ideas-reservoir.md` |
 | `data/hum-ideas-archive.jsonl` | Records for ideas dead (consumed/expired) >30d, moved out of the live log by `hum-reservoir-prune` so the file the ideation agent reads stays small |
 | `data/hum-ideas-digest.json` | Live unconsumed inventory + pre-built dedup block sets, rewritten on every prune. **`hum-ideation` reads this, not the raw reservoir** |
+| `data/hum-ideas-dropped.jsonl` | Ideas the claim-check gate dropped, `{ts, idea_id, subject, text, reason, until}`, kept 72 h. Written and read only by `hum-ideas-append` (Rule 13: the same idea, by embedding similarity of its checked text ≥ 0.92, is refused before claim-check judges it again); expired rows pruned on each run. Created on first drop. |
 | `data/hum-ideation-runs.jsonl` | One row per ideation cycle: ideas written, categories/lenses covered, dedup-blocked count, `thin_cycle` + reason. The yield series that did not exist when four cycles a day quietly produced 0–3 ideas for a week |
 | `data/hum-ideas-scorecard.json` | Per-category reaction aggregates, rebuilt by `hum-ideation`. Drives exploit/explore mix |
 | `data/hum-interests-state.json` | Per-topic `last_run_at` / `last_signal_at` (cadence accounting) |
