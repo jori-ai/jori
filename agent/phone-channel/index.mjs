@@ -135,32 +135,28 @@ const log = (msg) => {
 // bounded so a correction cannot arrive minutes after the user has moved on.
 const REPLY_GATE_DEADLINE_MS = 45_000;
 
-// The exchange a reply answers, handed to the gate's claim extractor as
-// "<user>: …" / "Jori: …" lines, oldest first. Read alone, a reply cannot
-// be told apart from a stale status: a reply confirming a name or address the
-// user had just given gets re-checked against stored data and "corrected"
-// away from the user's own words.
-// It reaches the extractor only (see checkFreshness). Fail-soft: on any error,
-// just the user's message, or nothing.
-const REPLY_EXCHANGE_ROWS = 4;
-
+// The exchange a reply answers, handed to the gate's claim extractor and its
+// rewrite check as "[<time> UTC] <user>: …" / "… Jori: …" lines, oldest first.
+// Read alone, a reply cannot be told apart from a stale status: a reply
+// confirming a name or address the user had just given gets re-checked against
+// stored data and "corrected" away from the user's own words.
+// Which rows, and how they are cut: renderExchange in lib/claim-freshness.mjs
+// (every row of the last 45 minutes, at least the newest 4, at most 40, so a
+// later word of the user's is in view when an earlier one is quoted back).
+// Fail-soft: on any error, just the user's message, or nothing.
 async function replyExchange(rowId, repliedTo, channel = "chat") {
   const fallback = repliedTo ? `${OWNER_LABEL}: ${String(repliedTo).slice(0, 500)}` : "";
   try {
+    const { renderExchange, EXCHANGE_MAX_ROWS } = await import("../../lib/claim-freshness.mjs");
     const { data, error } = await supabase
       .from("jori_messages")
-      .select("id, role, content, metadata")
+      .select("id, role, content, metadata, created_at")
       .eq("channel", channel)
       .neq("id", rowId)
       .order("created_at", { ascending: false })
-      .limit(REPLY_EXCHANGE_ROWS * 2);
+      .limit(EXCHANGE_MAX_ROWS * 2);
     if (error || !Array.isArray(data)) return fallback;
-    const rows = data
-      .filter((m) => m?.metadata?.is_ack !== "1" && typeof m.content === "string" && m.content.trim())
-      .slice(0, REPLY_EXCHANGE_ROWS)
-      .reverse();
-    if (!rows.length) return fallback;
-    return rows.map((m) => `${m.role === "user" ? OWNER_LABEL : ASSISTANT}: ${m.content.slice(0, 500)}`).join("\n");
+    return renderExchange(data, { ownerLabel: OWNER_LABEL, assistantLabel: ASSISTANT }) || fallback;
   } catch {
     return fallback;
   }
