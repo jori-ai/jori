@@ -75,6 +75,15 @@ test("calendar_write never invites; spam_block and p1 tools use the bound email"
   await assert.rejects(h.call("p1_task", { title: "Pay", due: "tomorrow" }));
 });
 
+test("calendar_write passes overlap_ok only on a create, as jori-calendar's --overlap-ok", async () => {
+  const h = await harness();
+  await h.call("calendar_write", { action: "create", summary: "Dentist", from: "2026-11-20T10:00:00-05:00", to: "2026-11-20T11:00:00-05:00", overlap_ok: "a separate appointment the user booked during the visit" });
+  const i = h.runs[0].indexOf("--overlap-ok");
+  assert.ok(i > 0 && h.runs[0][i + 1].startsWith("a separate appointment"));
+  await h.call("calendar_write", { action: "update", event_id: "abc123def", summary: "Dentist", overlap_ok: "not for updates" });
+  assert.ok(!h.runs[1].includes("--overlap-ok"));
+});
+
 test("dry run: read tools run, changing tools only record", async () => {
   const h = await harness({ dry: true, ready: false });
   await h.call("triage_rules", { part: "core" });
