@@ -40,6 +40,7 @@ Usage:
                cover beside them automatically: bin/photo-repo place-covers)
   choice sweep [--apply]     # reports expired prompts; --apply guesses location_stop defaults
   choice list
+  choice close --ref <visit_id> --answer "<what he said>"   # a stop answered some other way
 """
 import argparse
 import json
@@ -432,6 +433,37 @@ def cmd_sweep(a):
           f"{len(skipped)} skipped")
 
 
+def cmd_close(a):
+    """Close every open card about `--ref` in the app: stamp `question_state: answered`
+    (and `question_answer`, what the card then shows) on the message rows.
+
+    A tap or a threaded reply closes a card by being its reply. A stop answered some other
+    way (a typed reply that was not threaded, `findme resolve` run by hand) leaves no reply
+    on the card, so it kept its "waiting for your answer" colour and tray entry and was
+    scrolled past after he had answered. `findme resolve` calls this
+    once the visit is settled. Merges into the row's metadata (the card's `choices` must
+    survive); a card already stamped, or answered by a reply, is left alone. Prints nothing
+    on stdout; exits 0 even when no card is open (the common case)."""
+    items = _prompts()
+    replies = _replies([str(r["id"]) for r, p in items if p.get("ref") == a.ref])
+    closed = 0
+    for row, p in items:
+        if p.get("ref") != a.ref:
+            continue
+        md = row.get("metadata") or {}
+        if md.get("question_state"):
+            continue
+        if any(r.get("role") == "user" for r in replies.get(str(row["id"]), [])):
+            continue
+        md = dict(md)
+        md["question_state"] = "answered"
+        if a.answer:
+            md["question_answer"] = a.answer[:200]
+        req(f"jori_messages?id=eq.{row['id']}", "PATCH", {"metadata": md})
+        closed += 1
+    print(f"closed {closed} card(s) for {a.ref}", file=sys.stderr)
+
+
 def cmd_list(a):
     items = _prompts()
     replies = _replies([str(r["id"]) for r, _ in items])
@@ -489,6 +521,10 @@ def main():
     w.set_defaults(fn=cmd_sweep)
     l = sub.add_parser("list")
     l.set_defaults(fn=cmd_list)
+    c = sub.add_parser("close")
+    c.add_argument("--ref", required=True, help="the visit id the cards are about")
+    c.add_argument("--answer", default="", help="what the user said, shown on the closed card")
+    c.set_defaults(fn=cmd_close)
     a = ap.parse_args()
     a.fn(a)
 
