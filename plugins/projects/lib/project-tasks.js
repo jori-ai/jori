@@ -247,7 +247,14 @@ function updateTask(ledger, id, f, { now = Date.now() } = {}) {
   }
   if (t.status === "open" && !isDay(t.due)) throw new Error("every task needs a due date");
   if (f.who != null) t.who = f.who;
-  if (f.why != null) t.why = f.why;
+  if (f.why != null && f.why !== t.why) { t.why = f.why; if (t.gtask) t.gtask.notes_stale = true; }
+  if (f.project != null && f.project !== t.project) {
+    // Moved to another project: the user's list keeps the same item; only its
+    // notes (which name the project) are rewritten on the next push.
+    (t.moves = t.moves || []).push({ from: t.project || null, to: f.project, at: new Date(now).toISOString(), by: f.by || "projects" });
+    t.project = f.project;
+    if (t.gtask) t.gtask.notes_stale = true;
+  }
   if (f.page_title != null) t.page_title = f.page_title || null;
   if (f.jori != null) {
     if (!JORI_MODES.includes(f.jori)) throw new Error(`--jori must be ${JORI_MODES.join("|")}`);
@@ -647,7 +654,10 @@ function syncGoogle(ledger, gt, { list = "@default", projectNames = {}, now = Da
   const byMarker = new Map();
   for (const r of remote.values()) { const m = markerIn(r.notes); if (m) byMarker.set(m, r); }
   const iso = new Date(now).toISOString();
-  const snap = (t, r) => { t.gtask = { id: r.id, list, synced: { title: r.title, due: remoteDue(r), status: r.status }, synced_at: iso, detached: false }; };
+  const snap = (t, r) => {
+    const stale = !!(t.gtask && t.gtask.notes_stale); // a move or a new why still to push
+    t.gtask = { id: r.id, list, synced: { title: r.title, due: remoteDue(r), status: r.status }, synced_at: iso, detached: false, ...(stale ? { notes_stale: true } : {}) };
+  };
 
   for (const t of Object.values(ledger.tasks)) {
     if (t.owner !== "user") continue;
@@ -718,8 +728,13 @@ function syncGoogle(ledger, gt, { list = "@default", projectNames = {}, now = Da
           if (before.title !== t.title) change(t, "retitled", { from: before.title, to: t.title });
           continue;
         }
-        if (t.title !== s.title || t.due !== s.due) {
-          if (!dryRun) { const u = gt.update(list, r.id, { title: t.title, due: t.due }); snap(t, u || { ...r, title: t.title, due: t.due }); }
+        if (t.title !== s.title || t.due !== s.due || t.gtask.notes_stale) {
+          if (!dryRun) {
+            const notes = t.gtask.notes_stale ? gtaskNotes(t, projectNames[t.project]) : undefined;
+            const u = gt.update(list, r.id, { title: t.title, due: t.due, notes });
+            snap(t, u || { ...r, title: t.title, due: t.due });
+            delete t.gtask.notes_stale;
+          }
           report.pushed.push(t.id);
         }
         continue;
@@ -754,7 +769,7 @@ function gogTasksAdapter(gogJson) {
   return {
     list: (list) => rows(gogJson(["tasks", "list", list, "--show-completed", "--show-hidden", "--max", "100", "--all"])),
     add: (list, { title, due, notes }) => one(gogJson(["tasks", "add", list, "--title", title, ...(due ? ["--due", due] : []), ...(notes ? ["--notes", notes] : [])])),
-    update: (list, id, { title, due }) => one(gogJson(["tasks", "update", list, id, "--title", title, "--due", due || ""])),
+    update: (list, id, { title, due, notes }) => one(gogJson(["tasks", "update", list, id, "--title", title, "--due", due || "", ...(notes !== undefined ? ["--notes", notes] : [])])),
     done: (list, id) => one(gogJson(["tasks", "done", list, id])),
     undo: (list, id) => one(gogJson(["tasks", "undo", list, id])),
     delete: (list, id) => gogJson(["tasks", "delete", list, id, "--force"]),

@@ -43,7 +43,7 @@ counterpart for the things the user works on.
 - **Turn on:** `jori plugin enable projects`.
 - **Settings:** `agent/local/config/projects.json` (defaults in `config.defaults.json`).
 - **Needs:** `gog` signed in for Calendar and Tasks; the wiki.
-- **Commands:** `plugins/projects/bin/projects gather|list|show|write-section|create|reviewed|task …|update add|list|fold`.
+- **Commands:** `plugins/projects/bin/projects gather|list|show|write-section|create|edit|reviewed|task …|update add|list|fold` (`task update --project` moves a task to another project; `edit` renames a page or changes its line, status or links).
 - **Tells the user:** one email when a project page is added, adopted or
   changes status (and on the first run); a Sunday review; a review email when
   Jori finished project work; follow-ups on slipped tasks through the hum.

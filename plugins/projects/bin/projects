@@ -31,7 +31,14 @@
 //                                        no project needed; owner defaults to jori for a promise;
 //                                        no --due means tomorrow. The nightly projects job, slip
 //                                        follow-ups and project-work leave these alone.
-//   projects task update <pt-id> [--title] [--due] [--owner] [--who] [--why] [--jori] [--size] [--plan] [--page-title] [--by]
+//   projects edit <id> [--name "<Name>"] [--description "<one line>"] [--status <…>] [--link <wiki id>]… [--by <who>]
+//                                        Rename a project page, change its one line or status, or add
+//                                        links under `## Related`. The block's sections stay write-section's.
+//
+//   projects task update <pt-id> [--title] [--due] [--owner] [--who] [--why] [--jori] [--size] [--plan] [--page-title] [--project <id>] [--by]
+//                                        --project: move the task to another project page (recorded in
+//                                        the task's `moves`; the same item stays on the user's list and
+//                                        its notes are rewritten to name the new project).
 //                                        --page-title: how the task reads on the wiki page when its own title
 //                                        carries an amount or a health detail (the user's list keeps their words).
 //   projects task done <pt-id> --note "<what shows it is done>" [--by]
@@ -236,11 +243,18 @@ function taskCmd(sub) {
 
   if (sub === "update") {
     if (!id) die("task update needs a task id");
-    const f = { title: str("title"), owner: str("owner"), who: str("who"), why: str("why"), jori: str("jori"), size: str("size"), plan: str("plan"), page_title: str("page-title"), by };
+    const f = { title: str("title"), owner: str("owner"), who: str("who"), why: str("why"), jori: str("jori"), size: str("size"), plan: str("plan"), page_title: str("page-title"), project: str("project"), by };
     if (str("due")) f.due = str("due");
     for (const k of Object.keys(f)) if (f[k] === undefined) delete f[k];
+    if (f.project) {
+      // Moving a task to another project: the target must be a real project page.
+      const row = ws().getPage(f.project);
+      if (!row) die(`no wiki page ${f.project}`);
+      if (pr.frontmatterOf(row).entity !== "project") die(`${f.project} is not a project page`);
+    }
+    const from = f.project ? (pt.load().tasks[id] || {}).project : null;
     const t = pt.withLock((l) => pt.updateTask(l, id, f));
-    console.log(JSON.stringify({ ...brief(t), refreshed: refresh([t.project]), google: pushNow(t) }));
+    console.log(JSON.stringify({ ...brief(t), ...(from && from !== t.project ? { moved_from: from } : {}), refreshed: refresh([from, t.project]), google: pushNow(t) }));
     return 0;
   }
 
@@ -467,6 +481,56 @@ function main() {
     return 0;
   }
 
+  if (cmd === "edit") {
+    // Change a project page's name, one-line description, status or links. The
+    // managed block's sections are write-section's; everything else is kept.
+    const id = args[1] && !args[1].startsWith("--") ? args[1] : null;
+    if (!id) die("edit needs a project id");
+    const store = ws();
+    const row = store.getPage(id);
+    if (!row) die(`no wiki page ${id}`);
+    if (pr.frontmatterOf(row).entity !== "project") die(`${id} is not a project page`, 3);
+    if (row.pin_locked) die(`${id} is pin_locked; ask through the hum instead`, 3);
+    const name = str("name"), description = str("description"), status = str("status");
+    const links = [].concat(...args.map((a, i) => (a === "--link" && args[i + 1] ? [args[i + 1]] : [])));
+    if (!name && !description && !status && !links.length) die("edit needs --name, --description, --status or --link <wiki id>");
+    let raw = row.raw_md;
+    if (status) {
+      const block = pr.currentBlock(raw);
+      if (!block) die(`${id} has no managed block; use write-section`, 3);
+      raw = pr.renderBlock(raw, { section: block, status });
+    }
+    if (name) {
+      // The page's own heading follows the name (the first `# ` line after the frontmatter).
+      const { frontmatterText, body } = store.splitFrontmatter(raw);
+      const lines = body.split("\n");
+      const h = lines.findIndex((l) => l.startsWith("# "));
+      if (h !== -1) lines[h] = `# ${name}`;
+      raw = (frontmatterText ? store.renderFrontmatter(store.parseFrontmatterText(frontmatterText)) : "") + lines.join("\n");
+    }
+    for (const link of links) {
+      if (!store.getPage(link)) die(`no wiki page ${link}`);
+      if (raw.includes(`[[${link}]]`)) continue;
+      const end = raw.indexOf(pr.SECTION_END);
+      const after = end === -1 ? raw : raw.slice(end);
+      const at = after.indexOf("\n## Related\n");
+      if (at !== -1) {
+        const pos = (end === -1 ? 0 : end) + at + "\n## Related\n".length;
+        raw = raw.slice(0, pos) + `- [[${link}]]\n` + raw.slice(pos);
+      } else {
+        raw = `${raw.trimEnd()}\n\n## Related\n- [[${link}]]\n`;
+      }
+    }
+    const { frontmatterText, body } = store.splitFrontmatter(raw);
+    const fm = { ...store.parseFrontmatterText(frontmatterText) };
+    if (name) fm.name = name;
+    if (description) fm.description = description;
+    if (status) fm.project_status = status;
+    const out = store.savePage(row.basename || id, store.renderFrontmatter(fm) + body, { editedBy: str("by") || "projects" });
+    console.log(JSON.stringify({ wiki_id: id, rev: out.rev, changed: out.changed, ...(name ? { name } : {}), ...(description ? { description } : {}), ...(status ? { status } : {}), ...(links.length ? { links } : {}) }));
+    return 0;
+  }
+
   if (cmd === "reviewed") {
     const id = args[1];
     if (!id) die("reviewed needs a project page id");
@@ -477,7 +541,7 @@ function main() {
 
   if (cmd === "task") return taskCmd(args[1]);
 
-  console.error("usage: projects gather|list|show|write-section|create (see the header of this file)");
+  console.error("usage: projects gather|list|show|write-section|create|edit (see the header of this file)");
   return 1;
 }
 

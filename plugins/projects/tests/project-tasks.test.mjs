@@ -28,7 +28,7 @@ function fakeList(rows = []) {
     items, calls,
     list: () => [...items.values()],
     add: (_l, { title, due, notes }) => { const id = `g${++n}`; const r = { id, title, due: due ? `${due}T00:00:00.000Z` : undefined, notes, status: "needsAction" }; items.set(id, r); calls.push(["add", title]); return r; },
-    update: (_l, id, { title, due }) => { const r = { ...items.get(id), title, due: `${due}T00:00:00.000Z` }; items.set(id, r); calls.push(["update", id]); return r; },
+    update: (_l, id, { title, due, notes }) => { const r = { ...items.get(id), title, due: `${due}T00:00:00.000Z`, ...(notes !== undefined ? { notes } : {}) }; items.set(id, r); calls.push(["update", id]); return r; },
     done: (_l, id) => { items.get(id).status = "completed"; calls.push(["done", id]); },
     undo: (_l, id) => { items.get(id).status = "needsAction"; calls.push(["undo", id]); return items.get(id); },
     delete: (_l, id) => { items.delete(id); calls.push(["delete", id]); },
@@ -400,4 +400,27 @@ test("a user-owned plan step goes on their list without a Project line", () => {
   const row = [...g.items.values()][0];
   assert.ok(row.notes.includes(`[jori:${s.id}]`));
   assert.equal(/Project:/.test(row.notes), false);
+});
+
+test("moving a task to another project keeps the same item on the list and rewrites its notes once", () => {
+  const l = fresh();
+  const t = pt.addTask(l, { project: "project_a", title: "Use the hotel credit", owner: "user", due: "2026-12-20", why: "Expires Dec 31" }, { now: NOW });
+  const g = fakeList();
+  pt.syncGoogle(l, g, { projectNames: { project_a: "Money", project_b: "Card plan" }, now: NOW });
+  const gid = t.gtask.id;
+  pt.updateTask(l, t.id, { project: "project_b", by: "chat" }, { now: NOW });
+  assert.equal(l.tasks[t.id].project, "project_b");
+  assert.deepEqual(l.tasks[t.id].moves.map((m) => [m.from, m.to, m.by]), [["project_a", "project_b", "chat"]]);
+  const r = pt.syncGoogle(l, g, { projectNames: { project_a: "Money", project_b: "Card plan" }, now: NOW });
+  assert.deepEqual(r.pushed, [t.id]);
+  assert.equal(g.items.size, 1, "no duplicate on the list");
+  assert.equal(l.tasks[t.id].gtask.id, gid);
+  const notes = g.items.get(gid).notes;
+  assert.ok(notes.includes("Project: Card plan") && notes.includes(`[jori:${t.id}]`));
+  assert.ok(!l.tasks[t.id].gtask.notes_stale);
+  const again = pt.syncGoogle(l, g, { now: NOW });
+  assert.equal(again.pushed.length, 0, "pushed once");
+  // Moving to the project it is already in changes nothing.
+  pt.updateTask(l, t.id, { project: "project_b" }, { now: NOW });
+  assert.equal(l.tasks[t.id].moves.length, 1);
 });
