@@ -75,6 +75,28 @@
 //               it, stays under final_day.small_ceiling. A job with no cost
 //               history is not small: it is still asked about.
 //
+// STEP DOWN (config `step_down`, the installation's choice; absent = off).
+// Pausing is the last resort. A job that is over runs on the best cheaper
+// model instead: the next family below the one this run would use (fable ->
+// opus -> sonnet -> haiku), no lower than the job's `floor` (default sonnet:
+// a run already on Sonnet has no cheaper model unless its entry says
+// "floor": "haiku"), resolved to the id pinned in agent/config/models.env
+// (the newest of that family Jori has verified on Max). A job's own `cheaper`
+// model is that rung when it is cheaper than the run's family. The run's
+// family is `--tier`, else the entry's `tier`, else opus. It is priced from
+// the job's runs on that family (MIN_TIER_RUNS of them), else from this run's
+// estimate scaled by TIER_PRICE. It is held (the last resort) only when even
+// the cheaper run would break the limit:
+//   - the week, with the cheaper run on it, would reach the brake in force
+//     now (95%, or the last-day 90%): the cliff is close by actual usage, or
+//   - at the day's pace the week reaches 100% within `hold_within_h` hours
+//     (default 24): no model choice saves it, or
+//   - there is no cheaper family (already at the floor), or the job says
+//     "step_down": false (a replay that must use the live model).
+// Optional jobs step down silently (the log and `status` say so); important
+// jobs step down by `auto_cheaper` as before (told afterwards), outside the
+// last-day window, and are asked only when no cheaper run fits.
+//
 // Config, the installation's decision: agent/local/config/allowance-brake.json
 //   { "threshold": 0.95, "usd_per_allowance": 1400,
 //     "final_day": { "hours": 24, "threshold": 0.90,
@@ -83,7 +105,10 @@
 //                          "release_label": "<launchd label>",
 //                          "cost_estimate": 0.02,
 //                          "cheaper": { "model": "sonnet", "effort": "high" },
-//                          "label": "<what the user calls it>" } } }
+//                          "tier": "opus|sonnet|haiku|fable", "floor": "sonnet|haiku",
+//                          "step_down": false,
+//                          "label": "<what the user calls it>" } },
+//     "step_down": { "hold_within_h": 24 } }
 // A listed job without `importance` is optional (the brake's original meaning).
 // `final_day` (optional) is a tighter brake for the last `hours` before the
 // reset: the pace forecast is least reliable there (usage no ledger sees, such
@@ -100,9 +125,9 @@
 // reason one silently stops for good.
 //
 // Usage:
-//   allowance-brake check <job> [--key <id>] [--tier opus|sonnet|haiku] [--json] [--no-ask]
+//   allowance-brake check <job> [--key <id>] [--tier fable|opus|sonnet|haiku] [--json] [--no-ask]
 //        exit 0 = run · 3 = hold · 4 = run on the cheaper model
-//        (--json carries `model` and `effort` for exit 4)
+//        (--json carries `model` (the full id), `tier` and `effort` for exit 4)
 //        --tier: the model family the run will use; prices it from that family's runs
 //   allowance-brake apply <ref>              act on an answered budget card
 //   allowance-brake release [--dry-run]      relaunch held jobs the week has room for again
@@ -135,7 +160,13 @@ const HELD_NOTE_DAYS = 2;       // a released hold older than this is not report
 const EST_RUNS = 10;            // the estimate is the median of this many recent runs
 const EST_WINDOW_DAYS = 30;     // ... taken from the last month when the job ran in it
 const MIN_TIER_RUNS = 3;        // a --tier estimate needs this many recent runs on that family, else the whole history prices it
-const TIERS = ["opus", "sonnet", "haiku"];
+const TIERS = ["fable", "opus", "sonnet", "haiku"]; // dearest first: the step-down ladder
+// What one run costs on each family relative to Opus (list prices: Sonnet half
+// of Opus, Haiku taken at a quarter to stay on the safe side, Fable twice).
+// Only prices a cheaper run when the job has no history on that family.
+const TIER_PRICE = { fable: 2, opus: 1, sonnet: 0.5, haiku: 0.25 };
+const DEFAULT_FLOOR = "sonnet";
+const DEFAULT_HOLD_WITHIN_H = 24;
 const MIN_RATE_DELTA = 0.03;    // a span that moved the week less than this cannot price an allowance
 const DEFAULT_USD_PER_ALLOWANCE = 1400;
 const MIN_WEEK_DELTA = 0.3;        // a window that moved less than this since the brake first saw it cannot price a week
@@ -412,8 +443,11 @@ function config() {
       usd_per_allowance: usd > 0 ? usd : DEFAULT_USD_PER_ALLOWANCE,
       jobs: c.jobs && typeof c.jobs === "object" ? c.jobs : {},
       auto_cheaper: c.auto_cheaper === true,
+      step_down: c.step_down && typeof c.step_down === "object" && c.step_down.enabled !== false
+        ? { hold_within_h: Number(c.step_down.hold_within_h) >= 0 ? Number(c.step_down.hold_within_h) : DEFAULT_HOLD_WITHIN_H }
+        : null,
     };
-  } catch { return { threshold: 0.95, final_day: null, usd_per_allowance: DEFAULT_USD_PER_ALLOWANCE, jobs: {} }; }
+  } catch { return { threshold: 0.95, final_day: null, usd_per_allowance: DEFAULT_USD_PER_ALLOWANCE, jobs: {}, step_down: null }; }
 }
 
 /** The brake in force for reading r (the final-day one when it applies). */
@@ -422,6 +456,80 @@ const brakeOf = (r, cfg) => (typeof r.threshold === "number" ? r.threshold : cfg
 /** The one test `check` and `release` share: past the threshold, or this run would take the week there. */
 function isOver(r, est, cfg) {
   return !!(r.hold || (typeof r.projected === "number" && r.projected + est.share >= brakeOf(r, cfg)));
+}
+
+/** The pinned id for a family (agent/config/models.env), or null when it has none. */
+function modelIdFor(tier) {
+  try {
+    const M = require("../lib/models.cjs");
+    if (M.MODELS[tier]) return M.MODELS[tier];
+    if (tier === "fable") return M.parseModelsEnv(fs.readFileSync(M.MODELS_ENV, "utf8")).JORI_MODEL_FABLE || null;
+  } catch { /* no id: that rung is skipped */ }
+  return null;
+}
+/** A model name or id ("sonnet", "claude-opus-5-5") -> its family, or null. */
+const familyOf = (m) => { const x = String(m || "").toLowerCase(); return TIERS.find((t) => x.includes(t)) || null; };
+/** The family this run uses: --tier, else the entry's `tier`, else opus. */
+const runTierOf = (entry, tier) => tier || familyOf(entry && entry.tier) || "opus";
+
+/**
+ * The cheaper rungs below the run's family, best first, down to the job's floor:
+ * [{tier, model, effort, explicit}]. The job's own `cheaper` model is the only
+ * rung when it is cheaper than the run. Empty when the job opts out.
+ */
+function rungsFor(entry, runTier) {
+  if (!entry || entry.step_down === false) return [];
+  const at = TIERS.indexOf(runTier);
+  const own = entry.cheaper && entry.cheaper.model ? entry.cheaper : null;
+  const ownTier = own ? familyOf(own.model) : null;
+  if (own && ownTier && TIERS.indexOf(ownTier) > at) {
+    const model = TIERS.includes(String(own.model)) ? modelIdFor(own.model) : own.model;
+    return model ? [{ tier: ownTier, model, effort: own.effort || null, explicit: true }] : [];
+  }
+  const floor = TIERS.indexOf(familyOf(entry.floor) || DEFAULT_FLOOR);
+  const out = [];
+  for (let i = at + 1; i < TIERS.length && i <= floor; i++) {
+    const model = modelIdFor(TIERS[i]);
+    // Effort levels above low are not verified on Haiku (its supervisor runs at low).
+    if (model) out.push({ tier: TIERS[i], model, effort: TIERS[i] === "haiku" ? "low" : null, explicit: false });
+  }
+  return out;
+}
+
+/** Why even a run of `share` cannot go ahead now (the last resort), or null when it can. */
+function lastResort(r, share, cfg) {
+  const brake = brakeOf(r, cfg);
+  if (typeof r.utilization === "number" && r.utilization + share >= brake) {
+    return `the week is at ${pct(r.utilization)}; even this run would reach the ${pct(brake)}${brake < cfg.threshold ? " last-day" : ""} brake`;
+  }
+  const within = cfg.step_down ? cfg.step_down.hold_within_h : DEFAULT_HOLD_WITHIN_H;
+  if (typeof r.pace_per_day === "number" && r.pace_per_day > 0 && typeof r.utilization === "number") {
+    const h = ((1 - r.utilization - share) / r.pace_per_day) * 24;
+    if (h < within) return `at today's pace (${pct(r.pace_per_day)}/day) the week reaches 100% in about ${Math.max(0, Math.round(h))}h`;
+  }
+  return null;
+}
+
+/**
+ * The step-down for an over job: {rung, share, reason} where rung is the best
+ * cheaper model that fits (null when none does) and reason says why it was
+ * held when rung is null. `all` lists every rung, fitting or not (the card's
+ * cheaper option).
+ */
+function stepDown(job, entry, cfg, r, rows, est, tier) {
+  if (!cfg.step_down) return { rung: null, all: [], reason: "step-down is off" };
+  const runTier = runTierOf(entry, tier);
+  const all = rungsFor(entry, runTier);
+  if (entry && entry.step_down === false) return { rung: null, all, reason: "this job does not step down to a cheaper model" };
+  if (!all.length) return { rung: null, all, reason: `no cheaper model below ${runTier} for this job` };
+  let why = null;
+  for (const rung of all) {
+    const own = estimate(job, cfg, r, rows, rung.tier);
+    const share = own.tier === rung.tier ? own.share : +(est.share * (TIER_PRICE[rung.tier] / (TIER_PRICE[runTier] || 1))).toFixed(4);
+    why = lastResort(r, share, cfg);
+    if (!why) return { rung: { ...rung, share, from: runTier }, all, reason: null };
+  }
+  return { rung: null, all, reason: `even on ${all[all.length - 1].tier}: ${why}` };
 }
 
 const importanceOf = (entry) => (entry && IMPORTANCE.has(entry.importance) ? entry.importance : "optional");
@@ -455,15 +563,16 @@ function when(iso) {
 }
 
 /** Build the budget question for `job` and send it as a decision card. */
-function ask(st, job, entry, key, r, est, cfg) {
+function ask(st, job, entry, key, r, est, cfg, sd = { rung: null, all: [] }) {
   const id = `${job}-${crypto.createHash("sha1").update(`${job}\n${key || ""}\n${NOW}`).digest("hex").slice(0, 8)}`;
   const name = entry.label || job;
-  const cheaper = entry.cheaper && entry.cheaper.model ? entry.cheaper : null;
+  // With step-down on, only a family below this run's is cheaper (a Sonnet run's own "sonnet" is not).
+  const cheaper = cfg.step_down ? sd.all[0] || null : entry.cheaper && entry.cheaper.model ? entry.cheaper : null;
   const options = cheaper ? [OPT_RUN, OPT_CHEAPER, OPT_DELAY] : [OPT_RUN, OPT_DELAY];
   const after = (r.projected ?? r.utilization) + est.share;
   // Recommend the cheapest choice that still gets the user through the week.
   const fitsFull = after < 1;
-  const fitsCheap = cheaper && (r.projected ?? r.utilization) + est.share * 0.5 < 1;
+  const fitsCheap = cfg.step_down ? !!sd.rung : cheaper && (r.projected ?? r.utilization) + est.share * 0.5 < 1;
   const recommended = fitsFull && !fitsCheap ? OPT_RUN : fitsCheap ? OPT_CHEAPER : OPT_DELAY;
   const share = est.share > 0 ? `about ${sharePct(est.share)} of the week` : "an unknown share of the week (no run history yet)";
   const q = {
@@ -544,9 +653,18 @@ function check(job) {
   }
   const why = r.hold ? r.reason : `the week is at ${pct(r.utilization)}, on pace for ${pct(r.projected)} by the reset, and this run adds ~${sharePct(est.share)}: past the ${pct(brakeOf(r, cfg))}${brakeOf(r, cfg) < cfg.threshold ? " last-day" : ""} brake`;
 
+  // Pausing is the last resort: the best cheaper model that fits, when there is one.
+  const sd = stepDown(job, entry, cfg, r, rows, est, tier);
+  const cheaperRun = (rung, because, extra = {}) => runNow("cheaper", `${why}; ${because}`,
+    { model: rung.model, tier: rung.tier, from_tier: rung.from, effort: rung.effort || (entry.cheaper && entry.cheaper.effort) || null, cheaper_share: rung.share, step_down: true, ...extra });
+
   if (importance === "optional") {
+    if (sd.rung) {
+      if (st.held && st.held[job] && !st.held[job].released_at) delete st.held[job];
+      return cheaperRun(sd.rung, `runs on ${sd.rung.tier} (${sd.rung.model}) instead of ${sd.rung.from}, ~${sharePct(sd.rung.share)} of the week`);
+    }
     recordHeld(st, job, label, r, tier);
-    return hold(why);
+    return hold(cfg.step_down ? `${why}; held: ${sd.reason}` : why);
   }
 
   // important: the user decides.
@@ -555,8 +673,9 @@ function check(job) {
   if (answerFits) {
     if (a.choice === "delay") { recordHeld(st, job, label, r, tier); return hold(`${why}; you chose to wait for the reset`); }
     a.consumed_at = new Date(NOW).toISOString();
-    if (a.choice === "cheaper" && entry.cheaper && entry.cheaper.model) {
-      return runNow("cheaper", `you chose the cheaper model (${entry.cheaper.model}) for this run`, { model: entry.cheaper.model, effort: entry.cheaper.effort || null });
+    const pick = sd.rung || sd.all[0] || (entry.cheaper && entry.cheaper.model ? { model: entry.cheaper.model, tier: familyOf(entry.cheaper.model), effort: entry.cheaper.effort || null } : null);
+    if (a.choice === "cheaper" && pick) {
+      return runNow("cheaper", `you chose the cheaper model (${pick.model}) for this run`, { model: pick.model, tier: pick.tier, effort: pick.effort || (entry.cheaper && entry.cheaper.effort) || null });
     }
     return runNow("run", "you chose to run it now");
   }
@@ -565,13 +684,18 @@ function check(job) {
   // cheaper model without asking and say so afterwards. Asks only when even the
   // cheaper run would pass 100%, and never inside the last-day window (that
   // brake keeps asking).
+  // With step-down on, the cheaper run fits when stepDown found a rung (see
+  // lastResort); without it, the original test: the week still ends under 100%
+  // with the run at half price on the job's own cheaper model.
   const lastDay = brakeOf(r, cfg) < cfg.threshold;
-  const cheapFits = entry.cheaper && entry.cheaper.model && (r.projected ?? r.utilization) + est.share * 0.5 < 1;
-  if (cfg.auto_cheaper && cheapFits && !lastDay && !flag("no-ask")) {
+  const legacy = !cfg.step_down && entry.cheaper && entry.cheaper.model && (r.projected ?? r.utilization) + est.share * 0.5 < 1
+    ? { model: entry.cheaper.model, tier: familyOf(entry.cheaper.model), effort: entry.cheaper.effort || null } : null;
+  const autoRung = sd.rung || legacy;
+  if (cfg.auto_cheaper && autoRung && !lastDay && !flag("no-ask")) {
     closeQuestions(st, job, "ran on the cheaper model by standing choice");
-    const note = `${entry.label || job} ran on the cheaper model (${entry.cheaper.model}) without asking: the week is at ${pct(r.utilization)} and on pace for ${pct(r.projected ?? r.utilization)}, so it still ends under 100%.`;
+    const note = `${entry.label || job} ran on the cheaper model (${autoRung.model}) without asking: the week is at ${pct(r.utilization)} and on pace for ${pct(r.projected ?? r.utilization)}.`;
     notifyAfter(note);
-    return runNow("cheaper", `${why}; ran on the cheaper model by your standing choice (projected under 100%)`, { model: entry.cheaper.model, effort: entry.cheaper.effort || null, auto: true });
+    return runNow("cheaper", `${why}; ran on the cheaper model by your standing choice`, { model: autoRung.model, tier: autoRung.tier, effort: autoRung.effort || (entry.cheaper && entry.cheaper.effort) || null, auto: true });
   }
   // Standing choice (config final_day.small_share / small_ceiling): inside the
   // last-day window a run too small to matter goes ahead on the usual model
@@ -591,7 +715,7 @@ function check(job) {
     return hold(`${why}; waiting for your answer (${pending.ref})`);
   }
   if (flag("no-ask")) return hold(`${why}; not asked (--no-ask)`);
-  const q = ask(st, job, entry, key, r, est, cfg);
+  const q = ask(st, job, entry, key, r, est, cfg, sd);
   try { writeState(st); } catch (e) { return hold(`${why}; could not record the question (${String(e.message).slice(0, 60)})`); }
   const sent = sendCard(`bud:${q.id}`);
   logLine(`asked about ${job}${key ? ` [${key}]` : ""} (bud:${q.id}): ${sent}`);
@@ -661,7 +785,10 @@ function release() {
     const a = st.answers && st.answers[job];
     if (!reset && a && a.choice === "delay" && !a.consumed_at && Date.parse(a.resets_at || "") > NOW) continue;
     rows = rows || ledgerRows();
-    if (isOver(r, estimate(job, cfg, r, rows, h.tier || null), cfg)) continue;
+    const est = estimate(job, cfg, r, rows, h.tier || null);
+    // Relaunched when the week has room on the usual model, or (step-down on)
+    // on a cheaper one: `check` then picks the same rung.
+    if (isOver(r, est, cfg) && !(cfg.step_down && importanceOf(cfg.jobs[job]) === "optional" && stepDown(job, cfg.jobs[job] || {}, cfg, r, rows, est, h.tier || null).rung)) continue;
     if (flag("dry-run")) { process.stdout.write(`would release ${job}: launchctl kickstart gui/${process.getuid()}/${h.release_label}\n`); continue; }
     try {
       kick(h.release_label);
@@ -684,7 +811,14 @@ function status() {
   const r = reading(cfg);
   const rows = ledgerRows();
   const per = usdPerAllowance(cfg, r, rows);
-  const jobs = Object.fromEntries(Object.keys(cfg.jobs).map((j) => [j, { importance: importanceOf(cfg.jobs[j]), estimate: estimate(j, cfg, r, rows) }]));
+  const planOf = (j, est) => {
+    const entry = cfg.jobs[j] || {};
+    if (importanceOf(entry) === "essential") return "run";
+    if (!isOver(r, est, cfg)) return "run";
+    const sd = stepDown(j, entry, cfg, r, rows, est, null);
+    return sd.rung ? `cheaper:${sd.rung.tier}` : importanceOf(entry) === "important" ? "ask" : "hold";
+  };
+  const jobs = Object.fromEntries(Object.keys(cfg.jobs).map((j) => { const est = estimate(j, cfg, r, rows); return [j, { importance: importanceOf(cfg.jobs[j]), estimate: est, plan: planOf(j, est) }]; }));
   const st = readState();
   const open = (st.questions || []).filter((q) => q.status === "open").map((q) => `bud:${q.id}`);
   if (flag("json")) {
@@ -694,9 +828,10 @@ function status() {
     return 0;
   }
   process.stdout.write(`${r.hold ? "HOLD" : "clear"}: ${r.reason}\n`);
+  process.stdout.write(`step-down: ${cfg.step_down ? `on (held only when even the cheaper run breaks the limit, or the week reaches 100% within ${cfg.step_down.hold_within_h}h)` : "off"}\n`);
   process.stdout.write(`one allowance ~ $${Math.round(per.usd)} of ledger spend (${per.basis}${per.week_ended ? `, the week that reset ${per.week_ended.slice(0, 10)}` : ""})\n`);
   for (const [j, v] of Object.entries(jobs)) {
-    process.stdout.write(`  ${j.padEnd(28)} ${v.importance.padEnd(10)} ${v.estimate.share ? `~${(v.estimate.share * 100).toFixed(1)}%/run` : "no estimate"}${v.estimate.usd != null ? ` ($${v.estimate.usd} median of ${v.estimate.runs})` : ""}${st.held && st.held[j] ? "  [held]" : ""}\n`);
+    process.stdout.write(`  ${j.padEnd(28)} ${v.importance.padEnd(10)} ${v.plan.padEnd(15)} ${v.estimate.share ? `~${(v.estimate.share * 100).toFixed(1)}%/run` : "no estimate"}${v.estimate.usd != null ? ` ($${v.estimate.usd} median of ${v.estimate.runs})` : ""}${st.held && st.held[j] ? "  [held]" : ""}\n`);
   }
   if (open.length) process.stdout.write(`open questions: ${open.join(", ")}\n`);
   return 0;

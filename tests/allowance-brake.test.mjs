@@ -657,3 +657,94 @@ it("a hold keeps its tier, so `release` prices the held run the same way", () =>
   run(plain, ["check", "chat-build", "--key", "req-1", "--json"]);
   assert.equal("tier" in JSON.parse(fs.readFileSync(plain.state, "utf8")).held["chat-build"], false);
 });
+
+// ── Step down (config `step_down`): a cheaper model before a pause ───────────
+const SD = { threshold: 0.95, auto_cheaper: true, step_down: { hold_within_h: 24 }, jobs: {
+  "improvement-plan": { importance: "optional", release_label: "ai.test.plan" },
+  "audit": { importance: "optional", tier: "sonnet", floor: "haiku" },
+  "review": { importance: "optional", tier: "sonnet" },
+  "replay": { importance: "optional", step_down: false },
+  "nightly": { importance: "important", release_label: "ai.test.nightly", tier: "sonnet", cheaper: { model: "sonnet", effort: "xhigh" } },
+  "build": { importance: "important", release_label: "ai.test.build" },
+} };
+const MODELS_ENV = fs.readFileSync(path.join(path.dirname(BIN), "..", "agent", "config", "models.env"), "utf8");
+const pinned = (k) => new RegExp(`^${k}=(.+)$`, "m").exec(MODELS_ENV)[1].trim(); // lang-regex-ok: parses our own models.env
+
+it("step-down: an over optional Opus job runs on the pinned Sonnet instead of pausing", () => {
+  const fx = fixture({ points: HOT, config: SD });
+  const r = run(fx, ["check", "improvement-plan", "--json"]);
+  assert.equal(r.rc, 4);
+  assert.equal(r.json.decision, "cheaper");
+  assert.equal(r.json.model, pinned("JORI_MODEL_SONNET"));
+  assert.equal(r.json.tier, "sonnet");
+  assert.equal(r.json.from_tier, "opus");
+  const st = fs.existsSync(fx.state) ? JSON.parse(fs.readFileSync(fx.state, "utf8")) : {};
+  assert.ok(!(st.held && st.held["improvement-plan"]), "no hold recorded");
+});
+
+it("step-down: --tier says which family the run uses; Sonnet steps to Haiku only when the job's floor allows", () => {
+  const fx = fixture({ points: HOT, config: SD });
+  const a = run(fx, ["check", "audit", "--json"]);
+  assert.equal(a.rc, 4);
+  assert.equal(a.json.model, pinned("JORI_MODEL_HAIKU"));
+  assert.equal(a.json.effort, "low");
+  const b = run(fx, ["check", "review", "--json"]);
+  assert.equal(b.rc, 3);
+  assert.match(b.json.reason, /no cheaper model below sonnet/);
+  const c = run(fx, ["check", "improvement-plan", "--tier", "sonnet", "--json"]);
+  assert.equal(c.rc, 3, "an Opus job run on Sonnet this time has nothing cheaper above the floor");
+});
+
+it("step-down: a job that opts out is held as before", () => {
+  const fx = fixture({ points: HOT, config: SD });
+  const r = run(fx, ["check", "replay", "--json"]);
+  assert.equal(r.rc, 3);
+  assert.match(r.json.reason, /does not step down/);
+});
+
+it("step-down: the last resort holds when the week is past the brake by actual usage", () => {
+  const fx = fixture({ points: [["2026-11-01T08:00:00Z", 0.90], ["2026-11-02T07:50:00Z", 0.96]], config: SD });
+  const r = run(fx, ["check", "improvement-plan", "--json"]);
+  assert.equal(r.rc, 3);
+  assert.match(r.json.reason, /even on sonnet/);
+});
+
+it("step-down: the last resort holds when the day's pace reaches 100% within hold_within_h", () => {
+  const fx = fixture({ points: [["2026-11-01T08:00:00Z", 0.80], ["2026-11-02T07:50:00Z", 0.93]], config: SD });
+  const r = run(fx, ["check", "improvement-plan", "--json"]);
+  assert.equal(r.rc, 3);
+  assert.match(r.json.reason, /reaches 100% in about \d+h/);
+});
+
+it("step-down: an important job with auto_cheaper steps down without a card; one already at its floor is asked", () => {
+  const fx = fixture({ points: HOT, config: SD });
+  const b = run(fx, ["check", "build", "--json"]);
+  assert.equal(b.rc, 4);
+  assert.equal(b.json.model, pinned("JORI_MODEL_SONNET"));
+  assert.equal(b.json.auto, true);
+  // nightly runs on Sonnet already and its own `cheaper` is Sonnet: nothing cheaper, so it asks.
+  const n = run(fx, ["check", "nightly", "--json"]);
+  assert.equal(n.rc, 3);
+  assert.match(n.json.reason, /asked you/);
+  const q = JSON.parse(fs.readFileSync(fx.state, "utf8")).questions.find((x) => x.job === "nightly");
+  assert.deepEqual(q.options, [OPT_RUN, OPT_DELAY]);
+});
+
+it("step-down: release relaunches a held optional job once a cheaper run fits", () => {
+  const near = [["2026-11-01T08:00:00Z", 0.80], ["2026-11-02T07:50:00Z", 0.93]];
+  const fx = fixture({ points: near, config: SD });
+  assert.equal(run(fx, ["check", "improvement-plan"]).rc, 3);
+  assert.equal(run(fx, ["release", "--dry-run"]).out, "", "still within 24h of 100%: nothing released");
+  // Same state, a cooler week (new samples): the cheaper run fits.
+  const cool = fixture({ points: HOT, config: SD });
+  fs.copyFileSync(fx.state, cool.state);
+  assert.match(run(cool, ["release", "--dry-run"]).out, /would release improvement-plan/);
+});
+
+it("step-down: status shows each job's plan", () => {
+  const fx = fixture({ points: HOT, config: SD });
+  const s = run(fx, ["status", "--json"]);
+  assert.equal(s.json.jobs["improvement-plan"].plan, "cheaper:sonnet");
+  assert.equal(s.json.jobs["review"].plan, "hold");
+  assert.equal(s.json.jobs["audit"].plan, "cheaper:haiku");
+});

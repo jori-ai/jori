@@ -49,7 +49,8 @@ async function model(prompt) {
   const { runToollessDetailed } = await import("../lib/jev-claude.mjs");
   const { extractJsonObject } = await import("../lib/extract-json.mjs");
   const { MODELS } = require("../lib/models.cjs");
-  const { out, error } = await runToollessDetailed({ model: MODELS.sonnet, prompt, timeoutMs: 180_000, effort: "low" });
+  // The allowance brake may step this run down (brakeHolds sets STEP).
+  const { out, error } = await runToollessDetailed({ model: STEP.model || MODELS.sonnet, prompt, timeoutMs: 180_000, effort: STEP.effort || "low" });
   if (error) throw new Error(`model ${error.kind}`);
   return extractJsonObject(out);
 }
@@ -79,10 +80,14 @@ async function watchRules() {
   try { const W = await import("../lib/watches.mjs"); return W.listRules({ all: true }); } catch { return []; }
 }
 
+/** A cheaper model the allowance brake chose for this run ({model, effort}), when it stepped down. */
+const STEP = { model: null, effort: null };
+
 function brakeHolds() {
   if (process.env.PROMISE_AUDIT_NO_BRAKE === "1") return null;
   try {
-    const r = spawnSync(path.join(HERE, "allowance-brake"), ["check", "promise-audit", "--json"], { encoding: "utf8", timeout: 30_000 });
+    const r = spawnSync(path.join(HERE, "allowance-brake"), ["check", "promise-audit", "--tier", "sonnet", "--json"], { encoding: "utf8", timeout: 30_000 });
+    if (r.status === 4) { try { const j = JSON.parse(String(r.stdout).trim().split("\n").pop()); STEP.model = j.model || null; STEP.effort = j.effort || null; } catch { /* the usual model */ } }
     return r.status === 3 ? (String(r.stdout || "").trim().slice(0, 200) || "held") : null;
   } catch { return null; }
 }
