@@ -66,6 +66,7 @@ import {
   MIN_COMPACTABLE_TOKENS,
 } from "./context-guard.mjs";
 import { installRoot, installTools } from "../../lib/root.cjs";
+import { BriefInjector, briefReady, refreshDetached } from "../../lib/memory-brief.mjs";
 
 const HOME = process.env.HOME;
 const JORI_ROOT = installRoot();
@@ -230,6 +231,12 @@ const HANDOFF_DISABLED = process.env.OPS_HANDOFF_DISABLED === "1";
 // Per-turn live-state preamble (dispatch-preamble.mjs). On by default; disable
 // with OPS_DISPATCH_PREAMBLE_DISABLED=1.
 const PREAMBLE_DISABLED = process.env.OPS_DISPATCH_PREAMBLE_DISABLED === "1";
+// Memory brief (lib/memory-brief.mjs; system/architecture.md § Memory brief):
+// the job-scoped slice of long-term memory prepended to each real dispatch
+// after the live-state block, each part once per session. While it works, the
+// session starts without Claude's auto-memory index. Off with
+// OPS_MEMORY_BRIEF_DISABLED=1 (then the index stays too).
+const MEMORY_BRIEF_DISABLED = process.env.OPS_MEMORY_BRIEF_DISABLED === "1";
 
 // Matches the error string claude -p writes to the `result` field when Max
 // auth is broken. Variants observed:
@@ -555,6 +562,19 @@ class Supervisor {
   async startSession({ resume }) {
     this.sessionStartedAt = Date.now();
     const cfg = this.cfg;
+    // The memory brief replaces Claude's auto-memory index (MEMORY.md, ~8k
+    // tokens on every turn) for this session only while the brief is working:
+    // a cache built within its ready window. Otherwise the index stays and a
+    // rebuild is started, so the next session can drop it. `autoMemory: true`
+    // in this agent's agents.json entry keeps the index regardless.
+    let autoMemoryOff = false;
+    if (!MEMORY_BRIEF_DISABLED && cfg.autoMemory !== true) {
+      try {
+        autoMemoryOff = briefReady();
+        if (!autoMemoryOff) refreshDetached();
+      } catch { autoMemoryOff = false; }
+    }
+    this.autoMemoryOff = autoMemoryOff;
     const mcpConfigPath = path.join(JORI_ROOT, "agent/supervisor/mcp-config.json");
     this._refreshTriageRules();
     const localRulesFile = this._buildLocalRules();
@@ -603,7 +623,8 @@ class Supervisor {
       // tier, cron, every MCP server. Localhost stays blocked, because the
       // sandbox lists it in NO_PROXY. Guarded by
       // tests/supervisor-sandbox-node-proxy.test.mjs.
-      env: { CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS: "1", NODE_USE_ENV_PROXY: "1" },
+      // CLAUDE_CODE_DISABLE_AUTO_MEMORY: see autoMemoryOff above.
+      env: { CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS: "1", NODE_USE_ENV_PROXY: "1", ...(autoMemoryOff ? { CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" } : {}) },
       // The Bash sandbox is OFF for every ops tier, matching ops-agent/ and
       // chat-agent/ (which turn it off in their gitignored settings.local.json;
       // ops-light-agent/ and ops-haiku-agent/ never had one). The host sandbox
@@ -913,8 +934,13 @@ class Supervisor {
     }
     if (this.dispatcher) for (const item of this.dispatcher.queue) pendingItems.push(item);
     this.dispatcher?.dispose();
+    // One memory-brief injector per session (it remembers which parts this
+    // session already holds); cleared with the dispatcher's own record on
+    // /compact and compact_boundary (onForget).
+    const memoryBrief = MEMORY_BRIEF_DISABLED ? null : new BriefInjector({ tier: this.args.agent || "ops" });
     this.dispatcher = new Dispatcher(this.session, {
       persist: () => this.queuePersist.save(this.dispatcher),
+      onForget: () => memoryBrief?.forget(),
       // Per-turn live-state preamble (dispatch-preamble.mjs) — prepended to real
       // work at send time so the agent gets fresh dynamic state (time, …) every
       // turn without a graceful-restart. Skips control/synthetic dispatches and
@@ -929,7 +955,8 @@ class Supervisor {
         if (!shouldPreamble(item)) return null;
         const handoff = this._takeHandoffBlock(item);
         const live = PREAMBLE_DISABLED ? null : buildPreamble({ cacheDir: path.join(JORI_ROOT, "data") });
-        return (handoff + (live || "")) || null;
+        const mem = memoryBrief ? memoryBrief.block(item) : "";
+        return (handoff + (live || "") + mem) || null;
       },
     });
     // A quota hold outlives the dispatcher it started on. Without this, every

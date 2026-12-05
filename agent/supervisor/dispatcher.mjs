@@ -189,6 +189,10 @@ export class Dispatcher extends EventEmitter {
     // CLI's own compact_boundary) clears it once the earlier copy may be gone.
     this.repeatMinChars = options.repeatMinChars || 0;
     this._sent = new Map();   // sha1(content) -> { id, source, at }
+    // Called whenever forgetSent() runs, so state kept beside the dispatcher
+    // about what this session already holds (the memory brief's per-session
+    // dedup, lib/memory-brief.mjs BriefInjector) is dropped at the same moment.
+    this.onForget = options.onForget || null;
     this.queue = [];
     this.inFlight = null;
     this.completed = 0;
@@ -423,7 +427,10 @@ export class Dispatcher extends EventEmitter {
   }
 
   /** Forget what this session was sent: after a compaction the earlier copies may be gone. */
-  forgetSent() { this._sent.clear(); }
+  forgetSent() {
+    this._sent.clear();
+    try { this.onForget?.(); } catch { /* best effort */ }
+  }
 
   _drain() {
     if (this.inFlight) return;
