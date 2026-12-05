@@ -140,7 +140,10 @@ fi
 # (it had to decide before claiming a queued request) sets JORI_BRAKE_DECIDED=1.
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/allowance-gate.sh"
 if [ -z "${JORI_BRAKE_DECIDED:-}" ]; then
-  allowance_gate "$JOB" "${JORI_BRAKE_KEY:-}"
+  # The family this run uses, so a step-down goes one below it (an Opus run
+  # to Sonnet; a run fork-models.json already put on Sonnet is not "stepped
+  # down" to Sonnet again).
+  allowance_gate "$JOB" "${JORI_BRAKE_KEY:-}" "$(allowance_model_tier "$MODEL")"
   if [ "$BRAKE_RC" -eq 3 ]; then
     log "held by the allowance governor: $BRAKE_REASON"
     exit "$ALLOWANCE_HELD_RC"

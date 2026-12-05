@@ -69,11 +69,16 @@ async function main() {
   if (cmd === "classify") {
     const pass = opt("--pass");
     if (!["a", "b"].includes(pass)) { process.stderr.write("--pass a|b\n"); process.exitCode = 2; return; }
-    const id = modelId(opt("--model", pass === "a" ? "opus" : "fable"));
+    let id = modelId(opt("--model", pass === "a" ? "opus" : "fable"));
     if (!id) { process.stderr.write("no model id: pass --model <id>\n"); process.exitCode = 2; return; }
     if (process.env.RULE_INVENTORY_NO_BRAKE !== "1") {
-      const r = spawnSync(path.join(HERE, "allowance-brake"), ["check", "rule-inventory", "--json"], { encoding: "utf8", timeout: 30_000 });
+      const fam = ["fable", "opus", "sonnet", "haiku"].find((t) => String(id).toLowerCase().includes(t));
+      const r = spawnSync(path.join(HERE, "allowance-brake"), ["check", "rule-inventory", "--json", ...(fam ? ["--tier", fam] : [])], { encoding: "utf8", timeout: 30_000 });
       if (r.status === 3) { process.stdout.write(`held by the allowance brake: ${String(r.stdout).trim().slice(0, 200)}\n`); return; }
+      if (r.status === 4) {
+        // Stepped down to a cheaper model: rows record the model they ran on.
+        try { const j = JSON.parse(String(r.stdout).trim().split("\n").pop()); if (j.model) { process.stdout.write(`allowance brake: this pass runs on ${j.model} instead of ${id}\n`); id = j.model; } } catch { /* the usual model */ }
+      }
     }
     const file = path.join(OUT, `pass-${pass}.jsonl`);
     const done = new Set(readRows(file).map((c) => c.id));

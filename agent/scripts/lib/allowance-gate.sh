@@ -11,13 +11,21 @@
 #     runs (bin/allowance-brake check --tier).
 #     sets BRAKE_RC     0 run · 3 hold · 4 run on the cheaper model
 #          BRAKE_REASON the governor's one-line why
-#          BRAKE_MODEL  the full model id to use when BRAKE_RC=4 (else empty)
+#          BRAKE_MODEL  the full model id to use when BRAKE_RC=4 (else empty);
+#                       with step-down on, the best cheaper family below <tier>
+#   allowance_model_tier <model id or name>  -> opus|sonnet|haiku|fable (or empty)
 #          BRAKE_EFFORT the effort to use when BRAKE_RC=4 (may be empty)
 #
 # Fail-open like the governor itself: any error leaves BRAKE_RC=0.
 
 # Held by the governor: a runner exit that is neither success nor failure.
 ALLOWANCE_HELD_RC=75
+
+allowance_model_tier() {
+  case "$1" in
+    *fable*) echo fable ;; *opus*) echo opus ;; *sonnet*) echo sonnet ;; *haiku*) echo haiku ;; *) echo "" ;;
+  esac
+}
 
 allowance_gate() {
   local job="$1" key="${2:-}" tier="${3:-}" out
