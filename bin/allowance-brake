@@ -83,7 +83,7 @@
 // "floor": "haiku"), resolved to the id pinned in agent/config/models.env
 // (the newest of that family Jori has verified on Max). A job's own `cheaper`
 // model is that rung when it is cheaper than the run's family. The run's
-// family is `--tier`, else the entry's `tier`, else opus. It is priced from
+// family is `--tier`, else the entry's `tier`, else the job's model in fork-models.json, else opus. It is priced from
 // the job's runs on that family (MIN_TIER_RUNS of them), else from this run's
 // estimate scaled by TIER_PRICE. It is held (the last resort) only when even
 // the cheaper run would break the limit:
@@ -469,8 +469,12 @@ function modelIdFor(tier) {
 }
 /** A model name or id ("sonnet", "claude-opus-5-5") -> its family, or null. */
 const familyOf = (m) => { const x = String(m || "").toLowerCase(); return TIERS.find((t) => x.includes(t)) || null; };
-/** The family this run uses: --tier, else the entry's `tier`, else opus. */
-const runTierOf = (entry, tier) => tier || familyOf(entry && entry.tier) || "opus";
+/** The family a job's runs use by the installation's fork-models.json (the runner's per-job model), or null. */
+function forkTier(job) {
+  try { const j = (localConfig("fork-models", { jobs: {} }).jobs || {})[job]; return j ? familyOf(j.model) : null; } catch { return null; }
+}
+/** The family this run uses: --tier, else the entry's `tier`, else its fork-models.json model, else opus. */
+const runTierOf = (entry, tier, job = null) => tier || familyOf(entry && entry.tier) || (job && forkTier(job)) || "opus";
 
 /**
  * The cheaper rungs below the run's family, best first, down to the job's floor:
@@ -518,7 +522,7 @@ function lastResort(r, share, cfg) {
  */
 function stepDown(job, entry, cfg, r, rows, est, tier) {
   if (!cfg.step_down) return { rung: null, all: [], reason: "step-down is off" };
-  const runTier = runTierOf(entry, tier);
+  const runTier = runTierOf(entry, tier, job);
   const all = rungsFor(entry, runTier);
   if (entry && entry.step_down === false) return { rung: null, all, reason: "this job does not step down to a cheaper model" };
   if (!all.length) return { rung: null, all, reason: `no cheaper model below ${runTier} for this job` };
