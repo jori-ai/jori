@@ -19,6 +19,8 @@
 //   watch confirm <id> <subject_key> | reject <id> <subject_key>      settle a match by hand
 //   watch feedback <id> "<the owner's words>" [--subject <subject_key>]       the user's reaction to a firing
 //   watch miss "<what the owner says was missed>" [--id <watch id>]          a reminder that never came
+//   watch recheck <id> [--subject <subject_key>]           have the engine look at its timing again next tick
+//                                                          (waiting on Y: system/watch.md § Waiting on Y)
 //   watch stats [--days 7] [--json] [--no-outcomes]        the scorecard (jobs/watch-review.md)
 
 import fs from "node:fs";
@@ -43,8 +45,16 @@ function describe(r) {
   if (r.trigger_kind === "event") when = `on ${r.listens.join(", ")}`;
   if (r.trigger_kind === "anchor") when = r.offset_min == null ? "as soon as a matching trip is on the timeline"
     : `${Math.abs(r.offset_min / 1440)}d ${r.offset_min < 0 ? "before" : "after"} ${r.anchor_field}${r.fire_local_time ? ` at ${r.fire_local_time}` : ""}`;
-  if (r.trigger_kind === "at") when = `at ${W.fmtLocal(Date.parse(r.fire_at), tz)}`;
-  return `${r.id.padEnd(34)} ${r.status.padEnd(8)} ${r.trigger_kind.padEnd(6)} ${when}${r.fire_count ? ` · fired ${r.fire_count}×` : ""}\n    ${r.title}${r.page_id ? `  [[${r.page_id}]]` : ""}`;
+  if (r.trigger_kind === "at") {
+    // A re-check may have moved it (system/watch.md § Waiting on Y): the match holds the time now planned.
+    const planned = W.getMatch(r.id, `at:${r.fire_at}`)?.fire_at;
+    when = planned && planned !== r.fire_at
+      ? `at ${W.fmtLocal(Date.parse(planned), tz)} (moved from ${W.fmtLocal(Date.parse(r.fire_at), tz)})`
+      : `at ${W.fmtLocal(Date.parse(r.fire_at), tz)}`;
+  }
+  const waits = r.when_text ? `\n    waits on: ${r.when_text}${r.trigger_kind === "at" ? " (the time is a stand-in, re-checked)" : ""}` : "";
+  const expect = r.expect_by ? `\n    expected by: ${W.fmtLocal(Date.parse(r.expect_by), tz)}` : "";
+  return `${r.id.padEnd(34)} ${r.status.padEnd(8)} ${r.trigger_kind.padEnd(6)} ${when}${r.fire_count ? ` · fired ${r.fire_count}×` : ""}\n    ${r.title}${r.page_id ? `  [[${r.page_id}]]` : ""}${waits}${expect}`;
 }
 
 function ensurePage(spec, bodyFile) {
@@ -113,6 +123,7 @@ async function main() {
         out(`    ${what} ${W.fmtLocal(Date.parse(stopped.ts), W.userTz())}${stopped.detail.by ? ` by ${stopped.detail.by}` : ""}${stopped.detail.reason ? `: ${stopped.detail.reason}` : ""}`);
       }
       out(`    condition: ${r.condition || "-"}\n    action: ${JSON.stringify(r.action)}\n    recurrence: ${r.recurrence}${r.expires_at ? ` · expires ${r.expires_at}` : ""}`);
+      for (const h of r.review?.history || []) out(`    re-checked ${h.at} (${h.why}): ${h.decision}${h.new_time ? ` → ${h.new_time}` : ""}${h.owner_said ? ` · owner said "${h.owner_said}"` : ""}${h.reason ? ` · ${h.reason}` : ""}`);
       for (const m of matches) out(`  - ${m.verdict.padEnd(12)} ${m.subject_key}  ${m.decided_by || ""}${m.fire_at ? ` fire_at=${m.fire_at}` : ""}${m.fired_at ? ` FIRED ${m.fired_at}` : stopped ? ` · never fired (${stopped.kind.slice(7)} first)` : ""}\n      ${(m.summary || "").slice(0, 200)}`);
       break;
     }
@@ -130,6 +141,13 @@ async function main() {
       W.db().prepare("UPDATE watch_matches SET verdict = ?, decided_by = ?, updated_at = ? WHERE id = ?")
         .run(cmd === "confirm" ? "confirmed" : "rejected", require("../lib/instance.cjs").instance().owner_id, new Date().toISOString(), m.id);
       W.logEvent(`manual:${cmd}ed`, { rule_id: id, match_id: m.id, subject_key: key, was: m.verdict, was_fired: Boolean(m.fired_at) });
+      // The user overruled the matcher: a case for the behaviour suite (W5a).
+      if ((cmd === "reject" && (m.verdict === "match" || m.fired_at)) || (cmd === "confirm" && m.verdict && m.verdict !== "match" && !m.fired_at)) {
+        (await import("../lib/eval-cases.mjs")).appendCase({
+          area: "watch", source: `watch ${cmd}`, input: `${id}:${key}`, jori_did: `${m.fired_at ? "fired" : m.verdict || "no verdict"}: ${m.summary || key}`,
+          right: cmd === "reject" ? "not a match" : "a match", grader: "code",
+        });
+      }
       if (cmd === "confirm") {
         // An event match re-enters the next tick through the retry list.
         const st = W.readJson(W.PATHS.state, { retry: [] });
@@ -147,6 +165,13 @@ async function main() {
         if (has("json") || has("dry-run")) out(s);
         else if (s.fired.length || s.asked.length || s.errors.length) W.log(`tick: ${s.events} events, ${s.decided} decided, fired ${s.fired.length}, asked ${s.asked.length}${s.errors.length ? `, errors: ${s.errors.join(" | ")}` : ""}`);
       } finally { W.releaseLock(); }
+      break;
+    }
+    case "recheck": {
+      const id = pos(1);
+      if (!W.getRule(id)) die("no such watch");
+      const n = W.requestRecheck(id, { subjectKey: flag("subject") || null });
+      out(`${id}: ${n} occurrence${n === 1 ? "" : "s"} will be re-checked on the next tick`);
       break;
     }
     case "emit": {
@@ -174,6 +199,7 @@ async function main() {
       const note = pos(1);
       if (!note) die("miss needs \"<what was missed>\"");
       W.recordMiss(note, { ruleId: flag("id") || null });
+      (await import("../lib/eval-cases.mjs")).appendCase({ area: "watch", source: "watch miss", input: flag("id") || null, jori_did: "no reminder came", right: note, grader: "model" });
       out("miss recorded");
       break;
     }
@@ -188,6 +214,7 @@ async function main() {
         `  questions asked ${q.asked}, answered ${JSON.stringify(q.answered)}, open ${q.still_open}`,
         `  fired ${f.total} ${JSON.stringify(f.delivery)}, median late ${f.median_late_min ?? "-"} min, never delivered ${f.failed_never_delivered}`,
         `  reactions ${JSON.stringify(f.reactions)} · tasks ${JSON.stringify(f.tasks)}`,
+        `  re-checked ${s.rechecks.total} ${JSON.stringify(s.rechecks.by_decision)} why ${JSON.stringify(s.rechecks.by_reason)}, failed ${s.rechecks.failed}, asked ${s.rechecks.asked}`,
         `  feedback ${s.feedback.length} · misses ${s.misses.length} · corrections ${s.corrections.length} · retired ${s.retired.length}`,
         ...s.per_watch.filter((w) => w.status === "active").map((w) => `  - ${w.id}: fired ${w.fire_count}×${w.next_fire_at ? `, next ${w.next_fire_at}` : ""}`),
       ].join("\n"));

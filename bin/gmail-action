@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// gmail-action — CLI for Gmail label / archive / draft / send / query operations.
+// gmail-action — CLI for Gmail label / archive / draft / send / reply / query operations.
 // Uses OAuth token from ~/Dev/jori/credentials/gmail-push-token.json.
 // Run `gmail-action` with no args to see the full command list.
 
@@ -10,6 +10,7 @@ import { installTools } from "../lib/root.cjs";
 const require = createRequire(import.meta.url);
 const { triageLog } = require("../lib/triage-log.js");
 const { MIME_TYPES, guessMimeType } = require("../lib/mime-types.js");
+const { planReply, plainTextOf, quoteBlock, header: replyHeader } = require("../lib/gmail-reply.js");
 // The installation's writing rules for mail written on the user's behalf
 // (lib/draft-gate.js), when it has them: checkDraft for a draft to a third
 // party, checkSend for a send with --from. Each returns {ok, message?}; the
@@ -21,6 +22,20 @@ const DRAFT_GATE = (() => {
 })();
 const checkDraft = DRAFT_GATE.checkDraft || (() => ({ ok: true, external: [] }));
 const checkSend = DRAFT_GATE.checkSend || (() => ({ ok: true }));
+// The final review of mail sent AS the user (lib/onbehalf-review.mjs): optional, like the writing
+// rules above. A tree without the module sends with no review; every other failure to load it is
+// loud. reviewOnBehalf() returns {action: "send" | "hold" | "needs_user", exit?, message?, note?}.
+let reviewModule;
+async function reviewOnBehalf(m) {
+  if (reviewModule === undefined) {
+    try { reviewModule = await import("../lib/onbehalf-review.mjs"); } // kernel-closure-ok: optional installation module, absence handled here
+    catch (e) { if (e.code !== "ERR_MODULE_NOT_FOUND" || !String(e.message).includes("onbehalf-review")) throw e; reviewModule = null; }
+  }
+  return reviewModule ? reviewModule.reviewOnBehalf(m) : { action: "send" };
+}
+// The message a reply answers, as the reviewer is shown it: who wrote it, when, and what.
+const threadTextOf = ({ from, date, subject, text, threadId }) =>
+  `From: ${from || "?"}\nDate: ${date || "?"}\nSubject: ${subject || "?"}${threadId ? `\nGmail thread id: ${threadId} (open it with gog gmail search / gog gmail get for the earlier messages)` : ""}\n\n${String(text || "").slice(0, 6000)}`;
 // Structured triage outcome per message (lib/triage-decisions.js). Every
 // label/star/mark-read lands here so sender consensus is a GROUP BY, not a regex
 // over the agent's free-text email-mem notes. Fail-soft by construction.
@@ -346,7 +361,16 @@ function looksLikeHtml(body) {
     || /<\/(div|p|table|ul|ol|li|h[1-6])>/i.test(t);
 }
 
-async function sendMessage(to, subject, body, { html = false, attachments = [], fromName = null, fromAddress = null } = {}) {
+// `send` and `reply` share this. A reply adds `cc`, `threadId` (the Gmail
+// thread it joins), `extraHeaders` (In-Reply-To / References) and `gate`: the
+// text the send rules judge, which for a reply is only the newly written body,
+// never the inherited "Re: <their subject>" or the quoted original. `dryRun`
+// prints the message instead of sending it.
+async function sendMessage(to, subject, body, {
+  html = false, attachments = [], fromName = null, fromAddress = null,
+  cc = null, threadId = null, extraHeaders = [], gate = null, command = "send", dryRun = false,
+  review = {},
+} = {}) {
   // The installation's writing rules for mail sent on the user's behalf
   // (checkSend in lib/draft-gate.js; none by default). They belong on
   // THIS path, the "on-behalf-of-the-user to a third party" exception (Outbound
@@ -355,9 +379,10 @@ async function sendMessage(to, subject, body, { html = false, attachments = [], 
   // sanctioned use of this function. GMAIL_ACTION_ALLOW_DASHES=1 is handed to
   // the rules as their one-off override.
   if (fromAddress) {
-    const verdict = checkSend({ subject, body, allowDashes: !!process.env.GMAIL_ACTION_ALLOW_DASHES });
+    const judged = gate || { subject, body };
+    const verdict = checkSend({ subject: judged.subject, body: judged.body, allowDashes: !!process.env.GMAIL_ACTION_ALLOW_DASHES });
     if (!verdict.ok) {
-      console.error(`gmail-action send: ${verdict.message || `blocked by the installation's send rule "${verdict.rule || "unnamed"}".`}`);
+      console.error(`gmail-action ${command}: ${verdict.message || `blocked by the installation's send rule "${verdict.rule || "unnamed"}".`}`);
       process.exit(1);
     }
   }
@@ -375,11 +400,13 @@ async function sendMessage(to, subject, body, { html = false, attachments = [], 
     const name = fromName ? encodeHeaderValue(fromName) : null;
     headers.push(`From: ${name ? `${name} <${addr}>` : addr}`);
   }
-  headers.push(
-    `To: ${sanitizeHeader(to)}`,
-    `Subject: ${encodeHeaderValue(sanitizeHeader(subject))}`,
-    `MIME-Version: 1.0`,
-  );
+  headers.push(`To: ${sanitizeHeader(to)}`);
+  if (cc) headers.push(`Cc: ${sanitizeHeader(cc)}`);
+  headers.push(`Subject: ${encodeHeaderValue(sanitizeHeader(subject))}`);
+  for (const [name, value] of extraHeaders) {
+    if (value) headers.push(`${name}: ${sanitizeHeader(value)}`);
+  }
+  headers.push(`MIME-Version: 1.0`);
 
   let mimeMessage;
   if (attachments.length === 0) {
@@ -416,17 +443,104 @@ async function sendMessage(to, subject, body, { html = false, attachments = [], 
       `--${boundary}--\r\n`;
   }
 
+  if (dryRun) {
+    console.log(`DRY RUN (gmail-action ${command}): nothing sent.${threadId ? ` Would join thread ${threadId}.` : ""}`);
+    console.log(headers.join("\n"));
+    console.log("");
+    console.log(body);
+    for (const a of attachments) console.log(`[attachment] ${a.path}`);
+    return null;
+  }
+
+  // The final review of mail sent AS the user (lib/onbehalf-review.mjs, system/speak-gate.md
+  // § Mail sent as the user): findings go back to the writer, who fixes and sends again; the
+  // mail is not sent, and the exit code says so (12 handed back, 13 the user decides).
+  let reviewNote = null;
+  if (fromAddress) {
+    const rv = await reviewOnBehalf({
+      to, cc: cc || "", subject, body: gate && gate.body != null ? gate.body : body, html, attachments, threadId,
+      threadText: review.threadText, requestText: review.requestText, override: review.override, command, owner: OWNER_NAME,
+    });
+    if (rv.action !== "send") { console.log(rv.message); process.exit(rv.exit); }
+    reviewNote = rv.note || null;
+  }
+
   const raw = Buffer.from(mimeMessage, "utf-8").toString("base64url");
-  const sent = await gmailRequest("/messages/send", "POST", { raw });
-  triageLog("SEND", { messageId: sent.id, to, subject, html, attachments: attachments.length });
-  console.log(`Sent: ${sent.id}`);
+  const sent = await gmailRequest("/messages/send", "POST", threadId ? { raw, threadId } : { raw });
+  if (command === "reply") {
+    triageLog("REPLY", { messageId: sent.id, threadId: sent.threadId, to, cc: cc || "", subject, html, attachments: attachments.length });
+    console.log(`Sent reply: ${sent.id} (thread: ${sent.threadId})`);
+  } else {
+    triageLog("SEND", { messageId: sent.id, to, subject, html, attachments: attachments.length });
+    console.log(`Sent: ${sent.id}`);
+  }
+  if (reviewNote) console.log(reviewNote);
   return sent;
 }
 
-async function sendDraft(draftId) {
+// `reply <messageId> <body> --from <address>` — send a reply INTO the
+// original's Gmail thread, on the user's behalf. `send` always starts a new
+// thread and `draft-reply` only drafts, so a reply to a contractor used to land
+// as a fresh, disconnected conversation. Recipients, subject and threading
+// headers come from lib/gmail-reply.js (pure, unit tested). --from is required:
+// nothing goes out as the user unless the caller says so explicitly.
+async function sendReply(messageId, body, {
+  html = false, attachments = [], fromName = null, fromAddress = null,
+  to = [], cc = [], replyAll = false, quote = false, dryRun = false, asked = null, reviewOverride = null,
+} = {}) {
+  // The full message, always: the final review reads what is being answered.
+  const msg = await gmailRequest(`/messages/${messageId}?format=full`);
+  const headers = msg.payload?.headers || [];
+
+  const selfRe = selfAddressRe();
+  const own = new Set([String(fromAddress).toLowerCase(), String(await getAuthenticatedEmail()).toLowerCase()]);
+  const plan = planReply({ headers, isSelf: (a) => own.has(a) || selfRe.test(a), to, cc, replyAll });
+  if (!plan.ok) {
+    console.error(`gmail-action reply: ${plan.message}`);
+    process.exit(1);
+  }
+
+  let fullBody = body;
+  if (quote) {
+    if (!html && looksLikeHtml(body)) html = true;
+    fullBody = body + quoteBlock({
+      text: plainTextOf(msg.payload),
+      date: replyHeader(headers, "Date"),
+      from: replyHeader(headers, "From"),
+      html,
+    });
+  }
+
+  return sendMessage(plan.to.join(", "), plan.subject, fullBody, {
+    html, attachments, fromName, fromAddress,
+    cc: plan.cc.length ? plan.cc.join(", ") : null,
+    threadId: msg.threadId,
+    extraHeaders: [["In-Reply-To", plan.inReplyTo], ["References", plan.references]],
+    gate: { subject: "", body },
+    command: "reply",
+    dryRun,
+    review: {
+      threadText: threadTextOf({ from: replyHeader(headers, "From"), date: replyHeader(headers, "Date"), subject: replyHeader(headers, "Subject"), text: plainTextOf(msg.payload), threadId: msg.threadId }),
+      requestText: asked, override: reviewOverride,
+    },
+  });
+}
+
+async function sendDraft(draftId, { asked = null, reviewOverride = null } = {}) {
+  // A draft goes out as the user, so it gets the same final review as `send` and `reply`.
+  const d = await gmailRequest(`/drafts/${draftId}?format=full`);
+  const dm = d.message || {};
+  const h = (n) => (dm.payload?.headers || []).find((x) => x.name.toLowerCase() === n)?.value || "";
+  const rv = await reviewOnBehalf({
+    to: h("to"), cc: h("cc"), subject: h("subject"), body: plainTextOf(dm.payload) || "", threadId: dm.threadId || null,
+    threadText: dm.threadId ? threadTextOf({ from: "(the thread this draft belongs to)", subject: h("subject"), text: "", threadId: dm.threadId }) : undefined,
+    requestText: asked, override: reviewOverride, command: "send-draft", owner: OWNER_NAME,
+  });
+  if (rv.action !== "send") { console.log(rv.message); process.exit(rv.exit); }
   const sent = await gmailRequest("/drafts/send", "POST", { id: draftId });
   triageLog("SEND-DRAFT", { draftId, messageId: sent.id });
   console.log(`Sent draft ${draftId}: ${sent.id}`);
+  if (rv.note) console.log(rv.note);
   return sent;
 }
 
@@ -541,7 +655,7 @@ async function listIds(query, max = 500) {
 // sent? Answered from Gmail's own thread structure, not from language:
 // a message is a reply to the user when its thread already contains an older
 // message carrying the `SENT` label (i.e. one the user sent from their Gmail, or
-// that `gmail-action send --from <user address>` sent on their behalf).
+// that `gmail-action send|reply --from <user address>` sent on their behalf).
 // `email-send` traffic from the agent's own address goes via SMTP, never SENT, so an
 // agent-originated digest is correctly NOT counted as "an email the user sent".
 //
@@ -731,23 +845,71 @@ async function main() {
       let html = false;
       let fromName = null;
       let fromAddress = null;
+      let asked = null;
+      let reviewOverride = null;
       for (let i = 1; i < args.length; i++) {
         if (args[i] === "--html") html = true;
         else if (args[i] === "--attach") attachments.push({ path: args[++i] });
         else if (args[i] === "--from-name") fromName = args[++i];
         else if (args[i] === "--from") fromAddress = args[++i];
+        else if (args[i] === "--asked") asked = args[++i];
+        else if (args[i] === "--review-override") reviewOverride = args[++i];
         else positional.push(args[i]);
       }
-      if (positional.length < 3) { console.error("Usage: gmail-action send <to> <subject> <body> [--html] [--attach <file>]... [--from-name <name>] [--from <address>]"); process.exit(1); }
+      if (positional.length < 3) { console.error("Usage: gmail-action send <to> <subject> <body> [--html] [--attach <file>]... [--from-name <name>] [--from <address>] [--asked \"<what the user asked for, in their words>\"] [--review-override \"<what the user actually said>\"]"); process.exit(1); }
       for (const a of attachments) {
         if (!fs.existsSync(a.path)) { console.error(`Attachment not found: ${a.path}`); process.exit(1); }
       }
-      await sendMessage(positional[0], positional[1], positional[2], { html, attachments, fromName, fromAddress });
+      await sendMessage(positional[0], positional[1], positional[2], { html, attachments, fromName, fromAddress, review: { requestText: asked, override: reviewOverride } });
+      break;
+    }
+    case "reply": {
+      // Positional args (first 2 non-flag args after 'reply') = messageId, body
+      const usage = "Usage: gmail-action reply <messageId> <body> --from <address> [--from-name <name>] [--html] [--attach <file>]... [--to <addr>]... [--cc <addr>]... [--reply-all] [--quote] [--dry-run] [--asked \"<what the user asked for, in their words>\"] [--review-override \"<what the user actually said>\"]";
+      const positional = [];
+      const opts = { attachments: [], to: [], cc: [] };
+      for (let i = 1; i < args.length; i++) {
+        const a = args[i];
+        const value = () => {
+          const v = args[++i];
+          if (v === undefined || v.startsWith("--")) { console.error(`gmail-action reply: ${a} needs a value\n${usage}`); process.exit(1); }
+          return v;
+        };
+        if (a === "--html") opts.html = true;
+        else if (a === "--attach") opts.attachments.push({ path: value() });
+        else if (a === "--from-name") opts.fromName = value();
+        else if (a === "--from") opts.fromAddress = value();
+        else if (a === "--to") opts.to.push(value());
+        else if (a === "--cc") opts.cc.push(value());
+        else if (a === "--reply-all") opts.replyAll = true;
+        else if (a === "--quote") opts.quote = true;
+        else if (a === "--dry-run") opts.dryRun = true;
+        else if (a === "--asked") opts.asked = value();
+        else if (a === "--review-override") opts.reviewOverride = value();
+        else if (a.startsWith("--")) { console.error(`gmail-action reply: unknown flag ${a}\n${usage}`); process.exit(1); }
+        else positional.push(a);
+      }
+      if (positional.length < 2) { console.error(usage); process.exit(1); }
+      if (!opts.fromAddress) {
+        console.error(`gmail-action reply: refusing to send without --from <address>. A reply goes out as ${OWNER_NAME || "the user"}, so the caller must say so explicitly (use draft-reply for a draft).`);
+        process.exit(1);
+      }
+      for (const a of opts.attachments) {
+        if (!fs.existsSync(a.path)) { console.error(`Attachment not found: ${a.path}`); process.exit(1); }
+      }
+      await sendReply(positional[0], positional[1], opts);
       break;
     }
     case "send-draft":
-      if (args.length < 2) { console.error("Usage: gmail-action send-draft <draftId>"); process.exit(1); }
-      await sendDraft(args[1]);
+      if (args.length < 2) { console.error("Usage: gmail-action send-draft <draftId> [--asked \"<what the user asked for>\"] [--review-override \"<what the user actually said>\"]"); process.exit(1); }
+      {
+        const o = {};
+        for (let i = 2; i < args.length; i++) {
+          if (args[i] === "--asked") o.asked = args[++i];
+          else if (args[i] === "--review-override") o.reviewOverride = args[++i];
+        }
+        await sendDraft(args[1], o);
+      }
       break;
     case "list-unread-older":
       if (args.length < 2) { console.error("Usage: gmail-action list-unread-older <minutes>"); process.exit(1); }
@@ -789,9 +951,16 @@ Commands:
   unstar <messageId>                    Remove star
   batch-archive <id1> <id2> ...         Archive multiple
   draft <to> <subject> <body>           Create a draft
-  draft-reply <messageId> <body>        Draft reply to a message
+  draft-reply <messageId> <body>        Draft (not send) a reply to a message
   send <to> <subject> <body> [--html] [--attach <file>]... [--from-name <name>] [--from <address>]
-                                        Send an email (supports HTML, attachments, custom display name / alias)
+                                        Send an email in a NEW thread (supports HTML, attachments, custom display name / alias)
+  reply <messageId> <body> --from <address> [--from-name <name>] [--html] [--attach <file>]...
+        [--to <addr>]... [--cc <addr>]... [--reply-all] [--quote] [--dry-run]
+                                        Send a reply INTO the message's thread (threadId, In-Reply-To, References,
+                                        "Re: <subject>"). Goes to its Reply-To, else From; on a reply to your own
+                                        message, to its To. --to replaces the recipient, --cc adds, --reply-all
+                                        copies the original To+Cc minus your own addresses, --quote appends the
+                                        original. Refused without --from. --dry-run prints it, sends nothing
   send-draft <draftId>                  Send an existing draft
   list-unread-older <minutes>           JSON array of unread inbox msgs older than N min (id, ageMs, from, subject)
   labels                                List user labels

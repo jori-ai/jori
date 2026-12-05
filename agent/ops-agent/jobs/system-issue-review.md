@@ -325,7 +325,7 @@ Per-cluster fields added 2026-07-25: `disposition` (`"fix"` | `"review-only"`), 
 ## Guardrails
 
 - **Read-only on the system channel.** Never posts to it, never marks its messages read, never deletes.
-- **Outbound surface is exactly two commands:** `self-improve-feed-log` and `self-improve-request`. No `jori-send-curl`, no `jori-notify`, no `email-send`, no `gmail-action send`, no iMessage, no WhatsApp — this job has no business messaging anyone.
+- **Outbound surface is exactly two commands:** `self-improve-feed-log` and `self-improve-request`. No `jori-send-curl`, no `jori-notify`, no `email-send`, no `gmail-action send` or `reply`, no iMessage, no WhatsApp — this job has no business messaging anyone.
 - **No operating the machine** (CRITICAL RULE 2): no restarts, no `launchctl`, no `kill`, no crontab edits, no re-dispatching failed jobs.
 - **Scoped commits only** via `jori-commit`. Never `git add -A` / `.` / `-u` / `tools/`. Never `git push` from the implementer. Files it did not edit are not its to commit.
 - **Never touches** `secrets/`, `credentials/`, any `.env*`, `~/.claude/`, or anything outside `~/Dev/jori/`.

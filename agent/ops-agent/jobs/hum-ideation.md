@@ -196,6 +196,7 @@ Step 6's dedup compares an idea against **other ideas**; claim-check compares it
 |---|---|
 | `claim-check-rewrite` | fix the stale premise using `detail` / `corrected_text` and resubmit the corrected idea. Never resubmit the original wording. |
 | `claim-check-drop` | do not resubmit. Count it as `claim_check_dropped` in Step 8. |
+| `rule-13-recently-dropped` | the same idea was dropped by claim-check in the last 72 hours (`detail` quotes why), so it was refused before being judged again. Do not resubmit it; set `supporting_data.supersedes_reason` only when something material changed since that drop. Count it in `dedup_blocked`. |
 
 It is fail-open (an unreachable authority passes), so it can never block a cycle. **Run `hum-ideas-append` from inside this turn, not from a script** — Stage 2 forks `claude -p`, which needs the turn's keychain (§ Auth Model).
 

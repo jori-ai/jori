@@ -261,22 +261,31 @@ async function send(a) {
   const toHasOwner = !!OWNER_ADDRESS && toList.some((addr) => addr.toLowerCase() === OWNER_ADDRESS.toLowerCase());
 
   // ─── The speak gate (system/speak-gate.md § Live, email) ───────────────
-  // Mail to the user ALONE is judged before it is sent, like a message to the
-  // app (the user, 2026-11-11: emails to them had no check at all). A plain
-  // text email is proactive: sent, rewritten (the body is replaced) or held
-  // (not sent; the user sees it as a folded line in the sender's conversation
-  // in the app). An HTML email is a report the user set up: checked for truth
-  // and wording, never held, and a suggested fix is shown in the app rather
-  // than spliced into the built HTML. A reply in one of the user's own threads
-  // (--in-reply-to) is a reply: never held. Mail that also goes to someone
-  // else is not judged (holding it would hold it from them too). Fails open.
+  // Mail to the user is judged before it is sent, like a message to the app
+  // (the user, 2026-11-11: emails to them had no check at all). A plain text
+  // email to the user alone is proactive: sent, rewritten (the body is
+  // replaced) or held (not sent; the user sees it as a folded line in the
+  // sender's conversation in the app). An HTML email is a report the user set
+  // up: checked for truth and wording, never held. A reply in one of the user's
+  // own threads (--in-reply-to) is a reply: never held. Mail that goes to the
+  // user AND someone else (a plan for the household) is judged as a report too:
+  // never held, since holding it would hold it from them. Fails open.
+  //
+  // A report's corrections are APPLIED (lib/report-fixes.mjs): each "<what it
+  // said> → <what it should say>" swaps into the body where the span is found
+  // exactly once, and any that cannot be placed head the email as a visible
+  // correction note. Until 2026-12-05 they were only "suggested fix shown in
+  // the app", which stopped showing them on 2026-11-13, so all 147 flagged
+  // reports went out with the error in them. SPEAK_GATE_REPORT_FIX=0 is the
+  // old behaviour. For an email the judge must also name every part it did not
+  // verify, and a second pass checks those (lib/speak-gate-second.mjs).
   // Off: data/.speak-gate-off; SPEAK_GATE_EMAIL=0 skips it for one send.
   let gateReview = null;
-  if (toHasOwner && toList.length === 1 && process.env.SPEAK_GATE_EMAIL !== "0") {
+  if (toHasOwner && process.env.SPEAK_GATE_EMAIL !== "0") {
     try {
       const sg = await import("../lib/speak-gate-live.mjs");
       const html = a.html || looksLikeHtml(a.body);
-      const kind = a.inReplyTo ? "reply" : html ? "report" : "proactive";
+      const kind = a.inReplyTo ? "reply" : (html || toList.length > 1) ? "report" : "proactive";
       let sender = null;
       try {
         const job = a.signAs || process.env.JORI_SIGN_AS || process.env.JORI_JOB;
@@ -295,11 +304,29 @@ async function send(a) {
       }
       if (g.review) {
         gateReview = { ...g.review, original: `Subject: ${a.subject}\n\n${text.slice(0, 4000)}` };
+        // The check found the report wrong but withdrew its own correction: say
+        // so at the top rather than send the wrong line with nothing beside it.
+        if (kind === "report" && g.verdict === "send" && process.env.SPEAK_GATE_REPORT_FIX !== "0") {
+          const { withdrawnFinding, flagReport } = await import("../lib/report-fixes.mjs");
+          const finding = withdrawnFinding(g.review);
+          if (finding) {
+            a.body = flagReport(a.body, finding, { html });
+            gateReview.reason = `Report flagged before sending (its correction was withdrawn): ${gateReview.reason || ""}`.trim().slice(0, 300);
+          }
+        }
         if (g.verdict === "rewrite") {
-          if (html) {
-            // The built report goes out as written; the fix is shown in the app.
+          if (kind === "report") {
+            // A built report is not rewritten wholesale: its corrections are
+            // swapped in where found, and the rest head the email as a note.
             gateReview.suggestion = g.text;
-            gateReview.reason = `Report sent as written; suggested fix below. ${gateReview.reason || ""}`.trim();
+            if (process.env.SPEAK_GATE_REPORT_FIX === "0") {
+              gateReview.reason = `Report sent as written; suggested fix below. ${gateReview.reason || ""}`.trim();
+            } else {
+              const { applyReportFixes } = await import("../lib/report-fixes.mjs");
+              const fx = applyReportFixes(a.body, g.text, { html });
+              a.body = fx.body;
+              gateReview.reason = `Report corrected before sending: ${fx.applied.length} fixed in place, ${fx.noted.length} added as a note. ${gateReview.reason || ""}`.trim();
+            }
           } else {
             a.body = g.text;
           }

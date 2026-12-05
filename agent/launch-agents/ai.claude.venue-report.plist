@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  venue-report — ON-DEMAND launchd user agent (no schedule of its own).
+  Off unless agent/local/config/venue-report.json configures a report.
+
+  The schedule stays in cron: agent/scripts/trigger-venue-report.sh kicks
+  this agent, handing the run to the GUI session, because bin/venue-report
+  makes `claude -p` calls on the Max subscription (lib/max-judge.js) and only
+  the GUI session can unlock the keychain holding that credential.
+
+  Install:
+    agent/launch-agents/install.sh ai.claude.venue-report
+  Run once, now:
+    launchctl kickstart gui/$(id -u)/ai.claude.venue-report
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>ai.claude.venue-report</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__JORI_TOOLS__/bin/cron-run</string>
+        <string>--label</string>
+        <string>venue-report</string>
+        <string>--</string>
+        <string>/bin/bash</string>
+        <string>-c</string>
+        <string>__JORI_TOOLS__/bin/venue-report-run &gt;&gt; __JORI_TOOLS__/logs/venue-report.log 2&gt;&amp;1</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>__HOME__</string>
+        <key>PATH</key>
+        <string>__HOME__/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:__JORI_TOOLS__/bin</string>
+        <key>LANG</key>
+        <string>en_US.UTF-8</string>
+    </dict>
+    <key>WorkingDirectory</key>
+    <string>__JORI_TOOLS__</string>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>KeepAlive</key>
+    <false/>
+    <key>StandardOutPath</key>
+    <string>__JORI_TOOLS__/data/logs/venue-report-launchd.log</string>
+    <key>StandardErrorPath</key>
+    <string>__JORI_TOOLS__/data/logs/venue-report-launchd.log</string>
+</dict>
+</plist>

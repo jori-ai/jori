@@ -21,6 +21,13 @@
 // ~30 min before the real local walk, not at a fixed home-zone clock time:
 //   30 6  * * *  --label rain-walk-summary  .../rain-walk-check --summary
 //   30 7  * * *  --label rain-walk-morning  .../rain-walk-check --window morning --prewalk
+//
+// Locating the phone can fail for a moment (Find My sign-in refused, the app's
+// newest message carrying no position): the forecast lookup is tried twice,
+// RAIN_WALK_RETRY_MS apart (default 20 s), then for the app's last GPS fix
+// from whereami (at most RAIN_WALK_FIX_MAX_AGE_MIN old, default 360). No
+// position at all: one log line, exit 0 (nothing to check). A position but no
+// forecast: one log line, exit 1, so a weather-service failure stays visible.
 
 const { execFileSync } = require('child_process');
 const fs = require('fs');
@@ -52,10 +59,74 @@ function loadWindows() {
 const { heading: HEADING, windows: WINDOWS, order: ORDER } = loadWindows();
 const THRESHOLD = Number(CFG.threshold) || 0.3;
 
-function getWeatherJSON() {
-  const bin = installTools('bin/apple-weather');
-  const out = execFileSync(bin, ['--findme', '--json'], { encoding: 'utf8' });
+const RETRY_MS = Number(process.env.RAIN_WALK_RETRY_MS ?? 20000);
+const FIX_MAX_AGE_MIN = Number(process.env.RAIN_WALK_FIX_MAX_AGE_MIN ?? 360);
+
+// The first line a failed child printed, for a one-line log entry.
+function firstLine(err) {
+  const text = String((err && (err.stderr || err.message)) || err || '').trim();
+  return text.split('\n').find((l) => l.trim()) || 'unknown error';
+}
+
+function weather(args) {
+  const out = execFileSync(installTools('bin/apple-weather'), [...args, '--json'], {
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+  });
   return JSON.parse(out);
+}
+
+// The app's last GPS fix ({lat, lon}), or null when none is recent enough.
+function lastAppFix() {
+  try {
+    const out = execFileSync(installTools('bin/whereami'), ['--no-calendar', '--no-reverse'], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const loc = JSON.parse(out).location;
+    if (!loc || !Number.isFinite(Number(loc.lat)) || !Number.isFinite(Number(loc.lon))) return null;
+    if (Number.isFinite(Number(loc.age_minutes)) && Number(loc.age_minutes) > FIX_MAX_AGE_MIN) return null;
+    return { lat: Number(loc.lat), lon: Number(loc.lon) };
+  } catch {
+    return null;
+  }
+}
+
+// The zone the phone last reported (fresh within 36 h), the same signal
+// apple-weather trusts for --findme; a forecast fetched by coordinates has none.
+function phoneTz() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(installTools('data/user-timezone.json'), 'utf8'));
+    if (raw && raw.timezone && Date.now() - Date.parse(raw.updated_at) <= 36 * 3600 * 1000) return raw.timezone;
+  } catch {}
+  return null;
+}
+
+function getWeatherJSON() {
+  let lastErr;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RETRY_MS);
+    try {
+      return weather(['--findme']);
+    } catch (err) {
+      lastErr = err;
+      console.error(`rain-walk-check: forecast for the phone's location failed (try ${attempt + 1} of 2): ${firstLine(err)}`);
+    }
+  }
+  const fix = lastAppFix();
+  if (!fix) {
+    console.error(`rain-walk-check: no location to check (the app has no fix from the last ${FIX_MAX_AGE_MIN} min); skipping this run`);
+    process.exit(0);
+  }
+  try {
+    const data = weather([String(fix.lat), String(fix.lon)]);
+    const tz = phoneTz();
+    const hourly = data && data.forecastHourly;
+    if (tz && hourly && hourly.metadata && !hourly.metadata.timezone) hourly.metadata.timezone = tz;
+    console.error(`rain-walk-check: used the app's last location instead (${fix.lat.toFixed(3)}, ${fix.lon.toFixed(3)})`);
+    return data;
+  } catch (err) {
+    console.error(`rain-walk-check: forecast failed for the app's last location too: ${firstLine(err)} (first error: ${firstLine(lastErr)})`);
+    process.exit(1);
+  }
 }
 
 function hourInLocalTZ(iso, tz) {

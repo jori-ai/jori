@@ -58,7 +58,7 @@ const { request, requestAll } = require("../lib/supabase-rest.js");
 const ledger = require("../lib/rental-ledger.js");
 const { attributionFor, bucketOf, buildCashBuckets, buildRealEstate } = require("../lib/finance-real-estate.js");
 const { classify, streamsCoveredByBooks, SPEND_KINDS, LARGE_OUTFLOW } = require("../lib/finance-classify.js");
-const { depositSection } = require("../lib/finance-deposit-reconcile.js");
+const { depositSection, applyFiledRefunds } = require("../lib/finance-deposit-reconcile.js");
 const { invoiceSection } = require("../lib/finance-invoice-reconcile.js");
 const { loyaltySection } = require("../lib/finance-loyalty.js");
 const { incomeStatus, scheduledDue } = require("../lib/finance-expected.js");
@@ -197,7 +197,7 @@ async function main() {
   const attention = [];
   // `action`, when a flag has exactly one fix the records can name (a move, from
   // where to where, for how much; the page where it is answered), is that fix.
-  const flag = (priority, tag, text, action = null) => attention.push({ priority, tag, text, ...(action ? { action } : {}) });
+  const flag = (priority, tag, text, action = null, ref = null) => attention.push({ priority, tag, text, ...(action ? { action } : {}), ...(ref ? { ref } : {}) });
   const questions = [];
   // `choices`: [{label, key}] when the answer is one of a few fixed things. bin/finance-review-ask then
   // sends the question as a tappable card; `key` is the value finance-facts takes (`--kind`).
@@ -593,7 +593,11 @@ async function main() {
   // moved to the deposit account; the money for a refund the deposit account
   // paid on its behalf) is owed, not the owner's: it comes off free cash, off
   // that property's cash and reserve, and shows as its own row until it moves.
-  const repRows = ((depositRuns || [])[0]?.report?.rows) || [];
+  // The latest reconciliation, with a refund the bank shows paid and the hub has
+  // not attributed yet counted as paid (applyFiledRefunds: a recorded
+  // `deposit_refund` fact, settled by amount and date, never by wording).
+  const depositRun = applyFiledRefunds((depositRuns || [])[0] || null, overrides);
+  const repRows = depositRun?.report?.rows || [];
   const heldElsewhere = [
     ...repRows.filter((x) => x.location === "operating_account" && x.expected_location === "deposit_account" && x.location_account_mask)
       .map((x) => ({ mask: String(x.location_account_mask), amount: Number(x.amount), why: `${String(x.tenant).trim()}'s deposit` })),
@@ -673,7 +677,7 @@ async function main() {
   // (bin/finance-deposits-reconcile; rules in finance-deposit-reconcile.js).
   // This builder only reports it: per-tenant location, exactly which deposits
   // are not in the deposit account, and the proof that the account balances.
-  const dep = depositSection((depositRuns || [])[0] || null, today, fmtD);
+  const dep = depositSection(depositRun, today, fmtD);
   for (const f of dep.flags) { flag(f.priority, f.tag, f.text, f.action); if (f.optional) attention[attention.length - 1].optional = true; }
   for (const q of dep.questions || []) ask(q.id, q.text, q.answer_with, (q.options || []).map((label) => ({ label, key: null })));
   const deposits = dep.section;
@@ -690,6 +694,15 @@ async function main() {
     category: c.replace(/_/g, " ").toLowerCase(), this_week_fmt: usd0(v), prior_week_fmt: usd0(cp[c] || 0),
     avg_week_90d_fmt: dailySpend ? usd0((c90[c] || 0) / (90 / 7)) : "—", this_week: round2(v),
   })).sort((a, b) => b.this_week - a.this_week);
+  // The 90-day average column covers every category that had spend in those 90
+  // days, but the rows above are only the categories with spend this week or
+  // last. The rest are one row, so the column adds up to the average the runway
+  // uses (2026-11-29: the rows summed to $7,421 a week against $10,136 behind
+  // the runway, and nothing said why).
+  const listedCats = new Set(Object.keys(cw));
+  const wks90 = 90 / 7;
+  const otherAvg90 = dailySpend ? Object.entries(c90).filter(([c]) => !listedCats.has(c)).reduce((a, [, v]) => a + v, 0) / wks90 : 0;
+  const totalAvg90 = dailySpend ? Object.values(c90).reduce((a, v) => a + v, 0) / wks90 : 0;
   const byAccount = Object.entries(wk.filter(isSpend).reduce((m, t) => { const k = label(t.account_id); m[k] = (m[k] || 0) + amt(t); return m; }, {}))
     .sort((a, b) => b[1] - a[1]).map(([account, v]) => ({ account, total_fmt: usd0(v) }));
   const largest = wk.filter(isSpend).sort((a, b) => amt(b) - amt(a)).slice(0, 8)
@@ -763,7 +776,7 @@ async function main() {
   }
   // Every change is listed; only an increase of at least 5% and $5 a charge is
   // raised to the top (a utility bill moves every month, a $0.16 cloud bill is noise).
-  for (const c of changed.filter((c) => c.to - c.from >= 5 && c.to >= c.from * 1.05)) flag(55, "spend-increase", c.basis === "month" ? `${c.name} came to ${c.to_fmt} in the month to ${c.on_fmt}, up from ${c.from_fmt} the month before.` : `${c.name} charged ${c.to_fmt} on ${c.on_fmt}, up from ${c.from_fmt} the time before.`); // a bigger charge, not a known price change: a usage-billed service (ads, cloud) moves with use
+  for (const c of changed.filter((c) => c.to - c.from >= 5 && c.to >= c.from * 1.05)) flag(55, "spend-increase", c.basis === "month" ? `${c.name} came to ${c.to_fmt} in the month to ${c.on_fmt}, up from ${c.from_fmt} the month before.` : `${c.name} charged ${c.to_fmt} on ${c.on_fmt}, up from ${c.from_fmt} the time before.`, null, { kind: "price_change", name: c.name, on: c.on_fmt }); // a bigger charge, not a known price change: a usage-billed service (ads, cloud) moves with use
 
   // ── 10. ANOMALIES (expense-classified rows only) ────────────────────────
   const anomalies = { duplicates: [], unusual: [], new_merchant_large: [] };
@@ -807,6 +820,10 @@ async function main() {
     const candidate = ((g.group === "property" || g.group === "business") && PERSONAL_CATS.has(t.category_primary) && amt(t) >= 50)
       || (g.group === "personal" && PROPERTY_CATS.has(t.category_primary) && amt(t) >= 100);
     if (!candidate) continue;
+    // A person's verdict on this charge (finance-facts txn, recorded from their
+    // answer) settles it; asking again put a question they had answered back in
+    // the review as "answered but not in the records" (2026-11-29).
+    if (cls.get(t.transaction_id)?.rule === "override") continue;
     const lt = ledgerRowOf.get(t.transaction_id);
     const filed = bookCategories.get(t.transaction_id);
     const ent = lt?.entity || null;
@@ -826,9 +843,13 @@ async function main() {
       }
       continue;
     }
-    ask(`owner:${t.transaction_id}`, `${who(t)} ${usd(amt(t))} on ${fmtD(t.date)} was paid from ${label(t.account_id)}: was it for ${g.propertyName || g.group}, or personal?`,
+    // A personal card has no property of its own: say "one of the properties",
+    // never "for personal, or personal" (2026-11-29: a landscaper's $111 on a
+    // personal card was asked exactly that).
+    const target = g.group === "personal" ? "one of your properties" : (g.propertyName || g.group);
+    ask(`owner:${t.transaction_id}`, `${who(t)} ${usd(amt(t))} on ${fmtD(t.date)} was paid from ${label(t.account_id)}: was it for ${target}, or personal?`,
       "File it in the hub (Financials → Transactions): pick its category, or exclude it as personal.",
-      [{ label: `For ${g.propertyName || g.group}`, key: "property" }, { label: "Personal", key: "personal" }]);
+      [{ label: `For ${target}`, key: "property" }, { label: "Personal", key: "personal" }]);
   }
   for (const { t, by } of repayBusiness) {
     flag(55, "leakage", `${who(t)} ${usd(amt(t))} (${fmtD(t.date)}) on ${label(t.account_id)} was excluded from the business books${by ? ` by ${by}` : ""} as personal.`, `Repay ${usd(amt(t))} to ${label(t.account_id)} from a personal account.`);
@@ -884,6 +905,8 @@ async function main() {
     rent_roll_fmt: p.rent_roll == null ? null : usd0(p.rent_roll),
     value_fmt: p.value_estimate == null ? "no valuation" : usd0(p.value_estimate),
     ledger_empty_ytd: p.ledger_empty_ytd,
+    unfiled_mtd_count: p.mtd?.unclassified_count || 0, unfiled_mtd_fmt: usd0(p.mtd?.unclassified_amount || 0),
+    unfiled_ytd_count: p.ytd?.unclassified_count || 0, unfiled_ytd_fmt: usd0(p.ytd?.unclassified_amount || 0),
   });
   const groupRow = (g) => (g ? { label: g.label, cash_fmt: usd0(g.cash), week_net_fmt: signed(g.week_net), mtd_net_fmt: signed(g.mtd_net), ytd_net_fmt: signed(g.ytd_net), value_fmt: g.value_estimate ? usd0(g.value_estimate) : "—" } : null);
   const order = (p) => [p.rental_type === "short-term" ? 0 : 1, p.name];
@@ -899,7 +922,7 @@ async function main() {
   const answeredBefore = await answeredFinanceQuestions();
   const questionsAnswered = questions.filter((q) => answeredBefore.has(String(q.id)));
   const waiting = questions.filter((q) => !answeredBefore.has(String(q.id)));
-  if (waiting.length) attention.push({ priority: 30, tag: "questions", id: `a${attention.length + 1}`, text: `${waiting.length} open question(s) in the Questions tab need an answer before the review can state them.` });
+  if (waiting.length) attention.push({ priority: 30, tag: "questions", id: `a${attention.length + 1}`, text: `${waiting.length} open question(s) in the Questions tab: ${waiting.map((q) => (q.text.endsWith("?") ? q.text.slice(0, -1) : q.text)).join("; ")}.` });
   if (questionsAnswered.length) attention.push({ priority: 29, tag: "answers-unrecorded", id: `a${attention.length + 1}`, text: `${questionsAnswered.length} question(s) you already answered are not in the records yet, so this review still treats them as open.` });
 
   // Facts the summary may cite. Every one is a sentence this code wrote.
@@ -952,12 +975,12 @@ async function main() {
       portfolio_ytd_net_including_sold_fmt: re.portfolio?.ytd_net_including_sold == null ? null : signed(re.portfolio.ytd_net_including_sold),
       unsplit_values: re.unsplit_values.map((r) => `${r.holding}: ${usd0(r.value)} (${r.basis}, not split between properties)`),
       reserve_floor_months: reserveFloor,
-      note: `Income/expense/net: ${FR.ledger_label}. Cash: the property's own bank balance. Value: property_value_reconciled (the same rows as net worth). Reserve = cash ÷ trailing monthly running costs.`,
+      note: `Income/expense/net: ${FR.ledger_label}. Cash: the property's own bank balance; a property's week comes from the ledger and its cash change from the bank, so the two need not match to the dollar in any one week. Value: property_value_reconciled (the same rows as net worth). Reserve = cash ÷ trailing monthly running costs.`,
     } : null,
     deposits,
     spending: {
       week_total_fmt: flowFmt.spending_fmt, prior_week_total_fmt: usd0(spendPrev),
-      by_category: byCategory, by_account: byAccount, largest, leakage, income_in_personal: incomeInPersonal,
+      by_category: byCategory, other_avg_week_90d_fmt: otherAvg90 >= 0.5 ? usd0(otherAvg90) : null, total_avg_week_90d_fmt: dailySpend ? usd0(totalAvg90) : null, by_account: byAccount, largest, leakage, income_in_personal: incomeInPersonal,
     },
     loyalty,
     cards: { aggregate_utilization_fmt: pct(aggUtil), utilization_basis: "cards that report a limit", items: cardItems, interest, fees },

@@ -180,11 +180,15 @@ else
   # pass after the reset reads the same 14-day window from the same cursor.
   # The hourly critical lane above is never held. Fail-open.
   BRAKE="$("$JORI_INSTALL_TOOLS/bin/allowance-brake" check system-issue-review 2>/dev/null)"
-  if [ $? -eq 3 ]; then log "skip: held by the allowance brake: ${BRAKE#hold: }"; exit 0; fi
+  BRAKE_RC=$?
+  if [ "$BRAKE_RC" -eq 3 ]; then log "skip: held by the allowance brake: ${BRAKE#hold: }"; exit 0; fi
+  # 4 = run on a cheaper model: the runner's own check (which knows the run's
+  # model) asks again and picks it, so it is not marked decided below.
+  [ "$BRAKE_RC" -eq 4 ] && BRAKE_STEP_DOWN=1
 fi
 # Decided above (nightly) or exempt (the critical lane is never held): the
 # runner's own allowance check (lib/allowance-gate.sh) must not ask again.
-export JORI_BRAKE_DECIDED=1
+[ -n "${BRAKE_STEP_DOWN:-}" ] || export JORI_BRAKE_DECIDED=1
 
 # Record the escalated signature so the next hourly run doesn't re-dispatch the
 # same condition. Called only AFTER a confirmed dispatch — a webhook failure

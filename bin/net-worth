@@ -45,6 +45,7 @@
 //   net-worth --email         also send the monthly update to the recipients
 //   net-worth --dry-run       compute + print; no snapshot, no email
 //   net-worth --no-snapshot   print (and optionally email) without writing
+//   net-worth --email --correction "<text>"   re-issue: "(corrected)" in the subject, the text on top
 
 const fs = require("node:fs");
 const os = require("node:os");
@@ -61,6 +62,10 @@ const DRY_RUN = FLAGS.has("--dry-run");
 const JSON_OUT = FLAGS.has("--json");
 const WANT_EMAIL = FLAGS.has("--email");
 const NO_SNAPSHOT = FLAGS.has("--no-snapshot") || DRY_RUN;
+// --correction "<text>": this email replaces one already sent. The subject says "(corrected)" and the
+// text opens the email, so a reader who got the first one knows what to disregard.
+const CORRECTION = (() => { const i = ARGV.indexOf("--correction"); return i >= 0 && ARGV[i + 1] ? ARGV[i + 1] : null; })();
+const escHtml = (t) => String(t).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"); // lang-regex-ok: escaping markup characters
 
 const CFG = localConfig("investments", {}).net_worth || null;
 const TZ = instance().tz;
@@ -202,7 +207,9 @@ async function gather(cfg) {
     detail[prop.label || "Real estate"] = propertyBreakdown(prop).map((h) => ({
       label: (h.holding || "").replace(/_/g, " "), // lang-regex-ok: formatting a machine id for display
       value: num(h.value),
-      sub: h.basis ? `${String(h.basis).replace(/_/g, " ")}${h.contributors && h.contributors.length ? ` · ${h.contributors.join(" + ")}` : ""}` : null, // lang-regex-ok: same
+      sub: h.basis ? `${String(h.basis).replace(/_/g, " ")}${h.contributors && h.contributors.length && !(h.contributors.length === 1 && h.contributors[0] === "purchase") ? ` · ${h.contributors.join(" + ")}` : ""}` : null, // lang-regex-ok: same
+      // how the figure was reached (lib/property-reconcile.js), shown under "Why real estate moved"
+      note: h.treatment || null,
     }));
   }
   sources.forEach((s, i) => {
@@ -223,9 +230,11 @@ async function gather(cfg) {
     }
   });
   lines.push(["bank_cash", "Bank cash"]);
+  // A $0 account is still an account ("Every account"): a paid-off card dropped out of the
+  // list the month its balance hit zero, and the user asked where it had gone (2026-12-01).
   detail["Bank accounts"] = (accounts || []).filter((a) => a.type === "depository")
-    .map((a) => ({ label: a.name || a.institution_name, value: num(a.balance_current), sub: null }))
-    .filter((x) => x.value).sort((a, b) => b.value - a.value);
+    .map((a) => ({ label: a.name || a.institution_name, value: num(a.balance_current) || 0, sub: null }))
+    .sort((a, b) => b.value - a.value);
   if (ph) {
     out[ph.key] = phTotal;
     lines.push([ph.key, ph.label]);
@@ -239,8 +248,8 @@ async function gather(cfg) {
     sub: `${usd0(h.committed)} in${h.mark ? ` at the round's $${Math.round(h.mark / 1e9)}B valuation` : ""}${h.mark_as_of ? ` (${h.mark_as_of})` : ""}`,
   }));
   detail["Credit cards"] = (accounts || []).filter((a) => a.type === "credit")
-    .map((a) => ({ ...cardLabel(a), value: -Math.abs(num(a.balance_current) || 0) }))
-    .filter((x) => x.value).sort((a, b) => a.value - b.value);
+    .map((a) => ({ ...cardLabel(a), value: -Math.abs(num(a.balance_current) || 0) || 0 }))
+    .sort((a, b) => a.value - b.value);
 
   // Display order: each line has a position (property 10, sources 20+index,
   // bank cash 30, Plaid holdings 50, private 60); a source's `position`
@@ -280,7 +289,137 @@ async function gather(cfg) {
   };
 }
 
-function renderHtml(now, prev, cfg) {
+// What changed in each line of "Every account" since the last snapshot (2026-12-01, the user: the
+// itemised accounts and houses should show their change, amount and %). The prior snapshot keeps its
+// own itemised detail (`prev.detail.detail`), so each row is matched to last month's by its label; a
+// row new this month says "new", a row that left the list is shown with what it fell by. The sign is
+// the row's contribution to net worth, so a card paid down reads as up, in green.
+// a percentage off a tiny base (a $25 card balance becoming $378) says nothing: "over 999%"
+const pctText = (p) => (Math.abs(p) >= 1000 ? "over 999%" : `${p >= 0 ? "+" : "−"}${Math.abs(p).toFixed(1)}%`);
+
+function previousSection(prev, section, items) {
+  const before = (prev && prev.detail && prev.detail.detail) || null;
+  if (!before) return null;
+  if (Array.isArray(before[section])) return before[section];
+  // a section renamed since (Private holdings → the holding's own name): the one that shares its rows
+  const labels = new Set(items.map((i) => i.label));
+  let best = null, bestN = 0;
+  for (const rows of Object.values(before)) {
+    const n = (rows || []).filter((r) => labels.has(r.label)).length;
+    if (n > bestN) { bestN = n; best = rows; }
+  }
+  return best;
+}
+
+/** The section's rows with their change attached, and rows that left the list appended. */
+function withChange(prev, section, items) {
+  const before = previousSection(prev, section, items);
+  if (!before) return { rows: items, tracked: false };
+  const rows = items.map((i) => {
+    const was = before.find((b) => b.label === i.label && (b.extra || null) === (i.extra || null))
+      || before.find((b) => b.label === i.label);
+    return { ...i, was: was ? num(was.value) || 0 : null };
+  });
+  const left = before.filter((b) => num(b.value) && !items.some((i) => i.label === b.label))
+    .map((b) => ({ label: b.label, extra: b.extra || null, sub: null, value: 0, was: num(b.value), gone: true }));
+  return { rows: [...rows, ...left], tracked: true };
+}
+
+function changeCellHtml(i) {
+  const arrow = (v) => (v > 0 ? "▲" : "▼");
+  const colour = (v) => (v > 0 ? "#1a7f37" : "#b3261e");
+  if (i.was == null) return `<span style="color:#999">new</span>`;
+  const delta = i.value - i.was;
+  if (Math.abs(delta) < 0.5) return `<span style="color:#999">—</span>`;
+  const p = i.was ? (delta / Math.abs(i.was)) * 100 : null;
+  return `<span style="color:${colour(delta)};white-space:nowrap">${arrow(delta)} ${usd0(Math.abs(delta))}`
+    + `${p != null ? ` <span style="color:#888;font-size:12px">(${pctText(p)})</span>` : ""}</span>`;
+}
+
+const SOURCE_NAME = { zillow: "Zillow", rentcast: "RentCast" };
+
+/**
+ * Where a property's change came from, from the two months' valuation rows (pure; rows are
+ * property_value_sources rows). Per holding: each model's total now and last month, whether it
+ * counted in each (a row flagged `low_confidence` is left out of the reconciliation), and the
+ * reconciled figure's own basis. Nothing here is a judgement: it restates what each month used.
+ */
+function propertyWhy({ nowRows, prevRows, parcels, nowItems, prevItems }) {
+  const holdingOf = new Map((parcels || []).filter((p) => p.owned !== false).map((p) => [p.id, p.holding]));
+  // parcels merged into another since (a duplex once valued as two): last month's total still counts them
+  const formerOf = new Map((parcels || []).filter((p) => p.owned !== false).map((p) => [p.id, p.former_ids || []]));
+  const holdings = [...new Set([...holdingOf.values()])];
+  const label = (h) => String(h).replace(/_/g, " "); // lang-regex-ok: formatting a machine id for display
+  const out = [];
+  for (const h of holdings) {
+    const ids = [...holdingOf].filter(([, hh]) => hh === h).map(([id]) => id);
+    const item = (nowItems || []).find((i) => i.label === label(h));
+    const was = (prevItems || []).find((i) => i.label === label(h));
+    if (!item || !was) continue;
+    const delta = item.value - was.value;
+    const models = {};
+    for (const src of Object.keys(SOURCE_NAME)) {
+      const total = (rows, withFormer) => {
+        const use = withFormer ? [...ids, ...ids.flatMap((id) => formerOf.get(id) || [])] : ids;
+        const r = use.map((id) => (rows || []).find((x) => x.parcel_id === id && x.source === src));
+        return r.every(Boolean) ? { sum: r.reduce((t, x) => t + Number(x.estimate), 0), left_out: r.filter((x) => x.low_confidence).length, of: r.length } : null;
+      };
+      const n = total(nowRows, false), b = total(prevRows, true);
+      if (n || b) models[src] = { now: n, was: b };
+    }
+    out.push({ holding: h, label: label(h), now: item.value, was: was.value, delta, basis_now: item.sub || null, basis_was: was.sub || null, note_now: item.note || null, models });
+  }
+  return out.sort((a, b) => Math.abs(b.delta) - Math.abs(a.delta));
+}
+
+function propertyWhyHtml(why, now, prev, rulesNote) {
+  if (!why || !why.length) return "";
+  const total = why.reduce((t, w) => t + w.delta, 0);
+  // a holding is "counted differently" when a model counted for a different number of its parcels
+  const countedOf = (m) => (m ? m.of - m.left_out : null);
+  const differs = (w) => Object.values(w.models).some((m) => m.now && m.was && countedOf(m.now) !== countedOf(m.was))
+    || (w.basis_now && w.basis_was && w.basis_now !== w.basis_was);
+  const basisMoved = why.filter(differs);
+  const movedSum = basisMoved.reduce((t, w) => t + w.delta, 0);
+  const signed = (v) => `${v < 0 ? "−" : "+"}${usd0(Math.abs(v)).replace("−", "")}`;
+  const modelLine = (w) => Object.entries(w.models).map(([src, m]) => {
+    const name = SOURCE_NAME[src];
+    if (!m.now) return `${name}: no estimate this month`;
+    const now$ = usd0(m.now.sum), was$ = m.was ? usd0(m.was.sum) : "none";
+    const part = (x) => (x.left_out < x.of ? `for ${x.left_out} of ${x.of} parcels ` : "");
+    const left = m.was && m.was.left_out ? `; left out ${part(m.was)}last month, its range was too wide` : "";
+    const leftNow = m.now.left_out ? `; left out ${part(m.now)}this month, its range is too wide` : "";
+    return `${name} ${now$} (was ${was$}${left})${leftNow}`;
+  }).join(" · ");
+  const rows = why.map((w) => {
+    const p = w.was ? (w.delta / w.was) * 100 : null;
+    const col = w.delta > 0 ? "#1a7f37" : w.delta < 0 ? "#b3261e" : "#666";
+    const diffs = Object.entries(w.models).filter(([, m]) => m.now && m.was && countedOf(m.now) !== countedOf(m.was))
+      .map(([src, m]) => `${SOURCE_NAME[src]} counts for ${countedOf(m.now)} of ${m.now.of} parcels (last month ${countedOf(m.was)} of ${m.was.of})`);
+    // the valuation tool's own account of how this month's figure was reached, when it gave one
+    const basis = w.note_now
+      ? `<div style="color:#7a4b00;font-size:12px">${w.note_now}</div>`
+      : diffs.length
+        ? `<div style="color:#7a4b00;font-size:12px">Counted differently: ${diffs.join("; ")}.</div>`
+        : differs(w) ? `<div style="color:#7a4b00;font-size:12px">Counted differently: ${w.basis_was} last month, ${w.basis_now} now.</div>` : "";
+    return `<tr>
+      <td style="padding:6px 12px;border-bottom:1px solid #f2f2f2;vertical-align:top">${w.label}
+        <div style="color:#999;font-size:12px">${modelLine(w)}</div>${basis}</td>
+      <td style="padding:6px 12px;border-bottom:1px solid #f2f2f2;text-align:right;white-space:nowrap;vertical-align:top;color:${col}">${w.delta === 0 ? "—" : `${w.delta > 0 ? "▲" : "▼"} ${usd0(Math.abs(w.delta))}${p != null ? ` <span style="color:#888;font-size:12px">(${pctText(p)})</span>` : ""}`}</td>
+    </tr>`;
+  }).join("");
+  const allMoved = basisMoved.length === why.length;
+  const lead = !basisMoved.length
+    ? `Net change ${signed(total)}; no property's set of counted valuation models changed since last month.`
+    : allMoved && rulesNote
+      ? `Net change ${signed(total)}. The valuation rules changed this month, so each property below is partly the market and partly how it is now counted; the note under each says how its figure was reached.`
+      : `Of the ${signed(total)} net change, ${signed(movedSum)} sits in ${basisMoved.map((w) => w.label).join(" and ")}, where the figure is reached differently from last month (the note under each says how); the other ${why.length - basisMoved.length} propert${why.length - basisMoved.length === 1 ? "y" : "ies"} together moved ${signed(total - movedSum)}.`;
+  return `<h2 style="margin:30px 0 4px;font-size:17px;letter-spacing:-0.2px">Why real estate moved</h2>
+  <p style="margin:0 0 10px;font-size:13px;color:#666;line-height:1.5">${lead} A model's estimate is left out of the reconciliation when its stated range is wider than 80% of the estimate.${rulesNote ? ` ${rulesNote}` : ""}</p>
+  <table style="border-collapse:collapse;width:100%;font-size:14px;margin:0 0 20px"><tbody>${rows}</tbody></table>`;
+}
+
+function renderHtml(now, prev, cfg, extras = {}) {
   const d = (k) => (prev && num(prev[k]) != null && num(now[k]) != null ? num(now[k]) - num(prev[k]) : null);
   const pct = (k) => {
     const before = prev && num(prev[k]);
@@ -323,17 +462,23 @@ function renderHtml(now, prev, cfg) {
   const detailBlocks = Object.entries(now.detail || {})
     .filter(([, items]) => items && items.length)
     .map(([section, items]) => {
+      // each row with last month's value beside it (withChange); rows that left the list close the section
+      const { rows: shown, tracked } = withChange(prev, section, items);
       const subtotal = items.reduce((s2, i) => s2 + (i.value || 0), 0);
       // A section grows a middle column only if its rows carry one (the cards,
       // where what a card is FOR matters as much as which card it is).
       const hasExtra = items.some((i) => i.extra);
-      const cols = hasExtra ? 3 : 2;
-      const rows = items.map((i) => `
-        <tr>
-          <td style="padding:5px 12px;border-bottom:1px solid #f2f2f2">${i.label}${i.sub ? `<div style="color:#999;font-size:12px">${i.sub}</div>` : ""}</td>
+      const cols = (hasExtra ? 3 : 2) + (tracked ? 1 : 0);
+      const rows = shown.map((i) => `
+        <tr${i.gone ? ` style="color:#999"` : ""}>
+          <td style="padding:5px 12px;border-bottom:1px solid #f2f2f2">${i.label}${i.gone ? ` <span style="font-size:12px">(no longer listed)</span>` : ""}${i.sub ? `<div style="color:#999;font-size:12px">${i.sub}</div>` : ""}</td>
           ${hasExtra ? `<td style="padding:5px 12px;border-bottom:1px solid #f2f2f2;color:#666">${i.extra || ""}</td>` : ""}
-          <td style="padding:5px 12px;border-bottom:1px solid #f2f2f2;text-align:right;white-space:nowrap;${i.value < 0 ? "color:#b3261e" : ""}">${usd0(i.value)}</td>
+          <td style="padding:5px 12px;border-bottom:1px solid #f2f2f2;text-align:right;white-space:nowrap;${i.value < 0 ? "color:#b3261e" : ""}">${i.gone ? "—" : usd0(i.value)}</td>
+          ${tracked ? `<td style="padding:5px 12px;border-bottom:1px solid #f2f2f2;text-align:right">${changeCellHtml(i)}</td>` : ""}
         </tr>`).join("");
+      const head = `<tr style="color:#999;font-size:11px;text-transform:uppercase;letter-spacing:0.3px">`
+        + `<td style="padding:4px 12px 2px">${hasExtra ? "Card" : ""}</td>${hasExtra ? `<td style="padding:4px 12px 2px">Used for</td>` : ""}`
+        + `<td style="padding:4px 12px 2px;text-align:right">${hasExtra ? "Balance" : ""}</td>${tracked ? `<td style="padding:4px 12px 2px;text-align:right">Change</td>` : ""}</tr>`;
       return `
       <table style="border-collapse:collapse;width:100%;font-size:14px;margin:0 0 20px">
         <thead>
@@ -344,7 +489,7 @@ function renderHtml(now, prev, cfg) {
             </th>
           </tr>
         </thead>
-        <tbody>${hasExtra ? `<tr style="color:#999;font-size:11px;text-transform:uppercase;letter-spacing:0.3px"><td style="padding:4px 12px 2px">Card</td><td style="padding:4px 12px 2px">Used for</td><td style="padding:4px 12px 2px;text-align:right">Balance</td></tr>` : ""}${rows}</tbody>
+        <tbody>${hasExtra || tracked ? head : ""}${rows}</tbody>
       </table>`;
     }).join("");
 
@@ -356,7 +501,10 @@ function renderHtml(now, prev, cfg) {
   const footer = cfg.footer_note ? ` ${cfg.footer_note}` : "";
 
   const cardDelta = d("card_debt");
+  const correctionBlock = extras.correction
+    ? `<p style="margin:0 0 20px;padding:12px;background:#eef6ff;border-left:3px solid #2f6fd0;font-size:14px;color:#1d3d6b;line-height:1.5">${escHtml(extras.correction)}</p>` : "";
   return `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;max-width:640px;color:#222">
+  ${correctionBlock}
   <p style="margin:0 0 4px;color:#666;font-size:13px">${monthName(now.as_of_date)}</p>
   <h1 style="margin:0 0 2px;font-size:34px;letter-spacing:-0.5px">${usd0(now.net_worth)}</h1>
   <p style="margin:0 0 22px;font-size:15px;color:${colour(netDelta)}">
@@ -396,6 +544,7 @@ function renderHtml(now, prev, cfg) {
   ${pendingBlock}
   ${staleBlock}
 
+  ${propertyWhyHtml(extras.propertyWhy, now, prev, cfg.property && cfg.property.rules_note)}
   <h2 style="margin:34px 0 4px;font-size:17px;letter-spacing:-0.2px">Every account</h2>
   <p style="margin:0 0 16px;font-size:13px;color:#888">The same money, itemised.</p>
   ${detailBlocks}
@@ -423,6 +572,28 @@ function snapshotRow(now) {
   };
   for (const [k] of now.lines) if (!(k in row)) row[k] = now[k];
   return row;
+}
+
+// Pieces of the email that need a second look at the data: what moved the property figure.
+// Detail is a nicety, so a failure leaves the email without it, never without its headline.
+async function buildExtras(now, prev, cfg) {
+  const prop = cfg.property;
+  if (!prop || !prop.sources_table || !prev) return {};
+  try {
+    const label = prop.label || "Real estate";
+    const nowItems = (now.detail || {})[label] || [];
+    const prevItems = previousSection(prev, label, nowItems) || [];
+    const nowD = now.real_estate_as_of || now.as_of_date;
+    const prevD = (prev.detail && prev.detail.real_estate_as_of) || prev.as_of_date;
+    const rows = await request(`/rest/v1/${prop.sources_table}?select=as_of_date,parcel_id,source,estimate,low_confidence&as_of_date=in.(${nowD},${prevD})`);
+    const registry = prop.registry ? readJson(prop.registry, { parcels: [] }) : { parcels: [] };
+    return { propertyWhy: propertyWhy({
+      nowRows: (rows || []).filter((r) => r.as_of_date === nowD),
+      prevRows: (rows || []).filter((r) => r.as_of_date === prevD),
+      parcels: registry.parcels || [], nowItems, prevItems }) };
+  } catch {
+    return {};
+  }
 }
 
 async function main() {
@@ -472,14 +643,14 @@ async function main() {
   }
 
   if (WANT_EMAIL) {
-    const html = renderHtml(now, prev, CFG);
+    const html = renderHtml(now, prev, CFG, { ...(await buildExtras(now, prev, CFG)), correction: CORRECTION });
     const tmp = path.join(os.tmpdir(), `net-worth-${now.as_of_date}.html`);
     fs.writeFileSync(tmp, html);
     if (DRY_RUN) {
       log(`\n(dry-run — HTML written to ${tmp}, not sent)`);
       return;
     }
-    const subject = `Net worth update — ${monthName(now.as_of_date)}: ${usd0(now.net_worth)}`;
+    const subject = `Net worth update — ${monthName(now.as_of_date)}${CORRECTION ? " (corrected)" : ""}: ${usd0(now.net_worth)}`;
     execFileSync(EMAIL_SEND, ["--to", recipients.join(","), "--subject", subject, "--body-file", tmp, "--html"], { stdio: "inherit" });
     log(`\nEmailed to ${recipients.join(", ")}`);
   }
@@ -492,4 +663,4 @@ if (require.main === module) {
   });
 }
 
-module.exports = { gather, renderHtml, snapshotRow };
+module.exports = { gather, renderHtml, snapshotRow, withChange, propertyWhy, buildExtras };

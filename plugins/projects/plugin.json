@@ -18,6 +18,7 @@
     ],
     "env": []
   },
+  "self_status": "lib/self-status.mjs",
   "config": {
     "name": "projects",
     "schedules": true

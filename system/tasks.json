@@ -1414,6 +1414,50 @@
       "script": "bin/festival-watch-run"
     },
     {
+      "name": "city-events",
+      "schedule": "40 7 * * *",
+      "schedule_human": "Daily at 7:40 AM",
+      "trigger_script": "agent/scripts/trigger-city-events.sh",
+      "webhook_url": null,
+      "webhook_task": null,
+      "ops_playbook_section": null,
+      "delivers_to": "jori",
+      "phrases": [
+        "city events",
+        "events where I'll be",
+        "events during my trip",
+        "city venue directory",
+        "location-aware events"
+      ],
+      "description": "Location-aware event discovery (bin/city-events, lib/city-events). Reads the travel timeline for stays of a week or more; from 35 days before arrival a stay is active. Each city's directory (event guides, venues with their own calendar page, a Ticketmaster region where it has listings) is researched once by one web-search model call and kept in data/city-events.db; every source is then read (Ticketmaster daily, guide and venue pages plus one capped web search weekly) into the same database, which keeps each event once and deletes it 90 days after its date. A weekly email per stay picks its not-yet-sent events against the taste profile (venue-events/report.mjs). A metro with its own weekly report (config `delegate`) is left to that report. Scripted: cron kicks launchd ai.claude.city-events -> bin/city-events tick. Off without agent/local/config/city-events.json.",
+      "job": "city-events",
+      "runtime": "launchd-script",
+      "launchd_label": "ai.claude.city-events",
+      "script": "bin/city-events"
+    },
+    {
+      "name": "venue-report",
+      "schedule": "0 8 * * 4",
+      "schedule_human": "Thursdays at 8:00 AM",
+      "trigger_script": "agent/scripts/trigger-venue-report.sh",
+      "webhook_url": null,
+      "webhook_task": null,
+      "ops_playbook_section": null,
+      "delivers_to": "jori",
+      "phrases": [
+        "entertainment report",
+        "weekly entertainment report",
+        "venue report",
+        "what's on this week",
+        "shows to book"
+      ],
+      "description": "Weekly entertainment report per configured region (agent/local/config/venue-report.json): next 7 days, next 30 days, newly announced shows further out, free events and festivals, each with date, time, venue, price and a booking link. Reads the venue store (venue-ingest) plus one capped web search over the venues and listing sites no feed covers; code drops dates the travel timeline puts the user elsewhere and collapses repeat listings, one model call picks against the taste profile and drops routine DJ nights and children's shows. Scripted: cron kicks launchd ai.claude.venue-report → bin/venue-report-run. Off with no report configured.",
+      "job": "venue-report",
+      "runtime": "launchd-script",
+      "launchd_label": "ai.claude.venue-report",
+      "script": "bin/venue-report-run"
+    },
+    {
       "delivers_to": "jori",
       "job": "comedy-club-watch",
       "ops_playbook_section": null,

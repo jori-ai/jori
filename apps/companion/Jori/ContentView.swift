@@ -998,23 +998,23 @@ struct ContentView: View {
 
     @ViewBuilder
     private var messagesList: some View {
-        // LazyVStack on iOS avoids a scene-update watchdog kill on fast scroll
-        // (Markdown rendering hundreds of bubbles eagerly pegs the main thread).
-        // But LazyVStack breaks `defaultScrollAnchor(.bottom)` and `scrollTo` on
-        // macOS — off-screen items aren't realized, so the view lands at the
-        // top and the latest messages appear to be missing. macOS doesn't have
-        // the same watchdog, so a plain VStack is safe there.
-        #if os(macOS)
+        // A plain VStack on every platform. The drawn window is capped at
+        // `renderLimit` (60 bubbles, more only when the user asks for earlier
+        // ones), so eager layout stays bounded. The iPhone used a LazyVStack,
+        // and with a long conversation (more bubbles than fit, plus a hidden
+        // older page) it opened as a blank screen on 2026-11-28: header and
+        // composer, no bubbles, no "Load earlier" button, while the Mac's
+        // VStack showed the same conversation fine. LazyVStack also breaks
+        // `defaultScrollAnchor(.bottom)` and `scrollTo` (off-screen rows
+        // aren't realized), which every fix below kept working around.
         VStack(spacing: 2) { messagesListContent }
+            #if os(macOS)
             .padding(.horizontal, 16)
-            .padding(.top, 8)
-            .padding(.bottom, 12)
-        #else
-        LazyVStack(spacing: 2) { messagesListContent }
+            #else
             .padding(.horizontal, 12)
+            #endif
             .padding(.top, 8)
             .padding(.bottom, 12)
-        #endif
     }
 
     @ViewBuilder
@@ -1129,6 +1129,11 @@ struct ContentView: View {
             }
             #endif
             .defaultScrollAnchor(.bottom)
+            // Keep the latest message pinned when the stream's height changes
+            // under the viewport, and pull it back if it ever lands on empty
+            // space (Claudette and Alex opened blank, 2026-11-28).
+            .modifier(BottomPinned(messageCount: viewModel.messages.count,
+                                   onBlank: { scrollToBottomTick &+= 1 }))
             .modifier(ScrolledUpReader(isScrolledUp: $isScrolledUp))
             .onChange(of: isScrolledUp) { _, up in
                 if !up { unseenCount = 0 }
@@ -1979,6 +1984,44 @@ private struct WindowReader: NSViewRepresentable {
 
 /// Reports whether the conversation is scrolled away from its newest message.
 /// Needs the scroll-geometry API (iOS 18 / macOS 15); a no-op before that.
+/// The two halves of keeping a long conversation on its latest message.
+///
+/// `defaultScrollAnchor(.bottom)` only places the first offset. When the
+/// stream's height changes afterwards (the server's page merged into the
+/// cached one, a quoted parent resolved, a bubble measured taller than the
+/// LazyVStack estimated), the offset stayed where it was and the viewport
+/// could end up past the end of the content: a conversation that opened as a
+/// blank screen with only the header and the composer, no bubbles and no
+/// "Load earlier" button. On 2026-11-28 that hit Claudette and Alex, the
+/// only two conversations long enough to have a hidden older page.
+///
+/// - `.sizeChanges` anchored to the bottom keeps the latest message in place
+///   as the content grows or shrinks.
+/// - If the visible rect still ends up entirely outside the content while
+///   there are messages, `onBlank` asks for the same deferred scroll to the
+///   latest message a rotation uses.
+private struct BottomPinned: ViewModifier {
+    let messageCount: Int
+    let onBlank: () -> Void
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18.0, macOS 15.0, *) {
+            content
+                .defaultScrollAnchor(.bottom, for: .sizeChanges)
+                .onScrollGeometryChange(for: Bool.self) { geo in
+                    let height = geo.contentSize.height
+                    guard height > 0 else { return false }
+                    // Past the end, or (pulled) entirely above the start.
+                    return geo.visibleRect.minY > height - 24 || geo.visibleRect.maxY < 24
+                } action: { _, blank in
+                    if blank && messageCount > 0 { onBlank() }
+                }
+        } else {
+            content
+        }
+    }
+}
+
 private struct ScrolledUpReader: ViewModifier {
     @Binding var isScrolledUp: Bool
 
@@ -2196,6 +2239,8 @@ struct MessageBubble: View, Equatable {
     @State private var dragX: CGFloat = 0
     @State private var replyArmed = false
     @State private var reactionTick = 0
+    /// Flips the hover bar's Copy icon to a checkmark for a moment.
+    @State private var justCopied = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(message: Message,
@@ -2359,11 +2404,34 @@ struct MessageBubble: View, Equatable {
             }
             .buttonStyle(PressableStyle(pressedScale: 0.8))
             .help("Reply")
+            // The whole message in one click. On the Mac, right-clicking a
+            // selectable paragraph opens the text menu for that paragraph
+            // only, and a drag selection stops at each paragraph, so there
+            // was no way to copy a long answer whole.
+            Button { copyWholeMessage() } label: {
+                Image(systemName: justCopied ? "checkmark" : "doc.on.doc")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(justCopied ? AnyShapeStyle(JoriTheme.cobalt) : AnyShapeStyle(.secondary))
+                    .frame(width: 28, height: 26)
+                    .contentTransition(.symbolEffect(.replace))
+            }
+            .buttonStyle(PressableStyle(pressedScale: 0.8))
+            .help(justCopied ? "Copied" : "Copy message")
+            .accessibilityLabel("Copy message")
         }
         .padding(.horizontal, 4)
         .padding(.vertical, 2)
         .glassSurface(in: Capsule())
         .shadow(color: .black.opacity(0.1), radius: 6, y: 2)
+    }
+
+    private func copyWholeMessage() {
+        copyToPasteboard(message.content)
+        withAnimation(.easeOut(duration: 0.15)) { justCopied = true }
+        Task { @MainActor in
+            try? await Task.sleep(for: .seconds(1.2))
+            withAnimation(.easeOut(duration: 0.2)) { justCopied = false }
+        }
     }
 
     // MARK: Touch — swipe right to reply
@@ -2644,7 +2712,7 @@ struct MessageBubble: View, Equatable {
             Button {
                 copyToPasteboard(message.content)
             } label: {
-                Label("Copy", systemImage: "doc.on.doc")
+                Label("Copy Message", systemImage: "doc.on.doc")
             }
             // Hand the text to the system share sheet (Messages, Mail,
             // WhatsApp, AirDrop…) to pass a Jori answer on to someone.

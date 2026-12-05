@@ -260,3 +260,23 @@ test("JORI_TRAVEL_SEEN_DEPARTURE=0 keeps the old test (the gap's fixes are the t
   assert.equal(out.length, 0);
   assert.equal(home.end_ts_ms, UW("09:57:07"));
 });
+
+// A trip the allowance cannot cover at a plausible speed is not trimmed (2026-12-01). A ship at sea
+// gives the phone no position, so the stop after the port sat 108 km away with a minute between
+// them; trimming the port stay by the 30-minute cap invented a leg ("30 min (108.6 km) to next") and
+// made everyone on it a late arrival. A trip the cap can hold at a driving speed is still trimmed.
+test("a stop 108 km away with a minute between is not trimmed for travel", () => {
+  const port = stop("s-1", "The Pier", FLAT, "14:00:00", "15:00:00");
+  const sea = stop("s-2", "The Ferry, at sea", { ...LL(0, 108000) }, "15:01:00", "20:00:00");
+  const out = leaveRoomToTravel([port, sea], [p("14:30:00", FLAT)]);
+  assert.equal(out.length, 0);
+  assert.equal(port.end_ts_ms, U("15:00:00"), "the port stay keeps its end");
+});
+
+test("a stop 30 km away with a minute between is still trimmed: a drive the cap can hold", () => {
+  const home = stop("s-1", "The Harbor Flat", FLAT, "14:00:00", "15:00:00");
+  const far = stop("s-2", "The Far Shop", { ...LL(0, 30000) }, "15:01:00", "16:00:00");
+  const out = leaveRoomToTravel([home, far], [p("14:30:00", FLAT)]);
+  assert.equal(out.length, 1);
+  assert.ok(home.end_ts_ms < U("15:00:00"), "the stay gives back the room");
+});

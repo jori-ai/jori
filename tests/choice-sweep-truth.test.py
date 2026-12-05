@@ -111,6 +111,31 @@ class SweepWritesNothing(unittest.TestCase):
         self.assertEqual(self.writes(), [])
         self.assertIn("not expired yet", out)
 
+    def list_out(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.ch.cmd_list(self.ch.argparse.Namespace())
+        return out.getvalue()
+
+    # 2026-12-03: a typed answer to a stop card ("On the ferry") threaded to it is the
+    # card's answer, and `choice list` must not call it a tap (it is the user's own words).
+    def test_typed_reply_threaded_to_card_is_answered_and_labelled_typed(self):
+        self.card("m-typed", expires_delta_h=-1)
+        self.replies.append({"id": "r2", "role": "user", "content": "On the ferry",
+                             "reply_to": "m-typed", "metadata": {}, "created_at": iso(self.now)})
+        listing = self.list_out()
+        self.assertIn("typed: On the ferry", listing)
+        self.assertNotIn("tapped: On the ferry", listing)
+        out = self.sweep()
+        self.assertEqual(self.writes(), [])
+        self.assertIn("answered by typed reply", out)
+
+    def test_tap_is_still_labelled_tapped(self):
+        self.card("m-tap2", expires_delta_h=-1)
+        self.replies.append({"id": "r3", "role": "user", "content": "Sumatra restaurant",
+                             "reply_to": "m-tap2", "metadata": {}, "created_at": iso(self.now)})
+        self.assertIn("tapped: Sumatra restaurant", self.list_out())
+
 
 if __name__ == "__main__":
     unittest.main()

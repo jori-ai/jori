@@ -276,6 +276,9 @@ def reconcile(chosen, tz, apply):
         if r.get("turnaround"):
             reconcile_turnaround(r, rows, acted, apply)
             continue
+        if r.get("short_known"):
+            reconcile_short_known(r, rows, acted, apply)
+            continue
         name = r["place"]["name"]
         rung = r["place"].get("_rung", "google")
         conf = RUNG_CONFIDENCE.get(rung, "low")
@@ -417,6 +420,38 @@ def reconcile_turnaround(r, rows, acted, apply):
         write_req("location_history", "POST", {
             **body, "segment_type": "visit",
             "arrived_at": start.isoformat(), "departed_at": end.isoformat(),
+            "latitude": r["centroid"][0], "longitude": r["centroid"][1],
+            "device_id": DEVICE_ID})
+
+
+def reconcile_short_known(r, rows, acted, apply):
+    """Write a short visit at one of the user's own places as a visit row AT
+    that place, named with the user's own words, so the 30 m confirmed-stops
+    ring every later rung uses names it. Rows near the place that already
+    record the window win; only this tool's own row is updated."""
+    near = [x for x in rows if x.get("latitude") is not None
+            and meters((x["latitude"], x["longitude"]), r["centroid"]) <= SHORT_KNOWN_ROW_NEAR_M]
+    mine = [x for x in near if x.get("source") == WRITE_SOURCE
+            and SHORT_KNOWN_TOKEN in (x.get("notes") or "")]
+    if [x for x in near if x not in mine]:
+        acted.append((r, "skip", "a visit row already records it"))
+        return
+    note = (f"{SHORT_KNOWN_TOKEN} one precise {r['foot_kind']} fix {round(r['worst_m'])} m from "
+            f"{r['place']['name']!r}, a place the user confirmed before, then "
+            f"{r['silence_min']:.0f} min until the next fix {round(r['next_m'])} m away; "
+            f"about {r['minutes']:.0f} min there.")
+    body = {"place_name": r["place"]["name"], "place_type": WRITE_PLACE_TYPE,
+            "source": WRITE_SOURCE, "confidence": "medium", "notes": note}
+    if mine:
+        acted.append((r, "update", f"own row {mine[0]['id'][:8]}"))
+        if apply:
+            write_req(f"location_history?id=eq.{mine[0]['id']}", "PATCH", body)
+        return
+    acted.append((r, "insert", "a short visit at the user's own place"))
+    if apply:
+        write_req("location_history", "POST", {
+            **body, "segment_type": "visit",
+            "arrived_at": r["start"].isoformat(), "departed_at": r["end"].isoformat(),
             "latitude": r["centroid"][0], "longitude": r["centroid"][1],
             "device_id": DEVICE_ID})
 
@@ -1172,6 +1207,116 @@ def turnaround_stops(fixes, chosen):
     return out
 
 
+# A short visit at one of the user's own places (2026-11-30). A 7-minute stop
+# at a supermarket the user had confirmed before left ONE precise on-foot fix
+# between two driving fixes: no rest (that needs two), no CLVisit row, under
+# every naming floor, so nothing wrote it and the day lost it. A precise
+# on-foot or still fix at a place the user confirmed, followed by silence or a
+# fix far off, is that visit. Geometry only: the user's own place is a
+# confirmed-stops entry (lib/stop_candidates.py), never a reading of a name.
+SHORT_KNOWN_TOKEN = "[short-visit]"
+SHORT_KNOWN_ACC_M = 35.0        # precise enough to say where he stood
+SHORT_KNOWN_NEAR_M = 50.0       # from the user's confirmation, or inside its outline
+SHORT_KNOWN_SILENCE_MIN = 3.0   # then nothing for this long, or a fix far off
+SHORT_KNOWN_FAR_M = 150.0
+SHORT_KNOWN_MIN_MIN = 4.0       # what is left once the drive or walk off is taken out
+SHORT_KNOWN_ROW_NEAR_M = 150.0
+SHORT_KNOWN_MAX_MIN = 30.0      # longer is a stay, and the rest/visit rungs own it
+SHORT_KNOWN_ARRIVE_MIN = 15.0   # the fix before must be this recent, and show him arriving
+FOOT_KINDS = {"walking", "stationary"}
+MOVING_KINDS = {"automotive", "driving", "cycling", "running", "walking"}
+VEHICLE_KINDS = {"automotive", "driving", "cycling"}
+# The pace a departure is assumed to have taken, from the next fix's own tag:
+# only to subtract travel time, never to decide what he was doing.
+LEAVE_KMH = {"automotive": 30.0, "driving": 30.0, "cycling": 15.0, "running": 9.0}
+LEAVE_KMH_DEFAULT = 3.0   # slow on purpose: a stroll explains more of a silence
+
+
+def short_known_visits(fixes, chosen, entries, osm=None):
+    """Short visits at the user's own places that no other rung could see.
+
+    `fixes` carry acc and act (the motion tag). For each precise on-foot or
+    still fix within SHORT_KNOWN_NEAR_M of exactly one confirmed place (or
+    inside the OSM outline that place was confirmed in), with the next fix
+    SHORT_KNOWN_SILENCE_MIN or more later or SHORT_KNOWN_FAR_M or more away:
+    the visit runs from the previous fix (if it was near, i.e. he was arriving)
+    to the next, less the time the leg to the next fix needs at its own pace,
+    and counts when SHORT_KNOWN_MIN_MIN or more is left. A walk past has the
+    next fix soon and near, or a silence the walk itself explains."""
+    try:
+        import stop_candidates as sc
+    except Exception:
+        return []
+    out = []
+    pts = sorted(fixes, key=lambda f: f["t"])
+    for i, f in enumerate(pts):
+        if (f.get("act") or "") not in FOOT_KINDS:
+            continue
+        if f.get("acc") is None or f["acc"] > SHORT_KNOWN_ACC_M:
+            continue
+        if any(c["start"] <= f["t"] <= c["end"] for c in chosen):
+            continue
+        known = sc.known_places_near(f["lat"], f["lon"], entries, radius=sc.FOOTPRINT_RADIUS_M)
+        at = []
+        for k in known:
+            if k["distance_m"] <= SHORT_KNOWN_NEAR_M:
+                at.append(k)
+                continue
+            p = sc._known_osm_place(k, osm or [])
+            if p is not None and p.get("polygon") and sc._edge_m(p, f["lat"], f["lon"]) == 0.0:
+                at.append(k)
+        if len(at) != 1:
+            continue          # none, or two different places: never pick between them
+        k = at[0]
+        nxt = pts[i + 1] if i + 1 < len(pts) else None
+        if nxt is None:
+            continue          # still there, or nothing yet says he left
+        silence = (nxt["t"] - f["t"]).total_seconds() / 60
+        next_m = meters((f["lat"], f["lon"]), (nxt["lat"], nxt["lon"]))
+        if silence < SHORT_KNOWN_SILENCE_MIN and next_m < SHORT_KNOWN_FAR_M:
+            continue
+        # He LEFT: the next fix is far off, or moving. A quiet phone next to a
+        # still fix is a longer stay, which the rest and visit rungs own.
+        if next_m < SHORT_KNOWN_FAR_M and (nxt.get("act") or "") not in MOVING_KINDS - {"walking"}:
+            continue
+        # He ARRIVED: the fix before is recent and shows him coming from
+        # elsewhere (moving, or far). A still fix after an hour of quiet at a
+        # place he confirmed is him sitting there, not a short visit.
+        prev = pts[i - 1] if i > 0 else None
+        if prev is None or (f["t"] - prev["t"]).total_seconds() / 60 > SHORT_KNOWN_ARRIVE_MIN:
+            continue
+        prev_m = meters((f["lat"], f["lon"]), (prev["lat"], prev["lon"]))
+        if prev_m < SHORT_KNOWN_FAR_M and (prev.get("act") or "") not in MOVING_KINDS:
+            continue
+        # On foot all round with sparse fixes, a slow walk past looks the same
+        # as a stop. Count it only when a vehicle brought him or took him
+        # away, or the fix at the place itself was still.
+        vehicle = VEHICLE_KINDS & {prev.get("act") or "", nxt.get("act") or ""}
+        if not vehicle and (f.get("act") or "") != "stationary":
+            continue
+        if len(k["name"]) > NAME_MAX_CHARS:
+            continue          # a sentence, not a venue label (see known_places)
+        start = prev["t"] if prev_m <= SHORT_KNOWN_FAR_M else f["t"]
+        kmh = LEAVE_KMH.get(nxt.get("act") or "", LEAVE_KMH_DEFAULT)
+        leave_min = (next_m / 1000.0) / kmh * 60.0
+        end = nxt["t"] - timedelta(minutes=leave_min)
+        if end <= f["t"]:
+            continue          # the leg to the next fix explains the whole silence: a walk past
+        mins = (end - start).total_seconds() / 60
+        if mins < SHORT_KNOWN_MIN_MIN or mins > SHORT_KNOWN_MAX_MIN:
+            continue
+        if any(start < c["end"] and c["start"] < end for c in chosen + out):
+            continue
+        out.append({"start": start, "end": end, "minutes": mins, "n": 1, "n_in": 1,
+                    "place": {"name": k["name"], "_rung": "confirmed", "type_display": "confirmed here before"},
+                    "motion": motion([f]), "centroid": (k["lat"], k["lon"]),
+                    "worst_m": k["distance_m"] if k["distance_m"] <= SHORT_KNOWN_NEAR_M
+                    else meters((f["lat"], f["lon"]), (k["lat"], k["lon"])),
+                    "short_known": True, "foot_kind": f.get("act"), "silence_min": silence,
+                    "next_m": next_m})
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("date")
@@ -1190,7 +1335,7 @@ def main():
     rows = get("location_history?"
                f"arrived_at=gte.{urllib.parse.quote(d0.astimezone(timezone.utc).isoformat())}"
                f"&arrived_at=lt.{urllib.parse.quote(d1.astimezone(timezone.utc).isoformat())}"
-               "&select=latitude,longitude,accuracy_m,arrived_at&order=arrived_at.asc&limit=5000")
+               "&select=latitude,longitude,accuracy_m,arrived_at,activity&order=arrived_at.asc&limit=5000")
     seen, fixes = set(), []
     for r in rows:
         if r.get("accuracy_m") is None or r["accuracy_m"] >= ACC_MAX_M:
@@ -1200,7 +1345,8 @@ def main():
         if k in seen:
             continue
         seen.add(k)
-        fixes.append({"t": t, "lat": r["latitude"], "lon": r["longitude"]})
+        fixes.append({"t": t, "lat": r["latitude"], "lon": r["longitude"],
+                      "acc": r["accuracy_m"], "act": r.get("activity")})
 
     # THE LADDER. Confirmed → lodging → saved → OSM, and Google only if asked:
     # it is billed per field and cannot sell a footprint at any price, so it is
@@ -1249,6 +1395,16 @@ def main():
     # after the overlap pass so no named place can lose its window to one, and
     # before moves_between so the loop is reported as the two legs either side.
     chosen = sorted(chosen + turnaround_stops(fixes, chosen), key=lambda r: r["start"])
+    # Then the short visits at his own places that no rest could show: after
+    # the turnarounds, so neither can take the other's window.
+    try:
+        import stop_candidates as _sc
+        _entries = _sc.load_confirmed(before=os.environ.get("JORI_CONFIRMED_BEFORE"))
+        _osm = [{**p, "osm_id": pid, "kind": p.get("type_display"), "category": p.get("_category")}
+                for pid, p in pool.items() if p.get("polygon") and p.get("_rung") == "osm"]
+        chosen = sorted(chosen + short_known_visits(fixes, chosen, _entries, _osm), key=lambda r: r["start"])
+    except Exception as e:
+        print(f"[day-segments] short visits skipped: {e}", file=sys.stderr)
 
     out = [{"from": r["start"].astimezone(tz).strftime("%H:%M"),
             "to": r["end"].astimezone(tz).strftime("%H:%M"),

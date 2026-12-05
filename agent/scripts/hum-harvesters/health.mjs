@@ -204,10 +204,20 @@ try {
         signal = `Haven't logged weight in ${Math.floor(daysSince)} days (last: ${Number(last.value).toFixed(1)} ${unit}). Quick weigh-in this morning?`;
       }
 
+      // hum-i-20261129-02: no scale source in 30d: the nudge cannot be acted on, so
+      // key it per ISO week (not per day) instead of re-emitting it every tick.
+      let staleKeyDay = todayStart.toISOString().slice(0, 10);
+      if (deviceStatus === "no-data-30d") {
+        const d = new Date(Date.UTC(todayStart.getUTCFullYear(), todayStart.getUTCMonth(), todayStart.getUTCDate()));
+        const dow = d.getUTCDay() || 7;
+        d.setUTCDate(d.getUTCDate() + 4 - dow);
+        const wk = Math.ceil(((d - Date.UTC(d.getUTCFullYear(), 0, 1)) / 86400000 + 1) / 7);
+        staleKeyDay = `${d.getUTCFullYear()}-W${String(wk).padStart(2, "0")}`;
+      }
       findings.push({
         urgency: 0.45,
         signal,
-        dedup_key: `health:weight-stale:${todayStart.toISOString().slice(0, 10)}`,
+        dedup_key: `health:weight-stale:${staleKeyDay}`,
         supporting_data: {
           days_since: +daysSince.toFixed(1),
           last_value: +Number(last.value).toFixed(2),

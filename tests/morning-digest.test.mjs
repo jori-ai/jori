@@ -11,7 +11,7 @@
 import { SYNTHETIC } from "./synthetic-instance.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { calendarToday, bucketTasks, render, ymdIn, overnightRows, mailText, senderName } from "../lib/morning-digest.mjs";
+import { calendarToday, bucketTasks, render, ymdIn, overnightRows, mailText, senderName, briefMetro } from "../lib/morning-digest.mjs";
 
 test("calendar: instants are converted into the user's tz; a stale-offset event lands on the right day", () => {
   const items = [
@@ -144,4 +144,20 @@ test("senderName: display name without the address or quotes", () => {
   assert.equal(senderName("Dana Levi <dana@advisory.example>"), "Dana Levi");
   assert.equal(senderName('"Card Co | Travel" <cardco@notification.cardco.example>'), "Card Co | Travel");
   assert.equal(senderName("no-reply@mailbox.example"), "no-reply@mailbox.example");
+});
+
+test("briefMetro: a real metro stays; between places it is the place being left; none is empty, never \"Transit\"", () => {
+  assert.equal(briefMetro({ metro: "springfield", label: "1 Main St" }, "shelbyville"), "springfield");
+  assert.equal(briefMetro({ metro: "transit", label: "springfield\u2192transit" }, "shelbyville"), "springfield");
+  assert.equal(briefMetro({ metro: "elsewhere", label: "san_diego\u2192elsewhere" }, "shelbyville"), "san_diego");
+  assert.equal(briefMetro({ metro: "transit", label: "AAA\u2192BBB (flight 72)" }, "shelbyville"), "");
+  assert.equal(briefMetro({ metro: "transit", label: "transit\u2192transit" }, "shelbyville"), "");
+  assert.equal(briefMetro({}, "shelbyville"), "shelbyville");
+  assert.equal(briefMetro(undefined, ""), "");
+});
+
+test("render: on a travel day the events section says so instead of naming a city with no venue calendars", () => {
+  const html = render({ ...basePacket([]), travelling: true, city: "Springfield", metro: "springfield" }, { overnight: { items: [], rest: "" }, news: {}, events: [] });
+  assert.ok(html.includes("You're travelling today, so I left out local events."));
+  assert.ok(!html.includes("No venue calendars tracked"));
 });

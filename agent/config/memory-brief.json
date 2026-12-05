@@ -1,0 +1,54 @@
+{
+  "_doc": "The memory brief every background job carries (lib/memory-brief.mjs, bin/memory-brief; system/architecture.md § Memory brief). Three parts, each sent once per session and again only when it changes: the user's answers from the last `answers.days` days, the live projects, and the standing rules of the job's profile (wiki pages: `ids` first, then the wiki's own full-text search for `queries`, over `rules.types`). A job is matched to the first profile whose `jobs` names it (`*` matches any run of characters); any other job gets `default_profile`; jobs in `skip` get none. `answers: false` on a profile leaves its answers part out. While the brief is working (a cache built within `ready_max_age_hours`), the ops supervisors and the ephemeral forks start Claude without its auto-memory index (`replace_auto_memory`; JORI_AUTO_MEMORY=1 in the environment keeps the index for a session). The installation adds its own jobs, ids and queries in agent/local/config/memory-brief.json (same shape, merged per profile).",
+  "enabled": true,
+  "replace_auto_memory": true,
+  "max_chars": 4500,
+  "rules_max_chars": 1500,
+  "ttl_minutes": 30,
+  "ready_max_age_hours": 6,
+  "answers": { "days": 14, "max": 8, "question_chars": 130, "answer_chars": 200 },
+  "projects": { "statuses": ["active", "upcoming"], "max": 30, "title_chars": 80 },
+  "rules": { "max": 8, "description_chars": 150, "types": ["feedback"] },
+  "skip": [
+    "context-guard",
+    "session-handoff",
+    "init",
+    "startup-catchup",
+    "location-enrich",
+    "location-edge",
+    "p1-resolution-scan",
+    "manual-redispatch"
+  ],
+  "default_profile": "general",
+  "profiles": {
+    "email": {
+      "jobs": ["gmail", "gmail-storm", "gmail-escalation", "periodic-catchup", "email-batch", "email-inbound", "triage-reply-instruction", "reclassification-digest", "booking-text"],
+      "queries": ["email triage label priority", "sender email"],
+      "answers": false
+    },
+    "hum": {
+      "jobs": ["hum", "hum-ideation", "hum-daily", "hum-consolidate", "hum-review", "hum-action-executor", "hum-canary", "silent-streak-refill"],
+      "queries": ["hum ping suggestion", "question ask", "idea recommend"]
+    },
+    "watch": {
+      "jobs": ["watch-action", "watch-review"],
+      "queries": ["reminder", "message send"]
+    },
+    "people": {
+      "jobs": ["people-email", "people-watch", "wiki-link-weave"],
+      "queries": ["people page person relations"]
+    },
+    "summary": {
+      "jobs": ["daily-summary", "daily-summary-fix", "weekly-summary", "monthly-summary", "morning-digest", "newsletter-digest", "episode-archive", "photos-daily", "nightly-review"],
+      "queries": ["daily summary", "digest email"]
+    },
+    "memory": {
+      "jobs": ["dream", "dream-deep", "chat-consolidate", "memory-consolidation", "wiki-dedup-sweep", "projects", "project-work"],
+      "queries": ["memory wiki page"]
+    },
+    "events": {
+      "jobs": ["*-watch", "*-watcher", "weekend-events", "broadway-*", "location-ambient", "language-events"],
+      "queries": ["event recommend tickets", "restaurant recommend", "show concert"]
+    }
+  }
+}

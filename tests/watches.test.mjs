@@ -33,7 +33,7 @@ const SEGMENTS = [
 ];
 
 function fakeDeps(over = {}) {
-  const calls = { sent: [], tasks: [], judged: [], asked: [], logged: [] };
+  const calls = { sent: [], tasks: [], judged: [], asked: [], logged: [], reviews: [] };
   const deps = {
     ...W.defaultDeps,
     fetchSegments: () => SEGMENTS,
@@ -49,6 +49,10 @@ function fakeDeps(over = {}) {
     readResponses: () => [],
     // The clock fallback, so these tests do not read this host's sleep state.
     awakeNow: (ms, tz) => W.nextAwake(ms, tz) === ms,
+    // Waiting on Y: the re-check model, the calendar and the page are injected too.
+    reviewJudge: async (prompt) => { calls.reviews.push(prompt); return { decision: "keep", reason: "default fake" }; },
+    fetchCalendar: async () => [],
+    readPage: () => null,
     ...over,
   };
   return { deps, calls };
@@ -351,13 +355,399 @@ test("mailbox poll: the inbox alone by default, plus the labels an installation 
 
 test("mailbox poll: mail a filter labelled and kept out of the inbox still becomes an email.received event", () => {
   const queries = [];
-  const threads = [{ id: "t1", messageCount: 1, from: "Ticket Site <alerts@tickets.example>", subject: "Presale: a comedian in your city", date: "2026-11-20", labels: ["show-alerts"] }];
-  const deps = { watchConfig: { mailbox_labels: ["show-alerts"] }, gogJson: (args) => { queries.push(args[2]); return { threads }; } };
+  const messages = [{ id: "m1", threadId: "t1", from: "Ticket Site <alerts@tickets.example>", subject: "Presale: a comedian in your city", date: "2026-11-20 07:00", labels: ["show-alerts"] }];
+  const deps = { watchConfig: { mailbox_labels: ["show-alerts"] }, gogJson: (args) => { queries.push(args); return { messages }; } };
   const state = {};
   assert.deepEqual(W.emailEvents(state, Date.parse("2026-11-20T12:00:00Z"), deps), []); // cold start: watermark only
-  threads.push({ id: "t2", messageCount: 1, from: "Ticket Site <alerts@tickets.example>", subject: "On sale now", date: "2026-11-20", labels: ["show-alerts"] });
+  messages.unshift({ id: "m2", threadId: "t2", from: "Ticket Site <alerts@tickets.example>", subject: "On sale now", date: "2026-11-20 07:04", labels: ["show-alerts"] });
   const ev = W.emailEvents(state, Date.parse("2026-11-20T12:05:00Z"), deps);
-  assert.equal(queries[0], '{in:inbox label:"show-alerts"} newer_than:2d');
-  assert.deepEqual(ev.map((e) => [e.type, e.data.message_id]), [["email.received", "t2"]]);
+  assert.deepEqual(queries[0].slice(0, 4), ["gmail", "messages", "search", '{in:inbox label:"show-alerts"} newer_than:2d']);
+  assert.deepEqual(ev.map((e) => [e.type, e.data.message_id, e.data.thread_id]), [["email.received", "m2", "t2"]]);
   assert.deepEqual(ev[0].data.labels, ["show-alerts"]);
+});
+
+// Shaped like real `gog gmail messages search --json` output (2026-11-25): the
+// owner emailed a contractor first; the contractor's reply is message 2 of the
+// owner's thread. The old thread-level search reported that thread as
+// "from: the owner, subject: <the owner's subject>, labels: [SENT]".
+test("mailbox poll: a reply in a thread the owner started carries the replier's From and Subject; the owner's own messages are no candidates", () => {
+  const owner = "Owner Name <owner@example.com>";
+  const messages = [
+    { id: "a1", threadId: "a1", from: owner, subject: "Apartment combination at a condo", date: "2026-11-25 12:50", labels: ["SENT"] },
+  ];
+  const deps = { gogJson: () => ({ messages: [...messages], nextPageToken: "x" }) };
+  const state = {};
+  assert.deepEqual(W.emailEvents(state, Date.parse("2026-11-25T17:55:00Z"), deps), []); // armed
+  messages.unshift(
+    { id: "b2", threadId: "a1", from: "Pat Builder <pat@builder.example>", subject: "Re: Apartment combination at a condo", date: "2026-11-25 13:17", labels: ["Personal", "IMPORTANT", "CATEGORY_PERSONAL", "INBOX"] },
+    { id: "c3", threadId: "a1", from: owner, subject: "Re: Apartment combination at a condo", date: "2026-11-25 13:20", labels: ["SENT", "INBOX"] }, // owner cc'd himself
+  );
+  const ev = W.emailEvents(state, Date.parse("2026-11-25T18:20:00Z"), deps);
+  assert.deepEqual(ev.map((e) => e.subject_key), ["email:b2"]);
+  assert.equal(ev[0].type, "email.received");
+  assert.equal(ev[0].summary, "Email from Pat Builder <pat@builder.example>: Re: Apartment combination at a condo");
+  assert.deepEqual([ev[0].data.message_id, ev[0].data.thread_id, ev[0].data.from], ["b2", "a1", "Pat Builder <pat@builder.example>"]);
+  // The same messages on the next poll are not new again.
+  assert.deepEqual(W.emailEvents(state, Date.parse("2026-11-25T18:25:00Z"), deps), []);
+});
+
+test("mailbox poll: state from the old thread-keyed poll re-arms instead of replaying the inbox", () => {
+  const messages = [
+    { id: "m1", threadId: "t1", from: "A <a@x.example>", subject: "one", date: "2026-11-25 10:00", labels: ["INBOX"] },
+    { id: "m2", threadId: "t2", from: "B <b@x.example>", subject: "two", date: "2026-11-25 11:00", labels: ["INBOX"] },
+  ];
+  const deps = { gogJson: () => ({ messages }) };
+  const state = { email: { last_poll: "2026-11-25T17:00:00.000Z", seen: { "t1:1": "2026-11-25T15:00:00.000Z", "t2:3": "2026-11-25T16:00:00.000Z" } } };
+  assert.deepEqual(W.emailEvents(state, Date.parse("2026-11-25T17:05:00Z"), deps), []);
+  assert.equal(state.email.keys, "message");
+  assert.deepEqual(Object.keys(state.email.seen).sort(), ["m1", "m2"]);
+  messages.unshift({ id: "m3", threadId: "t1", from: "A <a@x.example>", subject: "Re: one", date: "2026-11-25 12:06", labels: ["INBOX"] });
+  assert.deepEqual(W.emailEvents(state, Date.parse("2026-11-25T17:10:00Z"), deps).map((e) => e.subject_key), ["email:m3"]);
+});
+
+// ─── waiting on Y (system/watch.md § Waiting on Y) ─────────────────────────
+//
+// "Remind us to bring the cake tin when we pack to fly home": the time was
+// guessed (Dec 10, 11:30) before the flight was booked; the flight turned out to
+// leave at 14:20, and packing is the evening before. The engine must notice the
+// plans moving and let a model re-time it, not fire the stale guess.
+
+const reasonOf = (prompt) => Object.entries(W.REVIEW_REASONS).find(([, words]) => prompt.includes(`"why_now": "${words}"`))?.[0];
+const has = (text, part) => assert.ok(String(text).includes(part), `expected "${part}" in: ${text}`);
+
+const STAY_ONLY = [
+  { id: "aa000001", metro: "lisbon", place_label: "Lisbon", arrive_at: "2026-11-16T00:11:00+00:00", depart_at: "2026-12-10T22:00:00+00:00", source: "manual" },
+  { id: "aa000002", metro: "boston", place_label: "Boston", arrive_at: "2026-12-10T22:00:00+00:00", depart_at: null, source: "manual" },
+];
+const FLIGHT_BOOKED = [
+  { id: "bb000001", metro: "lisbon", place_label: "Lisbon", arrive_at: "2026-11-16T00:11:00+00:00", depart_at: "2026-12-10T19:20:00+00:00", source: "manual" },
+  { id: "bb000002", metro: "transit", place_label: "LIS→BOS (TAP)", arrive_at: "2026-12-10T19:20:00+00:00", depart_at: "2026-12-11T02:00:00+00:00", source: "flights" },
+  { id: "bb000003", metro: "boston", place_label: "Boston", arrive_at: "2026-12-11T02:00:00+00:00", depart_at: null, source: "flights" },
+];
+const CAKE_TIN = {
+  id: "cake-tin-when-packing",
+  title: "Remind us to bring the cake tin when we pack to fly home",
+  trigger: { kind: "at", at: "2026-12-10T16:30:00Z", when: "when we pack to fly home to Boston (the evening before the flight)" },
+  action: { notify: "Packing for Boston: bring the cake tin." },
+  recurrence: "once",
+  request: "remind us to bring the cake tin when we pack to fly home",
+};
+const CAKE_KEY = "at:2026-12-10T16:30:00.000Z";
+
+test("a spec says what it waits on: `when` on any kind, `expect_by` not on a fixed time", () => {
+  assert.equal(W.normalizeSpec(CAKE_TIN).when_text, CAKE_TIN.trigger.when);
+  assert.throws(() => W.normalizeSpec({ ...CAKE_TIN, trigger: { ...CAKE_TIN.trigger, expect_by: "2026-12-11" } }), /expect_by/);
+  assert.throws(() => W.normalizeSpec({ ...BOFA, trigger: { ...BOFA.trigger, expect_by: "soon" } }), /expect_by/);
+  assert.equal(W.normalizeSpec({ ...BOFA, trigger: { ...BOFA.trigger, expect_by: "2026-11-10T14:00:00Z" } }).expect_by, "2026-11-10T14:00:00.000Z");
+});
+
+test("a re-check answer is checked in code: times in the owner's zone, no past retime, ask and wait within limits", () => {
+  const tz = "America/New_York", nowMs = Date.parse("2026-12-01T15:00:00Z");
+  const j = { decision: "retime", fire_at: "2026-12-09T18:30", reason: "x" };
+  assert.equal(W.validateReview(j, { nowMs, tz }), null);
+  assert.equal(new Date(j.fire_ms).toISOString(), "2026-12-09T23:30:00.000Z");
+  assert.ok(W.validateReview({ decision: "retime", fire_at: "2026-11-30T19:00" }, { nowMs, tz }).includes("past"));
+  assert.ok(W.validateReview({ decision: "retime", fire_at: "tomorrow evening" }, { nowMs, tz }).includes("YYYY"));
+  assert.ok(W.validateReview({ decision: "ask", question: "Is the flight still on Thursday?" }, { nowMs, tz, allowAsk: false }).includes("already asked"));
+  assert.ok(W.validateReview({ decision: "wait" }, { nowMs, tz }).includes("recheck_at"));
+  assert.ok(W.validateReview({ decision: "wait", recheck_at: "2026-12-01T10:10" }, { nowMs, tz }).includes("30 minutes"));
+  assert.ok(W.validateReview({ decision: "wait", recheck_at: "2026-12-02T10:00" }, { nowMs, tz, allowWait: false }).includes("waited enough"));
+  assert.ok(W.validateReview({ decision: "postpone" }, { nowMs, tz }).includes("decision"));
+  assert.equal(W.parseLocalStamp("2026-12-09 18:30", tz), Date.parse("2026-12-09T23:30:00Z"));
+});
+
+test("stand-in time: the booked flight re-times it to the evening before; it fires then, once, with the latest note only", async () => {
+  reset();
+  W.upsertRule(CAKE_TIN, Date.parse("2026-11-14T16:00:00Z"));
+  let segs = STAY_ONLY;
+  const { deps, calls } = fakeDeps({
+    fetchSegments: () => segs,
+    reviewJudge: async (prompt) => {
+      calls.reviews.push(prompt);
+      if (reasonOf(prompt) === "situation_changed") return { decision: "retime", fire_at: "2026-12-09T18:30", note: "OLD NOTE", reason: "packing is the evening before the 14:20 flight" };
+      return { decision: "keep", note: "Your flight leaves at 2:20 tomorrow afternoon.", reason: "still right" };
+    },
+  });
+  await W.tick({ nowMs: Date.parse("2026-11-20T15:00:00Z"), deps });
+  assert.equal(calls.reviews.length, 0, "the first look only records what the plans were when the time was set");
+
+  segs = FLIGHT_BOOKED;
+  await W.tick({ nowMs: Date.parse("2026-11-25T15:00:00Z"), deps });
+  assert.equal(calls.reviews.length, 1);
+  assert.equal(reasonOf(calls.reviews[0]), "situation_changed");
+  has(calls.reviews[0], "remind us to bring the cake tin when we pack to fly home"); // the model reads the owner's words
+  has(calls.reviews[0], "flight booked"); // and whether the flight is firm
+  assert.equal(W.getMatch(CAKE_TIN.id, CAKE_KEY).fire_at, "2026-12-09T23:30:00.000Z");
+
+  await W.tick({ nowMs: Date.parse("2026-11-25T15:20:00Z"), deps });
+  assert.equal(calls.reviews.length, 1, "nothing moved since: no second look");
+
+  await W.tick({ nowMs: Date.parse("2026-12-09T23:20:00Z"), deps });
+  assert.equal(calls.sent.length, 0);
+  assert.equal(calls.reviews.length, 2, "moved two weeks ahead: still one look in the day before");
+  assert.equal(reasonOf(calls.reviews[1]), "due_soon");
+  await W.tick({ nowMs: Date.parse("2026-12-09T23:25:00Z"), deps });
+  assert.equal(calls.reviews.length, 2);
+  await W.tick({ nowMs: Date.parse("2026-12-09T23:31:00Z"), deps });
+  assert.equal(calls.sent.length, 1);
+  has(calls.sent[0].text, "bring the cake tin");
+  has(calls.sent[0].text, "2:20 tomorrow afternoon");
+  assert.ok(!calls.sent[0].text.includes("OLD NOTE"), "a note belongs to the decision that wrote it");
+  await W.tick({ nowMs: Date.parse("2026-12-10T16:31:00Z"), deps });
+  assert.equal(calls.sent.length, 1, "the stale guess never fires");
+  assert.ok(calls.logged.some((l) => l.includes("re-checked") && l.includes("moved to")), "the page log says what changed");
+  assert.deepEqual(W.listEvents({ ruleId: CAKE_TIN.id }).filter((e) => e.kind === "reconsidered").map((e) => e.detail.decision), ["retime", "keep"]);
+});
+
+test("stand-in time: one look in the day before it is due; keep fires it as planned", async () => {
+  reset();
+  W.upsertRule(CAKE_TIN, Date.parse("2026-11-14T16:00:00Z"));
+  const { deps, calls } = fakeDeps({ fetchSegments: () => FLIGHT_BOOKED });
+  await W.tick({ nowMs: Date.parse("2026-12-08T15:00:00Z"), deps });
+  assert.equal(calls.reviews.length, 0);
+  await W.tick({ nowMs: Date.parse("2026-12-09T17:00:00Z"), deps });
+  assert.equal(calls.reviews.length, 1);
+  assert.equal(reasonOf(calls.reviews[0]), "due_soon");
+  await W.tick({ nowMs: Date.parse("2026-12-09T20:00:00Z"), deps });
+  assert.equal(calls.reviews.length, 1, "once");
+  await W.tick({ nowMs: Date.parse("2026-12-10T16:31:00Z"), deps });
+  assert.equal(calls.sent.length, 1);
+});
+
+test("a failed re-check leaves the plan standing: it still fires on time", async () => {
+  reset();
+  W.upsertRule(CAKE_TIN, Date.parse("2026-11-14T16:00:00Z"));
+  const { deps, calls } = fakeDeps({ fetchSegments: () => FLIGHT_BOOKED, reviewJudge: async () => { throw new Error("model down"); } });
+  await W.tick({ nowMs: Date.parse("2026-12-10T16:31:00Z"), deps });
+  assert.equal(calls.sent.length, 1);
+  assert.ok(W.listEvents({ ruleId: CAKE_TIN.id }).some((e) => e.kind === "review_failed"));
+});
+
+test("ask: the action waits for the owner's answer, and the answer decides", async () => {
+  reset();
+  W.upsertRule(CAKE_TIN, Date.parse("2026-11-14T16:00:00Z"));
+  const responses = [];
+  const { deps, calls } = fakeDeps({
+    fetchSegments: () => STAY_ONLY,
+    readResponses: () => responses,
+    reviewJudge: async (prompt) => {
+      calls.reviews.push(prompt);
+      if (reasonOf(prompt) === "owner_answered") {
+        has(prompt, "packing right now"); // the model reads the answer
+        return { decision: "act_now", reason: "they are packing now" };
+      }
+      return { decision: "ask", question: "When are you packing for Boston, so I can time the cake tin reminder?", reason: "no flight booked" };
+    },
+  });
+  await W.tick({ nowMs: Date.parse("2026-12-10T15:00:00Z"), deps });
+  assert.equal(calls.asked.length, 1);
+  has(calls.asked[0].message, "packing for Boston");
+  await W.tick({ nowMs: Date.parse("2026-12-10T16:35:00Z"), deps });
+  assert.equal(calls.sent.length, 0, "held while the question is open, even past the planned time");
+  responses.push({ ping_id: calls.asked[0].id, reply_text: "we're packing right now", ts: "2026-12-10T16:40:00.000Z" });
+  await W.tick({ nowMs: Date.parse("2026-12-10T16:42:00Z"), deps });
+  assert.equal(reasonOf(calls.reviews.at(-1)), "owner_answered");
+  assert.equal(calls.sent.length, 1);
+});
+
+const FLIGHT_SEGS = [
+  { id: "cc000001", metro: "boston", place_label: "Boston", arrive_at: "2026-11-01T09:55:00+00:00", depart_at: "2026-11-15T20:59:00+00:00", source: "flights" },
+  { id: "cc000002", metro: "transit", place_label: "BOS→LIS (TAP)", arrive_at: "2026-11-15T20:59:00+00:00", depart_at: "2026-11-16T00:11:00+00:00", source: "flights" },
+  { id: "cc000003", metro: "lisbon", place_label: "Lisbon", arrive_at: "2026-11-16T00:11:00+00:00", depart_at: "2026-12-01T00:00:00+00:00", source: "flights" },
+];
+const LOUNGE = {
+  id: "lounge-before-lisbon", title: "List the lounges before the Lisbon flight",
+  trigger: { kind: "anchor", condition: "the user flies to Lisbon", anchor: { source: "travel", field: "leave", offset_min: -120 } },
+  action: { notify: "Lounges at BOS: …" }, recurrence: "once",
+};
+const onlyLisbon = async (rule, item) => ({ verdict: item.data.metro === "lisbon" ? "match" : "no_match", used: "jev" });
+
+test("a trip that began before the watch fired gets a look: act late, or let it go", async () => {
+  reset();
+  W.upsertRule(LOUNGE, Date.parse("2026-10-23T15:00:00Z"));
+  const judge = { decision: "act_now", note: "Sorry this is late.", reason: "still useful on board" };
+  const { deps, calls } = fakeDeps({ fetchSegments: () => FLIGHT_SEGS, judgeMatch: onlyLisbon, reviewJudge: async (p) => { calls.reviews.push(p); return { ...judge }; } });
+  await W.tick({ nowMs: Date.parse("2026-11-15T21:30:00Z"), deps }); // after the takeoff
+  assert.equal(reasonOf(calls.reviews[0]), "trip_passed");
+  assert.equal(calls.sent.length, 1);
+  has(calls.sent[0].text, "Sorry this is late");
+
+  reset();
+  W.upsertRule(LOUNGE, Date.parse("2026-10-23T15:00:00Z"));
+  judge.decision = "keep"; delete judge.note;
+  await W.tick({ nowMs: Date.parse("2026-11-15T21:30:00Z"), deps });
+  assert.equal(calls.sent.length, 1, "keep after the trip began: nothing sent");
+  assert.equal(W.getMatch(LOUNGE.id, "trip:cc000003").verdict, "missed");
+});
+
+test("a late trip asked about: the owner's answer can still send it (not lost as missed meanwhile)", async () => {
+  reset();
+  W.upsertRule(LOUNGE, Date.parse("2026-10-23T15:00:00Z"));
+  const responses = [];
+  const { deps, calls } = fakeDeps({
+    fetchSegments: () => FLIGHT_SEGS, judgeMatch: onlyLisbon, readResponses: () => responses,
+    reviewJudge: async (p) => { calls.reviews.push(p); return reasonOf(p) === "owner_answered" ? { decision: "act_now", reason: "they want it" } : { decision: "ask", question: "The Lisbon flight left already: still want the lounge list?", reason: "unclear" }; },
+  });
+  await W.tick({ nowMs: Date.parse("2026-11-15T21:30:00Z"), deps });
+  assert.equal(calls.asked.length, 1);
+  await W.tick({ nowMs: Date.parse("2026-11-15T21:35:00Z"), deps });
+  assert.equal(W.getMatch(LOUNGE.id, "trip:cc000003").verdict, "match", "not marked missed while the question is open");
+  responses.push({ ping_id: calls.asked[0].id, reply_text: "yes please", ts: "2026-11-15T21:40:00.000Z" });
+  await W.tick({ nowMs: Date.parse("2026-11-15T21:41:00Z"), deps });
+  assert.equal(calls.sent.length, 1);
+});
+
+test("after-the-moment anchors: not dropped when the moment arrives; a stay already under way gets a look; a re-created record does not fire twice", async () => {
+  reset();
+  const AFTER = { id: "after-arrival", title: "The morning we land in Boston", trigger: { kind: "anchor", condition: "arriving in Boston", anchor: { source: "travel", field: "arrive", offset_min: 0, local_time: "09:00" } }, action: { notify: "Welcome back" }, recurrence: "each" };
+  W.upsertRule(AFTER, Date.parse("2026-10-23T15:00:00Z"));
+  let segs = [
+    { id: "dd00000t", metro: "transit", place_label: "LIS→BOS (TAP)", arrive_at: "2026-11-01T06:00:00+00:00", depart_at: "2026-11-01T13:00:00+00:00", source: "flights" },
+    { id: "dd000001", metro: "boston", place_label: "Boston", arrive_at: "2026-11-01T13:00:00+00:00", depart_at: "2026-11-20T00:00:00+00:00", source: "flights" },
+  ];
+  const { deps, calls } = fakeDeps({ fetchSegments: () => segs, judgeMatch: async () => ({ verdict: "match", used: "jev" }) });
+  await W.tick({ nowMs: Date.parse("2026-10-30T13:30:00Z"), deps }); // matched ahead of time
+  await W.tick({ nowMs: Date.parse("2026-11-01T13:30:00Z"), deps }); // 08:30 EST, landed
+  assert.equal(W.getMatch(AFTER.id, "trip:dd000001").verdict, "match");
+  await W.tick({ nowMs: Date.parse("2026-11-01T14:01:00Z"), deps });
+  assert.equal(calls.sent.length, 1);
+  segs = segs.map((x) => ({ ...x, id: x.id === "dd000001" ? "dd000002" : "dd00000u" })); // the timeline re-creates the records
+  await W.tick({ nowMs: Date.parse("2026-11-02T14:01:00Z"), deps });
+  assert.equal(calls.sent.length, 1, "the same stay under a new record id is not a second occurrence");
+  assert.equal(W.getMatch(AFTER.id, "trip:dd000002").verdict, "gone");
+  assert.equal(calls.reviews.length, 0);
+
+  // A watch created while the stay is already under way: not fired blindly.
+  W.upsertRule({ ...AFTER, id: "after-arrival-late" }, Date.parse("2026-11-03T15:00:00Z"));
+  await W.tick({ nowMs: Date.parse("2026-11-03T15:00:00Z"), deps });
+  assert.equal(calls.sent.length, 1);
+  assert.equal(reasonOf(calls.reviews[0]), "trip_passed");
+});
+
+test("a vanished trip: re-written records are set aside silently; a one-time watch's truly gone trip gets a look after two reads", async () => {
+  reset();
+  W.upsertRule(LOUNGE, Date.parse("2026-10-23T15:00:00Z"));
+  W.upsertRule({ ...LOUNGE, id: "lounge-each-flight", recurrence: "each" }, Date.parse("2026-10-23T15:00:00Z"));
+  let segs = FLIGHT_SEGS;
+  const { deps, calls } = fakeDeps({ fetchSegments: () => segs, judgeMatch: onlyLisbon, reviewJudge: async (p) => { calls.reviews.push(p); return { decision: "retire", reason: "the Lisbon trip was cancelled" }; } });
+  await W.tick({ nowMs: Date.parse("2026-11-01T15:00:00Z"), deps });
+  segs = [FLIGHT_SEGS[0]]; // the trip is gone, nothing like it left
+  await W.tick({ nowMs: Date.parse("2026-11-01T15:20:00Z"), deps });
+  assert.equal(calls.reviews.length, 0, "one read is not enough");
+  assert.equal(W.getMatch("lounge-each-flight", "trip:cc000003").verdict, "gone", "a recurring watch just lets it go");
+  await W.tick({ nowMs: Date.parse("2026-11-01T15:40:00Z"), deps });
+  assert.equal(calls.reviews.length, 1);
+  assert.equal(reasonOf(calls.reviews[0]), "trip_gone");
+  assert.equal(W.getRule(LOUNGE.id).status, "done");
+  segs = FLIGHT_SEGS; // the record comes back
+  await W.tick({ nowMs: Date.parse("2026-11-01T16:00:00Z"), deps });
+  assert.equal(W.getMatch("lounge-each-flight", "trip:cc000003").verdict, "match");
+
+  // Re-sync: the same flight under a new record id is not a vanished trip.
+  reset();
+  W.upsertRule(LOUNGE, Date.parse("2026-10-23T15:00:00Z"));
+  segs = FLIGHT_SEGS;
+  calls.reviews.length = 0;
+  await W.tick({ nowMs: Date.parse("2026-11-01T15:00:00Z"), deps });
+  segs = FLIGHT_SEGS.map((x) => ({ ...x, id: x.id.replace("cc", "ee") }));
+  await W.tick({ nowMs: Date.parse("2026-11-01T15:20:00Z"), deps });
+  await W.tick({ nowMs: Date.parse("2026-11-01T15:40:00Z"), deps });
+  assert.equal(calls.reviews.length, 0);
+  assert.equal(W.getMatch(LOUNGE.id, "trip:cc000003").verdict, "gone");
+  assert.equal(W.getRule(LOUNGE.id).status, "active");
+});
+
+test("a moment expected by a date that has not come: wait, look again, then act", async () => {
+  reset();
+  W.upsertRule({ ...BOFA, recurrence: "once", trigger: { ...BOFA.trigger, expect_by: "2026-11-10T14:00:00Z" } }, Date.parse("2026-10-23T15:00:00Z"));
+  let n = 0;
+  const { deps, calls } = fakeDeps({
+    reviewJudge: async (p) => {
+      calls.reviews.push(p); n++;
+      return n === 1 ? { decision: "wait", recheck_at: "2026-11-13T09:00", reason: "mail can lag a few days" }
+        : { decision: "act_now", note: "The letter has not shown up yet; worth asking the bank.", reason: "late enough to chase" };
+    },
+  });
+  await W.tick({ nowMs: Date.parse("2026-11-11T15:00:00Z"), deps });
+  assert.equal(reasonOf(calls.reviews[0]), "overdue");
+  await W.tick({ nowMs: Date.parse("2026-11-12T15:00:00Z"), deps });
+  assert.equal(calls.reviews.length, 1, "waiting");
+  await W.tick({ nowMs: Date.parse("2026-11-13T14:01:00Z"), deps });
+  assert.equal(reasonOf(calls.reviews[1]), "recheck");
+  assert.equal(calls.sent.length, 1);
+  has(calls.sent[0].text, "worth asking the bank");
+  assert.ok(!calls.sent[0].text.includes("What set this off"), "no machine wording for an occurrence a re-check made");
+  assert.equal(W.getRule(BOFA.id).status, "done");
+});
+
+test("a re-check on a held event match acts on that match: it fires once, not twice", async () => {
+  reset();
+  W.upsertRule(BOFA, Date.parse("2026-10-23T15:00:00Z"));
+  W.spoolEvents([{ type: "email.received", subject_key: "email:msg-held", summary: "Acme Bank: your account confirmation letter" }]);
+  const { deps, calls } = fakeDeps({ judgeMatch: async () => ({ verdict: "match", used: "jev" }), reviewJudge: async (p) => { calls.reviews.push(p); return { decision: "act_now", reason: "send it" }; } });
+  await W.tick({ nowMs: Date.parse("2026-10-27T07:00:00Z"), deps, anyTime: false }); // 03:00 EDT, held
+  assert.equal(calls.sent.length, 0);
+  assert.equal(W.requestRecheck(BOFA.id), 1);
+  await W.tick({ nowMs: Date.parse("2026-10-27T07:05:00Z"), deps, anyTime: false });
+  assert.equal(reasonOf(calls.reviews[0]), "requested");
+  await W.tick({ nowMs: Date.parse("2026-10-27T12:30:00Z"), deps, anyTime: false });
+  await W.tick({ nowMs: Date.parse("2026-10-27T12:35:00Z"), deps, anyTime: false });
+  assert.equal(calls.sent.length, 1);
+});
+
+test("re-checks are rationed per tick; the rest wait their turn, held", async () => {
+  reset();
+  for (const k of [1, 2, 3]) W.upsertRule({ ...CAKE_TIN, id: `stand-in-${k}` }, Date.parse("2026-11-14T16:00:00Z"));
+  const { deps, calls } = fakeDeps({ fetchSegments: () => FLIGHT_BOOKED });
+  for (const [i, t] of ["16:31", "16:33", "16:35"].entries()) {
+    await W.tick({ nowMs: Date.parse(`2026-12-10T${t}:00Z`), deps });
+    assert.equal(calls.reviews.length, (i + 1) * W.MAX_REVIEWS_PER_TICK);
+    assert.equal(calls.sent.length, i + 1, "each fires after its own look");
+  }
+});
+
+test("`watch recheck` asks for a look on the next tick; re-adding a watch starts its plan fresh", async () => {
+  reset();
+  W.upsertRule(CAKE_TIN, Date.parse("2026-11-14T16:00:00Z"));
+  const { deps, calls } = fakeDeps({ fetchSegments: () => FLIGHT_BOOKED, reviewJudge: async (p) => { calls.reviews.push(p); return { decision: "retime", fire_at: "2026-12-09T18:30", reason: "evening before" }; } });
+  await W.tick({ nowMs: Date.parse("2026-11-20T15:00:00Z"), deps });
+  assert.equal(W.requestRecheck(CAKE_TIN.id), 1);
+  await W.tick({ nowMs: Date.parse("2026-11-20T15:02:00Z"), deps });
+  assert.equal(reasonOf(calls.reviews[0]), "requested");
+  assert.equal(W.getMatch(CAKE_TIN.id, CAKE_KEY).fire_at, "2026-12-09T23:30:00.000Z");
+  W.upsertRule(CAKE_TIN, Date.parse("2026-11-21T16:00:00Z"));
+  assert.deepEqual(W.getRule(CAKE_TIN.id).review, {});
+  assert.equal(W.getMatch(CAKE_TIN.id, CAKE_KEY).fire_at, "2026-12-10T16:30:00.000Z");
+});
+
+test("a held event match moved days out by a re-check still fires on its new day", async () => {
+  reset();
+  W.upsertRule(BOFA, Date.parse("2026-10-23T15:00:00Z"));
+  W.spoolEvents([{ type: "email.received", subject_key: "email:msg-later", summary: "Acme Bank: your account confirmation letter" }]);
+  const { deps, calls } = fakeDeps({ judgeMatch: async () => ({ verdict: "match", used: "jev" }), reviewJudge: async (p) => { calls.reviews.push(p); return { decision: "retime", fire_at: "2026-11-01T10:00", reason: "after the trip" }; } });
+  await W.tick({ nowMs: Date.parse("2026-10-27T07:00:00Z"), deps, anyTime: false }); // held overnight
+  W.requestRecheck(BOFA.id);
+  await W.tick({ nowMs: Date.parse("2026-10-27T07:05:00Z"), deps, anyTime: false });
+  for (const day of ["2026-10-28", "2026-10-29", "2026-10-30", "2026-10-31"]) await W.tick({ nowMs: Date.parse(`${day}T15:00:00Z`), deps, anyTime: false });
+  assert.equal(calls.sent.length, 0);
+  await W.tick({ nowMs: Date.parse("2026-11-01T15:01:00Z"), deps, anyTime: false });
+  assert.equal(calls.sent.length, 1);
+});
+
+test("a record set aside because its occurrence already fired stays aside, quietly", async () => {
+  reset();
+  const AFTER = { id: "after-arrival-quiet", title: "The morning we land in Boston", trigger: { kind: "anchor", condition: "arriving in Boston", anchor: { source: "travel", field: "arrive", offset_min: 0, local_time: "09:00" } }, action: { notify: "Welcome back" }, recurrence: "each" };
+  W.upsertRule(AFTER, Date.parse("2026-10-23T15:00:00Z"));
+  let segs = [
+    { id: "ff00000t", metro: "transit", place_label: "LIS→BOS (TAP)", arrive_at: "2026-11-01T06:00:00+00:00", depart_at: "2026-11-01T13:00:00+00:00", source: "flights" },
+    { id: "ff000001", metro: "boston", place_label: "Boston", arrive_at: "2026-11-01T13:00:00+00:00", depart_at: "2026-11-20T00:00:00+00:00", source: "flights" },
+  ];
+  const { deps, calls } = fakeDeps({ fetchSegments: () => segs, judgeMatch: async () => ({ verdict: "match", used: "jev" }) });
+  await W.tick({ nowMs: Date.parse("2026-10-30T13:30:00Z"), deps });
+  await W.tick({ nowMs: Date.parse("2026-11-01T14:01:00Z"), deps });
+  segs = segs.map((x) => ({ ...x, id: x.id.replace("ff", "fe") }));
+  const before = W.listEvents({ ruleId: AFTER.id }).filter((e) => e.kind === "trip_gone").length;
+  for (let i = 0; i < 5; i++) await W.tick({ nowMs: Date.parse("2026-11-02T14:01:00Z") + i * 11 * 60e3, deps });
+  assert.equal(calls.sent.length, 1);
+  assert.equal(W.listEvents({ ruleId: AFTER.id }).filter((e) => e.kind === "trip_gone").length - before, 1, "set aside once, not every tick");
 });

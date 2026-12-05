@@ -68,6 +68,7 @@ It finds the agent's own tool call reaching:
 - Claude Code's user config, `~/.claude.json` and its copies (`~/.claude.json.*`, `~/.claude/backups/`);
 - 1Password's local config and store;
 - gog's keyring and OAuth client file (`~/Library/Application Support/gogcli/keyring`, `credentials.json`; its attachments folder stays readable);
+- gwscli's folder, which holds its cached OAuth token and registered client (`~/Library/Application Support/gwscli/`; its `config.json` stays readable);
 - `op …`;
 - `security find-generic-password | find-internet-password | dump-keychain | export`;
 - an environment dump (`env`, `printenv`, `export -p`, bare `set`).

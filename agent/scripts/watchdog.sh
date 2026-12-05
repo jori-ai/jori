@@ -1488,11 +1488,15 @@ esac
 
 # The sign-in clock, read by § Max sign-in renewal heads-up further down.
 # The Max login's OAuth session runs out some weeks after each manual sign-in,
-# and only a new `claude /login` resets it. Nothing this host can read says
-# when: `claude auth status --json` has no expiry field, and the keychain item's
-# dates move on every token refresh, not on a sign-in. So the clock records the
-# last sign-in watchdog can infer: the close of an auth outage it paged, in
-# which the launchd check read signed out (an expired login does; a supervisor
+# and only a new `claude /login` resets it. `claude auth status --json` prints
+# the real end as `loginExpiresAt` (Claude Code 2.1.328; the keychain item's own
+# dates move on every token refresh, not on a sign-in, so they say nothing). The
+# launchd check records it in the probe file (lib/max-auth-probe.sh,
+# login_expires_at) and the heads-up below prefers it. This clock is the
+# fallback for a host whose CLI prints no expiry, or whose probe reading is not
+# fresh: a day count from the last sign-in watchdog can infer, namely the close
+# of an auth outage it paged, in which the launchd check read signed out (an
+# expired login does; a supervisor
 # auth error while the login still reads signed in is something else) and the
 # keychain self-heal above did not run (a keychain eviction reads signed out
 # too, and the heal, not a sign-in, ends it). One JSON line, machine structure only:
@@ -1830,12 +1834,24 @@ fi
 # expired and could not be refreshed"), and a lapse stops every scheduled Claude
 # run until someone runs `claude /login` at the host. § Max auth outage pages
 # only once it has happened, which can be overnight or while the user is away
-# from the host. So from MAX_AUTH_RENEW_NOTE_DAYS (22) days after the last
-# sign-in on the clock (§ Max auth outage), this sends ONE note suggesting a
-# sign-in at a convenient moment, then nothing more until the clock moves: the
-# next lapse's recovery restarts it, and a sign-in done by hand with no outage
-# (invisible from here) is covered by the next note, which comes no sooner than
-# 22 days after this one.
+# from the host. So this sends ONE note suggesting a sign-in at a convenient
+# moment, in one of two ways.
+#
+# LIVE (preferred): the launchd probe reading is fresh, ok and carries the real
+# end of the sign-in (MAX_AUTH_PROBE_LOGIN_EXPIRES, from `claude auth status`
+# `loginExpiresAt`). The note goes out once the end is within
+# MAX_AUTH_RENEW_LEAD_DAYS (7) days, and once per window: a note already sent
+# inside the current window (note_ts at or after end minus the lead) is not
+# repeated. A sign-in done by hand moves the end weeks out, so it stops the
+# nudges at once and a false "it's due" cannot be sent (the alert this defends
+# against: a "your sign-in is due" note sent after a hand sign-in; see the
+# live-expiry cases in tests/watchdog-auth-probe.test.mjs).
+#
+# FALLBACK (no live end): MAX_AUTH_RENEW_NOTE_DAYS (22) days after the last
+# sign-in on the clock (§ Max auth outage), then nothing more until the clock
+# moves: the next lapse's recovery restarts it, and a sign-in done by hand with
+# no outage (invisible to a day count) is covered by the next note, which comes
+# no sooner than 22 days after this one.
 #
 # Channel: system, with --push. It is about Jori's own sign-in, so it is a
 # system row (agent/CLAUDE.md § System Channel), and it asks the user to
@@ -1885,7 +1901,7 @@ max_auth_relogin_bootstrap() {
 # max_auth_renewal_heads_up <now_epoch> — sends the note when it is due, at
 # most once per call. Never fails the tick.
 max_auth_renewal_heads_up() {
-  local now="${1:-}" f relogin note src anchor days hour host msg push
+  local now="${1:-}" f relogin note src anchor days hour host msg push exp lead live=0 expday left
   [[ "$now" =~ ^[0-9]+$ ]] || now=$(date +%s)
   f=$(_max_auth_relogin_file)
   [ -n "$f" ] || return 0
@@ -1894,17 +1910,37 @@ max_auth_renewal_heads_up() {
   note=$(_max_auth_relogin_num note_ts "$f")
   [[ "$relogin" =~ ^[0-9]+$ ]] || return 0
   [[ "$note" =~ ^[0-9]+$ ]] || note=0
-  anchor="$relogin"
-  [ "$note" -gt "$anchor" ] && anchor="$note"
-  days="${MAX_AUTH_RENEW_NOTE_DAYS:-22}"
-  [[ "$days" =~ ^[0-9]+$ ]] || days=22
-  [ $(( now - anchor )) -ge $(( days * 86400 )) ] || return 0
+  # The real end of the sign-in, when this tick's launchd reading (read once in
+  # § Max auth outage above; read again here would reset the globals that
+  # section left) is fresh, ok and carries one that is still ahead of us.
+  exp="${MAX_AUTH_PROBE_LOGIN_EXPIRES:-0}"
+  if [ "${MAX_AUTH_PROBE_STATE:-}" = "ok" ] && [[ "$exp" =~ ^[0-9]+$ ]] && [ "$exp" -gt "$now" ]; then
+    live=1
+  fi
+  if [ "$live" = 1 ]; then
+    lead="${MAX_AUTH_RENEW_LEAD_DAYS:-7}"
+    [[ "$lead" =~ ^[0-9]+$ ]] || lead=7
+    # Not yet inside the window, or a note already went out inside this one.
+    [ $(( exp - now )) -le $(( lead * 86400 )) ] || return 0
+    [ "$note" -lt $(( exp - lead * 86400 )) ] || return 0
+  else
+    anchor="$relogin"
+    [ "$note" -gt "$anchor" ] && anchor="$note"
+    days="${MAX_AUTH_RENEW_NOTE_DAYS:-22}"
+    [[ "$days" =~ ^[0-9]+$ ]] || days=22
+    [ $(( now - anchor )) -ge $(( days * 86400 )) ] || return 0
+  fi
   hour=$(TZ="${JORI_TZ:-UTC}" date -r "$now" '+%H' 2>/dev/null)
   hour="${hour#0}"
   [[ "$hour" =~ ^[0-9]+$ ]] || return 0
   { [ "$hour" -ge 9 ] && [ "$hour" -lt 21 ]; } || return 0
   host="${JORI_HOST_LABEL:-the host}"
-  if [ "$note" -lt "$relogin" ]; then
+  if [ "$live" = 1 ]; then
+    expday=$(TZ="${JORI_TZ:-UTC}" date -r "$exp" '+%A, %B %-d' 2>/dev/null)
+    left=$(( (exp - now) / 86400 ))
+    if [ "$left" -lt 1 ]; then left="less than a day"; elif [ "$left" -eq 1 ]; then left="about a day"; else left="about $left days"; fi
+    msg="The Claude sign-in on $host is set to run out on ${expday:-the date it reports} ($left from now). I read that date from the live sign-in, so a renewal you do by hand moves it and I won't repeat this note for the new date. When it runs out, every scheduled Claude job stops until someone signs in again; running \`claude /login\` on $host before then skips that."
+  elif [ "$note" -lt "$relogin" ]; then
     msg="As far as I can tell, the Claude sign-in on $host hasn't been renewed in $(( (now - relogin) / 86400 )) days. It tends to run out about four weeks after a sign-in, and when it does, every scheduled Claude job stops until someone signs in again. If you run \`claude /login\` on $host sometime in the next few days, the clock starts over and you skip that outage."
   else
     # A sign-in after the last note is invisible here, and if one happened it
@@ -2568,8 +2604,33 @@ if [ "$HOME_HOUR" -ge "$EA_GATE_HOUR" ]; then
     # success), and a heal by the same kind of actor fails the same way.
     # wiki-day-write is one fixed command with no language judgment in it
     # (Rule #0b), matching the cron trigger (trigger-episode-archive.sh).
+    #
+    # The once-per-24h heal is spent only when the daily_summaries row exists.
+    # wiki-day-write exits 0 with "no daily_summaries row" when there is nothing
+    # to archive, so a heal run before the row lands writes nothing yet uses up
+    # the day's single try. That is the usual order after a host outage: the
+    # watchdog's daily-summary backfill takes a quarter of an hour, the heal
+    # here ran in the first tick, and nothing re-armed it once the row arrived,
+    # so both 🔴 pages fired for a day the watchdog could have written itself.
+    # An empty `[]` answer means no row yet: wait, and leave the page to the
+    # daily-summary-missing detector above, which owns a missing row. An
+    # unreadable answer fails open to the old behaviour (heal, then page).
+    # The marker holds the date it was spent on, so a marker left by an earlier
+    # target (or the old empty file) never blocks a new day.
+    DS_ROW_FOR_EA=$(curl -s --max-time 8 \
+      -H "apikey: $SUPABASE_KEY" -H "Authorization: Bearer $SUPABASE_KEY" \
+      "$SUPABASE_URL/rest/v1/daily_summaries?date=eq.${EA_TARGET}&select=date,narrative&limit=1" 2>/dev/null)
+    EA_ROW_READY=1
+    [ "$(printf '%s' "$DS_ROW_FOR_EA" | tr -d '[:space:]')" = "[]" ] && EA_ROW_READY=0
+    # Only an answer that shows a row proves the heal can succeed; an unreadable
+    # one (network down right after a reboot, an error body) still tries, but
+    # does not spend the day's marker on the strength of a guess.
+    EA_ROW_CONFIRMED=0
+    case "$DS_ROW_FOR_EA" in *'"date"'*) EA_ROW_CONFIRMED=1 ;; esac
     SHOULD_HEAL=1
-    if [ -f "$EA_HEAL_MARKER" ]; then
+    if [ "$EA_ROW_READY" -ne 1 ]; then
+      SHOULD_HEAL=0
+    elif [ -f "$EA_HEAL_MARKER" ] && [ "$(cat "$EA_HEAL_MARKER" 2>/dev/null)" = "$EA_TARGET" ]; then
       HEAL_AGE=$(( $(date +%s) - $(stat -f%m "$EA_HEAL_MARKER") ))
       [ "$HEAL_AGE" -lt 86400 ] && SHOULD_HEAL=0
     fi
@@ -2579,15 +2640,25 @@ if [ "$HOME_HOUR" -ge "$EA_GATE_HOUR" ]; then
     if [ "$SHOULD_HEAL" -eq 1 ] && [ -f "$EA_DAY_WRITER" ]; then
       EA_HEAL_OUT=$(timeout 60 node "$EA_DAY_WRITER" "$EA_TARGET" 2>&1)
       EA_HEAL_RC=$?
-      touch "$EA_HEAL_MARKER"
+      if [ "$EA_ROW_CONFIRMED" -eq 1 ]; then
+        printf '%s\n' "$EA_TARGET" > "$EA_HEAL_MARKER"
+      elif [ ! -f "$EA_HEAL_MARKER" ]; then
+        # Unconfirmed lookup: start the 20-minute page clock, but leave the
+        # heal armed (an empty marker never matches the target) so the next
+        # tick tries again once the row can be seen.
+        : > "$EA_HEAL_MARKER"
+      fi
       log "Self-heal: ran wiki-day-write $EA_TARGET directly (rc=$EA_HEAL_RC): ${EA_HEAL_OUT:-(no output)}"
     fi
 
     # Page only after the heal has had ≥20 min to land the page and it's still
     # missing — avoids paging while a freshly-dispatched backfill is running.
+    # No page while the row itself is missing: the daily-summary detector pages
+    # that, and an episode-archive 🔴 for a day with nothing to archive is the
+    # same root cause twice.
     HEAL_AGE=999999
     [ -f "$EA_HEAL_MARKER" ] && HEAL_AGE=$(( $(date +%s) - $(stat -f%m "$EA_HEAL_MARKER") ))
-    if [ "$HEAL_AGE" -ge 1200 ] && incident_should_alert "episode-archive-missing" 86400 2 86400; then
+    if [ "$EA_ROW_READY" -eq 1 ] && [ "$HEAL_AGE" -ge 1200 ] && incident_should_alert "episode-archive-missing" 86400 2 86400; then
       notify "🔴 Episode-archive missing for $EA_TARGET — the ${EA_CRON_HOUR}:xx $(home_tz_label) cron didn't produce a day_${EA_TARGET} wiki page and a watchdog backfill dispatch didn't recover it. A day of episodic memory is at risk. Backfill manually: ~/Dev/jori/bin/wiki-day-write $EA_TARGET, or check the ops supervisor (:$JORI_PORT_OPS_HEALTH) health + watchdog.log."
     fi
 
@@ -2603,9 +2674,7 @@ if [ "$HOME_HOUR" -ge "$EA_GATE_HOUR" ]; then
     # one actually happened, and tracks it under its own incident key so a
     # genuine "row exists, archive is broken" case pages distinctly instead
     # of hiding inside the generic episode-archive-missing noise.
-    DS_ROW_FOR_EA=$(curl -s --max-time 8 \
-      -H "apikey: $SUPABASE_KEY" -H "Authorization: Bearer $SUPABASE_KEY" \
-      "$SUPABASE_URL/rest/v1/daily_summaries?date=eq.${EA_TARGET}&select=date,narrative&limit=1" 2>/dev/null)
+    # (DS_ROW_FOR_EA is the row lookup made above, before the heal.)
     if echo "$DS_ROW_FOR_EA" | grep -q '"narrative":"'; then
       ISSUES="$ISSUES daily-summary-orphan-row:$EA_TARGET"
       if [ "$HEAL_AGE" -ge 1200 ] && incident_should_alert "daily-summary-orphan-row" 86400 2 86400; then
@@ -2618,7 +2687,10 @@ if [ "$HOME_HOUR" -ge "$EA_GATE_HOUR" ]; then
     # Escalation: still missing 3h past the grace window (~90 ticks) means the
     # self-heal has demonstrably failed and this is not transient. Separate
     # incident key so it isn't swallowed by the 24h cooldown on the 🔴 above.
-    if [ "$ATTEMPT" -ge 90 ] && incident_should_alert "episode-archive-escalation" 86400 1 86400; then
+    # Not while the row itself is missing: no heal ran and the writer would be a
+    # no-op, so "automated backfill has failed" would be untrue; the
+    # daily-summary detector owns that case.
+    if [ "$EA_ROW_READY" -eq 1 ] && [ "$ATTEMPT" -ge 90 ] && incident_should_alert "episode-archive-escalation" 86400 1 86400; then
       # kernel-closure-ok: advice text in a page, not a call
       notify "🚨 ESCALATION: day_${EA_TARGET} wiki page STILL missing after 3h and $ATTEMPT watchdog checks. Automated backfill has failed — this needs hands. Run ~/Dev/jori/bin/wiki-day-write $EA_TARGET, and check whether the ops supervisor (:$JORI_PORT_OPS_HEALTH) is dropping dispatches at /compact boundaries."
     fi

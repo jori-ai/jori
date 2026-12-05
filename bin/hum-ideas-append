@@ -33,6 +33,13 @@
 //               the model's statement of what materially changed (replaces the
 //               old "why_now documents it" judgment, which code cannot check).
 //               Fail-open like Rule 1: embedder down → skipped and reported.
+//   Rule 13     the same idea claim-check DROPPED in the last 72 hours
+//               (data/hum-ideas-dropped.jsonl, written below on every final
+//               drop), by embedding similarity of the whole claim-checked text
+//               (≥0.92, its own bar: see DROPPED_THRESHOLD) — refused before
+//               claim-check runs, so a dropped idea is not regenerated and
+//               re-judged every ideation cycle. Same override as Rules 1/10/11.
+//               Fail-open.
 //   Step 6.5    claim-check per surviving idea: pass → write, rewrite/drop →
 //               refused with the correction, so the agent fixes and resubmits.
 //               Run this CLI from INSIDE the agent turn — claim-check's memory
@@ -49,7 +56,8 @@
 //   <ideas as JSONL or a JSON array on stdin> | hum-ideas-append [--dry-run] [--no-claim-check]
 // Stdout: {written:[id], rejected:[{id, rule, detail}], novelty_checked:bool[, venue_unchecked:[id]]}
 // Exit 0 always on a processed batch (rejections are data); 2 on unreadable input.
-// Env (tests): JORI_DATA_DIR, HUM_IDEAS_DUP_THRESHOLD, HUM_IDEAS_NO_EMBED=1, HUM_VENUE_HOOK_DIR.
+// Env (tests): JORI_DATA_DIR, HUM_IDEAS_DUP_THRESHOLD, HUM_IDEAS_NO_EMBED=1, HUM_VENUE_HOOK_DIR,
+// HUM_IDEAS_CLAIM_CHECK (a stand-in claim-check), HUM_IDEAS_DROPPED_HOURS, HUM_IDEAS_DROPPED_THRESHOLD.
 
 import fs from "node:fs";
 import os from "node:os";
@@ -72,6 +80,18 @@ const DIR = process.env.JORI_DATA_DIR || installTools("data");
 const RESERVOIR = path.join(DIR, "hum-ideas.jsonl");
 const DIGEST = path.join(DIR, "hum-ideas-digest.json");
 const RESOLVED = path.join(DIR, "hum-resolved-topics.jsonl");
+// Rule 13: ideas claim-check dropped, kept DROPPED_HOURS so the same idea is
+// not regenerated and re-judged every cycle. Its bar is its own, not Rule 11's:
+// Rule 11 compares subject lines, Rule 13 the whole claim-checked text (subject,
+// rationale, why-now), where a different follow-up on the same matter scores
+// about as high as Rule 11's 0.86 and a reworded repeat well above 0.92 (the
+// measurement is in system/changelog.md). The window is short on purpose: a
+// drop is about the situation that day, and three days covers the cycles that
+// re-judge it.
+const DROPPED = path.join(DIR, "hum-ideas-dropped.jsonl");
+const DROPPED_HOURS = Number(process.env.HUM_IDEAS_DROPPED_HOURS || 72);
+const DROPPED_THRESHOLD = Number(process.env.HUM_IDEAS_DROPPED_THRESHOLD || 0.92);
+const CLAIM_CHECK = process.env.HUM_IDEAS_CLAIM_CHECK || path.join(HERE, "claim-check");
 // Ideas paraphrase each other far more than pings restate each other, so this
 // sits below hum-ping's near-verbatim 0.93. Logged on every refusal so it can
 // be tuned from data.
@@ -315,6 +335,19 @@ async function main() {
     if (r10.available && r11.available) noveltyChecked = true;
   }
 
+  // Rule 13 corpus: ideas claim-check dropped in the last DROPPED_HOURS. Expired
+  // rows are pruned here (the ledger is this CLI's own).
+  const droppedAll = jsonl(DROPPED);
+  const droppedLive = droppedAll.filter((r) => Date.parse(r.until || "") > now);
+  if (!dry && droppedLive.length < droppedAll.length) {
+    try { fs.writeFileSync(DROPPED, droppedLive.map((r) => JSON.stringify(r)).join("\n") + (droppedLive.length ? "\n" : "")); } catch { /* best effort */ }
+  }
+  let droppedRows = [];
+  if (useEmbed && droppedLive.length) {
+    const r13 = await embedAll(droppedLive.map((r, i) => ({ id: r.idea_id || `dropped-${i}`, subject: r.subject, text: r.text, at: r.ts, reason: r.reason })));
+    droppedRows = r13.rows;
+  }
+
   const written = [], rejected = [];
   const accepted = [], venueUnchecked = [];
   let venueHook; // loaded on the first idea that names a place; null = none installed
@@ -356,6 +389,16 @@ async function main() {
         corpus.push({ id, subject: idea.subject, vec: v }); // in-batch dedup
       }
     }
+    // Rule 13 (see the header): the same idea the truth gate dropped recently.
+    let droppedVec = null;
+    if (droppedRows.length && !sd.supersedes_reason) {
+      droppedVec = await embed(claimCheckText(idea));
+      const r13 = droppedVec ? nearest(droppedVec, droppedRows) : { best: null, sim: 0 };
+      if (r13.best && r13.sim >= DROPPED_THRESHOLD) {
+        rejected.push({ id, rule: "rule-13-recently-dropped", detail: `cosine ${r13.sim.toFixed(3)} vs ${r13.best.id} ("${r13.best.subject}"), dropped by the truth gate ${String(r13.best.at || "").slice(0, 10)}: ${String(r13.best.reason || "").slice(0, 200)} — set supporting_data.supersedes_reason if it materially changed` });
+        continue;
+      }
+    }
     let venue;
     if (idea.venue) {
       if (venueHook === undefined) {
@@ -370,7 +413,7 @@ async function main() {
       }
     }
     if (!noClaim) {
-      const cc = spawnSync(path.join(HERE, "claim-check"), ["--json"], {
+      const cc = spawnSync(CLAIM_CHECK, ["--json"], {
         input: JSON.stringify({ text: claimCheckText(idea), subject: idea.subject, supporting_data: sd, lane: "ideas" }),
         encoding: "utf8", timeout: 120000,
       });
@@ -382,7 +425,20 @@ async function main() {
           rejected.push({ id, rule: "schema", detail: `"${loc.stated}" is not a place the travel timeline can resolve, so claim-check read it as contradicting ${loc.base} on ${loc.on}. Set supporting_data.location_claim.city (and any "you're in …" wording) to the metro the timeline names for that date — "${loc.base}" — since a country, a region or a day-trip town is anchored at the base, then resubmit. If the idea only works somewhere the user will not be, leave it out instead.` });
           continue;
         }
-        rejected.push({ id, rule: "claim-check-drop", detail: (verdict.reasons || []).join("; ") }); continue;
+        const reason = (verdict.reasons || []).join("; ");
+        rejected.push({ id, rule: "claim-check-drop", detail: reason });
+        // Rule 13's ledger: remember the drop so the same idea is refused, not
+        // re-judged, for DROPPED_HOURS (also later in this batch).
+        const text = claimCheckText(idea);
+        const until = new Date(now + DROPPED_HOURS * 3600e3).toISOString();
+        if (!dry) {
+          try { fs.appendFileSync(DROPPED, JSON.stringify({ ts: new Date().toISOString(), idea_id: id, subject: idea.subject, text, reason: reason.slice(0, 300), until }) + "\n"); } catch { /* best effort */ }
+        }
+        if (useEmbed) {
+          const vec = droppedVec || await embed(text);
+          if (vec) droppedRows.push({ id, subject: idea.subject, text, at: new Date().toISOString(), reason, vec });
+        }
+        continue;
       }
       if (verdict && verdict.verdict === "rewrite") {
         rejected.push({ id, rule: "claim-check-rewrite", detail: verdict.correction || (verdict.reasons || []).join("; "), corrected_text: verdict.corrected_text || null });

@@ -470,3 +470,55 @@ test("JORI_WALK_CLIP_TO_STOP=0 brings back the whole walk", () => {
     assert.equal(w.start_ms, edgeAt(0));
   } finally { delete process.env.JORI_WALK_CLIP_TO_STOP; }
 });
+
+// A walk block's distance is the path's routed metres inside its own window, so a spine leg
+// inside that window is the block's ground. A walk from the house with a turnaround the phone
+// briefly rested at has a pass-through dwell inside the block; the way home from that dwell
+// printed again as the walk between the block and the stay after it, and the header summed
+// both ("Walk · 0.3 mi" then "Walked 0.3 miles", "at least 0.6 miles walked").
+const blkBase = stop("base", "Home", "08:00", "17:34");
+const blkWalk = { ...stop("w", "Walk", "17:36", "17:54"), place: { name: "Walk", source: "excursion" },
+                  excursion: { routed_m: 458, mode: "walking", geometry: "matched", home_loop: true } };
+const blkAfter = stop("after", "Home", "17:55", "22:54");
+const blkSpine = (extra = []) => [
+  hopDwell("d0", "Home", 40.0, "08:00", "17:37"),
+  ...extra,
+  hopDwell("d1", "Turnaround", 40.0, "17:38", "17:43"),
+  hopLeg("l0", "17:43", "17:49", 458),
+  hopDwell("d2", "Home", 40.0, "17:49", "22:54"),
+];
+const blkDay = (spine, walk = blkWalk) => ({ date: "2026-09-06", stops: [blkBase, walk, blkAfter], routes: [], map_url: "https://example.test/map.png",
+  path: { stats: {}, segments: [], spine } });
+
+test("a leg inside a walk block is the block's: the line after it does not walk it again", () => {
+  const { printedWalkMeters } = _internal;
+  const d = blkDay(blkSpine());
+  assert.doesNotMatch(hopText(movementHtml(d, blkWalk, blkAfter)), /Walked/);
+  assert.equal(Math.round(printedWalkMeters(d, d.stops)), 458);
+  assert.match(buildSkeleton(d), /0\.3 miles walked/);
+  assert.doesNotMatch(buildSkeleton(d), /0\.6 miles walked/);
+});
+
+test("JORI_WALK_BLOCK_LEGS=0 gives the old lines", () => {
+  process.env.JORI_WALK_BLOCK_LEGS = "0";
+  try {
+    const d = blkDay(blkSpine());
+    assert.match(hopText(movementHtml(d, blkWalk, blkAfter)), /Walked 0\.3 miles along Main Street/);
+    assert.equal(Math.round(_internal.printedWalkMeters(d, d.stops)), 916);
+  } finally { delete process.env.JORI_WALK_BLOCK_LEGS; }
+});
+
+test("a leg outside the block's window is still walked ground", () => {
+  const before = hopLeg("lx", "17:30", "17:35", 300);
+  const d = blkDay(blkSpine([before]));
+  // the walk to the block's start, before its window opens, keeps its line
+  assert.match(hopText(movementHtml(d, blkBase, blkWalk)), /Walked 0\.2 miles along Main Street/);
+  assert.equal(Math.round(_internal.printedWalkMeters(d, d.stops)), 458 + 300);
+});
+
+test("a block that prints no distance of its own leaves its legs where they were", () => {
+  const bare = { ...blkWalk, excursion: { mode: "walking", home_loop: true } };
+  const d = blkDay(blkSpine(), bare);
+  assert.match(hopText(movementHtml(d, bare, blkAfter)), /Walked 0\.3 miles along Main Street/);
+  assert.equal(Math.round(_internal.printedWalkMeters(d, d.stops)), 458);
+});

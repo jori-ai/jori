@@ -30,6 +30,8 @@ import runpy
 import sys
 from datetime import datetime, timedelta, timezone
 
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "lib"))
+
 # Tunables for the ask gate.
 HIGH_CONFIDENCE_SKIP = 0.90       # ≥ this and we don't ask, regardless of photos
 PHOTO_CONF_BUMP = 0.04            # each in-window photo bumps confidence
@@ -217,6 +219,35 @@ def main(argv=None) -> int:
 
     needs_confirm = skip_reason is None
 
+    # The user's own places within a footprint's reach, and OSM places by
+    # their own size (lib/stop_candidates.py — the same list stop-identify
+    # asks from). When the ladder could not name the stop, his own place leads
+    # the question with its history, and the resolver's model is handed that
+    # history to judge "the same place again". Never names the stop here.
+    known_places, extra, known_ambiguous = [], [], False
+    if needs_confirm:
+        known_places, extra, known_ambiguous = _unified(centroid[0], centroid[1])
+    primary_c = _candidate(primary, mod)
+    alt_c = [_candidate(a, mod) for a in alts]
+    # One place once: an original (Google/OSM) candidate with a known place's
+    # name IS that place. Keep it, with its own source (the resolver's memory
+    # tier needs an independent candidate), and give it the history.
+    rest = [primary_c] + alt_c
+    lead = []
+    for kc in (_known_candidate(k) for k in known_places[:2]):
+        twin = next((c for c in rest if _fold(c["name"]) == _fold(kc["name"])), None)
+        if twin is not None:
+            rest.remove(twin)
+            lead.append({**twin, "history": kc["history"], "sublabel": kc["sublabel"]})
+        else:
+            lead.append(kc)
+    have = {_fold(c["name"]) for c in lead + rest}
+    extra = [c for c in extra if _fold(c["name"]) not in have]
+    if lead:
+        primary_c, alt_c = lead[0], lead[1:] + rest + extra
+    else:
+        alt_c = alt_c + extra
+
     return _emit({
         "is_stop": True,
         "inferred": inferred,
@@ -227,8 +258,12 @@ def main(argv=None) -> int:
         "silence_min": round(silence_min, 1),
         "first_sample_ts": mod["ms_to_iso"](cluster[0].ts_ms),
         "last_sample_ts": mod["ms_to_iso"](cluster[-1].ts_ms),
-        "primary": _candidate(primary, mod),
-        "alternatives": [_candidate(a, mod) for a in alts],
+        "primary": primary_c,
+        "alternatives": alt_c,
+        "known_places": known_places,
+        # Two different places of the user's own at this stop: never picked
+        # between in code (the resolver's memory tier stands down).
+        "known_ambiguous": known_ambiguous,
         "photo_count": photo_count,
         "needs_confirm": needs_confirm,
         "skip_reason": skip_reason,
@@ -248,6 +283,57 @@ def _candidate(c, mod):
     if c.primary_type:
         out["primary_type"] = c.primary_type
     return out
+
+def _fold(name):
+    import stop_candidates
+    return stop_candidates.fold_name(name)
+
+
+def _known_candidate(k):
+    import stop_candidates
+    return {"name": k["name"], "address": None, "source": "confirmed_history",
+            "confidence": 0.0, "distance_m": k["distance_m"],
+            "primary_type": (k.get("osm_place") or {}).get("kind"),
+            "history": {"times": k["times"], "last_date": k["last_date"], "distance_m": k["distance_m"]},
+            "sublabel": stop_candidates.history_label(k)}
+
+
+UNIFIED_TIMEOUT_S = 8.0  # Overpass can be slow; a live ask never waits on it
+
+
+def _unified(lat, lon):
+    """(known places, extra OSM candidates, ambiguous) from
+    lib/stop_candidates.py, or ([], [], False) when it cannot run in
+    UNIFIED_TIMEOUT_S. No Google call: resolve_place already made one."""
+    import threading
+    box = []
+    t = threading.Thread(target=lambda: box.append(_unified_inner(lat, lon)), daemon=True)
+    t.start()
+    t.join(UNIFIED_TIMEOUT_S)
+    if not box:
+        print("[location-current-stop] unified candidates timed out", file=sys.stderr)
+        return [], [], False
+    return box[0]
+
+
+def _unified_inner(lat, lon):
+    try:
+        import osm_places
+        import stop_candidates
+        try:
+            osm = osm_places.nearby(lat, lon, radius=int(stop_candidates.FOOTPRINT_RADIUS_M + 30))
+        except Exception:
+            osm = []
+        r = stop_candidates.stop_candidates(lat, lon, google=[], osm=osm,
+                                            entries=stop_candidates.load_confirmed())
+        extra = [{"name": c["name"], "address": None, "source": "osm_overpass",
+                  "confidence": 0.5, "distance_m": c["distance_m"], "primary_type": c.get("primary_type") or None}
+                 for c in r["candidates"] if c.get("source") == "osm"]
+        return r["known"], extra, bool(r["ambiguous"])
+    except Exception as e:
+        print(f"[location-current-stop] unified candidates failed: {e}", file=sys.stderr)
+        return [], [], False
+
 
 def _emit(payload) -> int:
     print(json.dumps(payload, indent=2))
