@@ -535,6 +535,12 @@ test("look_further: bounded, junk dropped, calendar windows clamped, null when n
   ]);
 });
 
+test("look_further.people: up to 3 distinct names; alone it is enough to look", () => {
+  const lf = normalizeLookFurther({ people: ["Acme Bank", "acme bank", "Al", "Dana", "Case 12-345", "Fourth"] });
+  assert.deepEqual(lf.people, ["Acme Bank", "Dana", "Case 12-345"]);
+  assert.deepEqual(lf.mail, []);
+});
+
 test("a Gmail thread is trimmed to its record: no quoted mail or link lines; first and newest messages kept", () => {
   const msg = (n, body) => `=== Message ${n}/6: id${n} ===\nFrom: x@example.com\nSubject: s\n\n${body}`;
   const raw = ["Thread contains 6 message(s)", "",
