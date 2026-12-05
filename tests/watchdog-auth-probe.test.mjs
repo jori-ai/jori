@@ -95,9 +95,10 @@ const env = (sb, extra = {}) => ({
 const now = () => Math.floor(Date.now() / 1000);
 const isoZ = (epoch) => new Date(epoch * 1000).toISOString().replace(/\.\d+Z$/, ".000Z");
 
-function writeProbe(sb, { ts, ok, failSince = 0 }) {
+function writeProbe(sb, { ts, ok, failSince = 0, exp }) {
+  const expKey = exp === undefined ? "" : `,"login_expires_at":${exp}`;
   fs.writeFileSync(sb.probeFile,
-    `{"ts":${ts},"ok":${ok},"fail_since":${failSince},"summary":"loggedIn=${ok} authMethod=none","source":"live-day"}\n`);
+    `{"ts":${ts},"ok":${ok},"fail_since":${failSince},"summary":"loggedIn=${ok} authMethod=none","source":"live-day"${expKey}}\n`);
 }
 
 // One watchdog tick of the auth section. Returns what it logged and paged.
@@ -650,6 +651,143 @@ test("heads-up: a send that fails is not recorded, so the next tick tries again"
     assert.deepEqual(renewTick(sb, { sendFail: true }).pages, []);
     assert.equal(readClock(sb).note_ts, 0);
     assert.equal(renewTick(sb).pages.length, 1);
+  } finally { sb.cleanup(); }
+});
+
+// ---- the live expiry (cluster sic-20261205-signin-nudge-day-count) ---------
+//
+// THE ALERT THIS DEFENDS: "It's been 22 days since my last nudge about the
+// Claude sign-in ... it's about due again now" reached someone who had signed
+// in by hand the day before. The heads-up counted days because it believed
+// `claude auth status --json` prints no expiry; Claude Code 2.1.328 prints
+// `loginExpiresAt`. max_auth_check now reads it,
+// the launchd probe records it (login_expires_at), and the heads-up nudges from
+// the real end, so a hand sign-in moves the date at once instead of going unseen.
+
+const GUARD = path.join(SCRIPTS, "lib/max-auth-guard.sh");
+const EXP_ISO = "2026-12-11T23:26:25.778Z";
+const EXP_EPOCH = 1797031585;
+const okStatus = (extra = {}) => JSON.stringify({ loggedIn: true, authMethod: "claude.ai", apiProvider: "firstParty", subscriptionType: "max", ...extra }, null, 2);
+
+// Runs max_auth_check once per status, in one shell, and returns "rc=<n> exp=<epoch>" per check.
+function guardExpiry(...statuses) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wd-exp-"));
+  try {
+    const calls = statuses.map((s, i) => {
+      const f = path.join(dir, `claude${i}`);
+      fs.writeFileSync(f, `#!/bin/bash\ncat <<'S'\n${s}\nS\n`);
+      fs.chmodSync(f, 0o755);
+      return `max_auth_check ${JSON.stringify(f)} && rc=0 || rc=$?; echo "rc=$rc exp=$MAX_AUTH_LOGIN_EXPIRES"`;
+    });
+    const out = execFileSync("bash", ["-c", `set -eu; source ${JSON.stringify(GUARD)}; ${calls.join("; ")}`], { encoding: "utf8" });
+    return out.trim().split("\n");
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+}
+
+test("guard: the CLI's loginExpiresAt becomes MAX_AUTH_LOGIN_EXPIRES, and the verdict is unchanged", () => {
+  assert.deepEqual(guardExpiry(okStatus({ loginExpiresAt: EXP_ISO })), [`rc=0 exp=${EXP_EPOCH}`]);
+});
+
+test("guard: no field or a garbled one reads 0, and a failed check never keeps the last good value", () => {
+  assert.deepEqual(guardExpiry(okStatus(), okStatus({ loginExpiresAt: "soon" })), ["rc=0 exp=0", "rc=0 exp=0"]);
+  assert.deepEqual(
+    guardExpiry(okStatus({ loginExpiresAt: EXP_ISO }), JSON.stringify({ loggedIn: false, authMethod: "none" })),
+    [`rc=0 exp=${EXP_EPOCH}`, "rc=1 exp=0"]);
+});
+
+test("live-day runs max_auth_check in its own shell before it records, so the expiry reaches the record", () => {
+  const src = fs.readFileSync(LIVE_DAY_PATH, "utf8");
+  assert.match(src, /^\s*if max_auth_check /m, "a $(...) call would lose MAX_AUTH_LOGIN_EXPIRES");
+  assert.ok(src.indexOf("max_auth_check") < src.indexOf("max_auth_probe_record"));
+});
+
+test("probe: record writes the expiry only for a passing check; read returns it only for a fresh ok reading", () => {
+  const sb = makeSandbox();
+  try {
+    const rec = (ok, exp) => execFileSync("bash", ["-c",
+      `source ${JSON.stringify(PROBE_LIB)}; MAX_AUTH_LOGIN_EXPIRES=${exp}; max_auth_probe_record ${ok} "loggedIn=true" live-day`],
+      { encoding: "utf8", env: env(sb) });
+    const readExp = (at) => execFileSync("bash", ["-c",
+      `source ${JSON.stringify(PROBE_LIB)}; max_auth_probe_read ${at} 1200; printf '%s|%s' "$MAX_AUTH_PROBE_STATE" "$MAX_AUTH_PROBE_LOGIN_EXPIRES"`],
+      { encoding: "utf8", env: env(sb) });
+    rec(1, EXP_EPOCH);
+    assert.equal(JSON.parse(fs.readFileSync(sb.probeFile, "utf8")).login_expires_at, EXP_EPOCH);
+    assert.equal(readExp(now()), `ok|${EXP_EPOCH}`);
+    assert.equal(readExp(now() + 3000), "stale|0", "an old reading is no evidence");
+    rec(0, EXP_EPOCH);
+    assert.equal(JSON.parse(fs.readFileSync(sb.probeFile, "utf8")).login_expires_at, 0, "a failing check writes none");
+    assert.equal(readExp(now()), "fail|0");
+    writeProbe(sb, { ts: now() - 30, ok: true });
+    assert.equal(readExp(now()), "ok|0", "a record with no such key reads 0");
+  } finally { sb.cleanup(); }
+});
+
+const LIVE_NOTE = /^The Claude sign-in on the server is set to run out on [A-Z][a-z]+, [A-Z][a-z]+ \d+ \(about 6 days from now\)\./;
+
+test("live heads-up: a sign-in done by hand stops the nudges the day count would have sent", () => {
+  const sb = makeSandbox();
+  try {
+    const note = now() - 30 * DAY;
+    writeClock(sb, { relogin: now() - 60 * DAY, note });
+    writeProbe(sb, { ts: now() - 60, ok: true, exp: now() + 25 * DAY });
+    assert.deepEqual(renewTick(sb).pages, [], "25 days of sign-in left: nothing to say, whatever the clock counts");
+    assert.equal(readClock(sb).note_ts, note);
+  } finally { sb.cleanup(); }
+});
+
+test("live heads-up: inside 7 days of the real end it names the date, once, in the daytime", () => {
+  const sb = makeSandbox();
+  try {
+    const relogin = now() - 60 * DAY;
+    writeClock(sb, { relogin });
+    writeProbe(sb, { ts: now() - 60, ok: true, exp: now() + 6 * DAY + 3600 });
+    assert.deepEqual(renewTick(sb, { hour: 22 }).pages, [], "never at night");
+    const first = renewTick(sb);
+    assert.equal(first.pages.length, 1);
+    assert.match(first.pages[0], LIVE_NOTE);
+    assert.match(first.pages[0], /`claude \/login` on the server/);
+    assert.match(first.pages[0], /a renewal you do by hand moves it/);
+    assert.match(first.pages[0], /every scheduled Claude job stops/);
+    assert.doesNotMatch(first.pages[0], /^(🔴|🚨)/);
+    assert.ok(first.args[0].startsWith(`--skip-precheck --intent max-auth-renewal --channel system --push --push-body ${BANNER} `), first.args[0]);
+    const c = readClock(sb);
+    assert.equal(c.relogin_ts, relogin, "the clock's sign-in time is kept");
+    assert.ok(Math.abs(c.note_ts - now()) <= 5);
+    for (let i = 0; i < 3; i++) assert.deepEqual(renewTick(sb).pages, [], "one note per window, not one per tick");
+  } finally { sb.cleanup(); }
+});
+
+test("live heads-up: a note inside this window is not repeated, one from before it does not count, a new end gets its own window", () => {
+  const sb = makeSandbox();
+  try {
+    const exp = now() + 6 * DAY + 3600; // the 7-day window opened about a day ago
+    writeProbe(sb, { ts: now() - 60, ok: true, exp });
+    writeClock(sb, { relogin: now() - 60 * DAY, note: now() - 12 * 3600 });
+    assert.deepEqual(renewTick(sb).pages, [], "a note 12 hours ago was inside the window");
+    writeClock(sb, { relogin: now() - 60 * DAY, note: now() - 3 * DAY });
+    assert.equal(renewTick(sb).pages.length, 1, "a day-count note from before the window opened does not use it up");
+    writeProbe(sb, { ts: now() - 60, ok: true, exp: now() + 28 * DAY });
+    assert.deepEqual(renewTick(sb).pages, [], "a hand sign-in moved the end weeks out");
+    writeClock(sb, { relogin: now() - 60 * DAY, note: now() - 22 * DAY });
+    writeProbe(sb, { ts: now() - 60, ok: true, exp: now() + 6 * DAY + 3600 });
+    assert.equal(renewTick(sb).pages.length, 1, "the next end's window nudges again");
+  } finally { sb.cleanup(); }
+});
+
+test("live heads-up: with no live end (stale reading, no key, an end already past) it falls back to the day count", () => {
+  const sb = makeSandbox();
+  try {
+    for (const probe of [
+      { ts: now() - 1300, ok: true, exp: now() + 25 * DAY },
+      { ts: now() - 60, ok: true },
+      { ts: now() - 60, ok: true, exp: now() - 3600 },
+    ]) {
+      writeClock(sb, { relogin: now() - 23 * DAY });
+      writeProbe(sb, probe);
+      const t = renewTick(sb);
+      assert.equal(t.pages.length, 1, JSON.stringify(probe));
+      assert.match(t.pages[0], RENEW_NOTE);
+    }
   } finally { sb.cleanup(); }
 });
 

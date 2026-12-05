@@ -21,9 +21,17 @@
 #
 # File, one JSON line (machine structure only):
 #   {"ts":<epoch>,"ok":true|false,"fail_since":<epoch, 0 when ok>,
-#    "summary":"<max_auth_check's MAX_AUTH_SUMMARY>","source":"live-day"}
+#    "summary":"<max_auth_check's MAX_AUTH_SUMMARY>","source":"live-day",
+#    "login_expires_at":<epoch, 0 when unknown>}
 # fail_since is the first failing check of the current run of failures, so
 # the reader can wait for a second failing check before paging.
+# login_expires_at is when this sign-in ends, read from the CLI's own
+# `loginExpiresAt` by max_auth_check (lib/max-auth-guard.sh, MAX_AUTH_LOGIN_EXPIRES,
+# taken from the check that ran just before this record, in the same shell).
+# Written only on a passing check; a failing check, or a record made with no
+# check before it, writes 0, so an old value is never carried forward. It is
+# what watchdog.sh's renewal heads-up reads, so a sign-in done by hand moves the
+# date at once instead of staying invisible.
 
 MAX_AUTH_PROBE_FILE="${MAX_AUTH_PROBE_FILE:-$HOME/Dev/jori/data/max-auth-probe.json}"
 
@@ -39,10 +47,13 @@ _max_auth_probe_num() {   # <key> <file>: an integer field, or nothing
 # max_auth_probe_record <ok: 1|0> <summary> [source]
 # Never fails the caller: the record is advisory, the refresh is the job.
 max_auth_probe_record() {
-  local ok="${1:-0}" summary="${2:-}" src="${3:-live-day}" now since prev_ts prev_since tmp okj
+  local ok="${1:-0}" summary="${2:-}" src="${3:-live-day}" now since prev_ts prev_since tmp okj exp
   now=$(date +%s)
   since=0
   okj=true
+  exp="${MAX_AUTH_LOGIN_EXPIRES:-0}"
+  [[ "$exp" =~ ^[0-9]+$ ]] || exp=0
+  [ "$ok" = "1" ] || exp=0
   if [ "$ok" != "1" ]; then
     okj=false
     since="$now"
@@ -58,8 +69,8 @@ max_auth_probe_record() {
   fi
   summary=$(printf '%s' "$summary" | tr -d '"\\' | tr '\n\r\t' '   ' | cut -c1-200)
   tmp="$MAX_AUTH_PROBE_FILE.tmp.$$"
-  if printf '{"ts":%s,"ok":%s,"fail_since":%s,"summary":"%s","source":"%s"}\n' \
-       "$now" "$okj" "$since" "$summary" "$src" 2>/dev/null > "$tmp"; then
+  if printf '{"ts":%s,"ok":%s,"fail_since":%s,"summary":"%s","source":"%s","login_expires_at":%s}\n' \
+       "$now" "$okj" "$since" "$summary" "$src" "$exp" 2>/dev/null > "$tmp"; then
     mv -f "$tmp" "$MAX_AUTH_PROBE_FILE" 2>/dev/null || rm -f "$tmp" 2>/dev/null
   else
     rm -f "$tmp" 2>/dev/null
@@ -74,15 +85,18 @@ max_auth_probe_record() {
 #   MAX_AUTH_PROBE_SINCE     epoch of the first failing check (0 unless fail)
 #   MAX_AUTH_PROBE_SUMMARY   what `auth status` said
 #   MAX_AUTH_PROBE_TS        epoch the reading was taken (0 unless ok/fail)
+#   MAX_AUTH_PROBE_LOGIN_EXPIRES  epoch the sign-in ends, from the last passing
+#                            check; 0 unless the reading is fresh and ok and carries one
 # stale = older than max_age, from the future, or unreadable. A stale or absent
 # record is no evidence either way, and the caller must treat it that way.
 max_auth_probe_read() {
-  local now="${1:-$(date +%s)}" max_age="${2:-1200}" ts since
+  local now="${1:-$(date +%s)}" max_age="${2:-1200}" ts since exp
   MAX_AUTH_PROBE_STATE=absent
   MAX_AUTH_PROBE_FAIL_SEC=0
   MAX_AUTH_PROBE_SINCE=0
   MAX_AUTH_PROBE_SUMMARY=""
   MAX_AUTH_PROBE_TS=0
+  MAX_AUTH_PROBE_LOGIN_EXPIRES=0
   [ -f "$MAX_AUTH_PROBE_FILE" ] || return 0
   MAX_AUTH_PROBE_STATE=stale
   ts=$(_max_auth_probe_num ts "$MAX_AUTH_PROBE_FILE")
@@ -93,6 +107,8 @@ max_auth_probe_read() {
   MAX_AUTH_PROBE_SUMMARY=$(grep -oE '"summary":"[^"]*"' "$MAX_AUTH_PROBE_FILE" 2>/dev/null | head -n1 | sed -E 's/^"summary":"//; s/"$//')
   if grep -q '"ok":true' "$MAX_AUTH_PROBE_FILE" 2>/dev/null; then
     MAX_AUTH_PROBE_STATE=ok
+    exp=$(_max_auth_probe_num login_expires_at "$MAX_AUTH_PROBE_FILE")
+    [[ "$exp" =~ ^[0-9]+$ ]] && MAX_AUTH_PROBE_LOGIN_EXPIRES="$exp"
   elif grep -q '"ok":false' "$MAX_AUTH_PROBE_FILE" 2>/dev/null; then
     MAX_AUTH_PROBE_STATE=fail
     since=$(_max_auth_probe_num fail_since "$MAX_AUTH_PROBE_FILE")
