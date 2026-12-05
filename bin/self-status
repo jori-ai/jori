@@ -12,9 +12,12 @@
 //
 // Usage:
 //   self-status [--json] [--section dispatches,purchases,…] [--match <text>]
+//               [--owner me|jori|others|<name>] [--due overdue|today|week]
 //               [--deep] [--local] [--done N]
 //     --section  only these sections (dispatches forks purchases builds jobs
-//                cron questions approvals roles watches said doctor)
+//                cron questions approvals roles watches plugins said doctor)
+//     --owner    only items owned by the user (me), Jori, others, or a person
+//     --due      only dated items due by then (overdue included)
 //     --match    keep items whose id/what/state/detail contains this text
 //                (plain, case-insensitive substring; e.g. a queue id or a site);
 //                "said" then lists the last 7 days of Jori's messages containing it
@@ -31,7 +34,7 @@ const flag = (n) => { const i = argv.indexOf(`--${n}`); return i >= 0 ? argv[i +
 const has = (n) => argv.includes(`--${n}`);
 
 if (has("help") || has("h")) {
-  console.log("usage: self-status [--json] [--section a,b] [--match <text>] [--deep] [--local] [--done N]");
+  console.log("usage: self-status [--json] [--section a,b] [--match <text>] [--owner me|jori|others|<name>] [--due overdue|today|week] [--deep] [--local] [--done N]");
   console.log(`sections: ${SECTIONS.join(" ")}`);
   process.exit(0);
 }
@@ -40,7 +43,9 @@ const sections = (flag("section") || "").split(",").map((s) => s.trim()).filter(
 const bad = sections.filter((s) => !SECTIONS.includes(s));
 if (bad.length) { console.error(`self-status: unknown section(s): ${bad.join(", ")} (known: ${SECTIONS.join(" ")})`); process.exit(64); }
 
-const snap = await collect({ sections, deep: has("deep") || sections.includes("doctor"), match: flag("match"), remote: !has("local") });
+const due = flag("due");
+if (due && !["overdue", "today", "week"].includes(due)) { console.error("self-status: --due must be overdue, today or week"); process.exit(64); }
+const snap = await collect({ sections, deep: has("deep") || sections.includes("doctor"), match: flag("match"), owner: flag("owner"), due, remote: !has("local") });
 if (has("json")) {
   console.log(JSON.stringify(snap, null, 2));
 } else {

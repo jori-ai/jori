@@ -1,0 +1,57 @@
+#!/usr/bin/env node
+// agenda — one list of what is owed, by whom: what Jori owes the user (its
+// promises, plan steps and project work), what the user owes (open questions,
+// approvals, their own dated tasks are on their Google Tasks list), and what
+// others owe the user (`waiting` items). Read-only. The data is self-status's
+// (lib/self-status.mjs): the task ledger arrives through the projects plugin's
+// collector, so with that plugin off this shows questions and approvals only.
+//
+// Usage: agenda [--owner me|jori|others|all|<name>] [--due overdue|today|week] [--json]
+//   `jori agenda …` runs this.
+
+import { createRequire } from "node:module";
+import { collect, fmtAge } from "../lib/self-status.mjs";
+
+const require = createRequire(import.meta.url);
+const argv = process.argv.slice(2);
+const flag = (n) => { const i = argv.indexOf(`--${n}`); return i >= 0 ? argv[i + 1] : null; };
+const has = (n) => argv.includes(`--${n}`);
+
+if (has("help") || has("h")) {
+  console.log("usage: agenda [--owner me|jori|others|all|<name>] [--due overdue|today|week] [--json]");
+  process.exit(0);
+}
+const due = flag("due");
+if (due && !["overdue", "today", "week"].includes(due)) { console.error("agenda: --due must be overdue, today or week"); process.exit(64); }
+const owner = flag("owner") || "all";
+
+const snap = await collect({ sections: ["plugins", "questions", "approvals"], owner, due, remote: !has("local") });
+if (has("json")) { console.log(JSON.stringify(snap, null, 2)); process.exit(0); }
+
+let tz;
+try { tz = require("../lib/instance.cjs").instanceValue("tz") || undefined; } catch {}
+const groups = [
+  ["Jori owes you", (i) => (i.owner || "jori") === "jori"],
+  ["Waiting on you", (i) => i.owner === "user"],
+  ["Waiting on others", (i) => i.owner && i.owner !== "user" && i.owner !== "jori"],
+];
+const order = (i) => (i.due || "9999") + (i.what || "");
+const when = new Date(snap.as_of).toLocaleString("en-US", { timeZone: tz, month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+const lines = [`Agenda, as of ${when}`];
+for (const [title, test] of groups) {
+  const its = snap.items.filter(test).sort((a, b) => order(a).localeCompare(order(b)));
+  if (!its.length) continue;
+  lines.push("", `${title} (${its.length})`);
+  for (const i of its) {
+    const late = i.bucket === "stuck" ? "OVERDUE " : "";
+    const who = i.owner && !["user", "jori"].includes(i.owner) ? `${i.owner}: ` : "";
+    lines.push(`- ${late}${who}${i.what}${i.due ? `, due ${i.due}` : `, ${fmtAge(i.age_s)} old`}${i.id ? ` (${i.id})` : ""}`);
+  }
+}
+if (snap.tasks) lines.push("", `Task ledger: ${snap.tasks.open} open, ${snap.tasks.overdue} overdue; the user's own tasks are on their task list.`);
+if (snap.unknown.length) {
+  lines.push("", "Could not read (so unknown, not empty):");
+  for (const u of snap.unknown) lines.push(`- ${u.section}: ${u.why}`);
+}
+if (lines.length === 1) lines.push("", "Nothing owed either way.");
+console.log(lines.join("\n"));

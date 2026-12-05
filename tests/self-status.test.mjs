@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { collect, render, parseDispatchLog, cronFailures, codeReloadHolds, purchaseQueueItems, purchaseApprovalItems, saidEntries } from "../lib/self-status.mjs";
+import { collect, render, watchList, ownerMatches, dueMatches, parseDispatchLog, cronFailures, codeReloadHolds, purchaseQueueItems, purchaseApprovalItems, saidEntries } from "../lib/self-status.mjs";
 
 const NOW = Date.parse("2026-03-10T15:00:00Z");
 const iso = (minAgo) => new Date(NOW - minAgo * 60e3).toISOString();
@@ -65,6 +65,7 @@ async function snap(extra = {}) {
       : q.startsWith("action_approvals") ? [] : [{ id: "si1", summary: "Better card step", status: "pending", created_at: iso(30) }],
     openQuestions: async () => [{ id: "q1", question: "Which hotel do you prefer?", asks: 2, first_asked_at: iso(600) }],
     watchCounts: async () => ({ active: 3, paused: 1 }),
+    pluginCollectors: async () => [],
     procAlive: () => true,
     ...extra,
   });
@@ -237,4 +238,56 @@ test("parsers", () => {
   assert.deepEqual(d.map((x) => [x.id, x.status, x.ms, x.turns]), [["abc123", "done", 5000, 2]]);
   assert.deepEqual(cronFailures('{"label":"a","end":"' + iso(1) + '","exit":0,"signal":"SIGTERM"}\n', NOW).map((f) => f.label), ["a"]);
   assert.deepEqual(codeReloadHolds("garbage\n", NOW), []);
+});
+
+test("plugins: a declared collector's items join the snapshot; a failing one is unknown, not empty", async () => {
+  const good = { name: "projects", module: { collect: async ({ now }) => ({
+    items: [
+      { section: "tasks", bucket: "stuck", id: "pt-1", what: "Insurer payout", state: "waiting, overdue, due 2026-03-09", at: iso(600), age_s: 36000, owner: "Acme Insurance", due: "2026-03-09", detail: {} },
+      { section: "tasks", bucket: "queued", id: "pt-2", what: "Draft the comparison", state: "promise, due 2026-03-12", at: iso(60), age_s: 3600, owner: "jori", due: "2026-03-12", detail: {} },
+    ],
+    unknown: [], extra: { tasks: { open: 5, user: 3, jori: 1, other: 1, overdue: 1 } },
+  }) } };
+  const bad = { name: "broken", module: { collect: async () => { throw new Error("boom"); } } };
+  const s = await snap({ sections: ["plugins"], pluginCollectors: async () => [good, bad] });
+  assert.equal(find(s, "tasks", "pt-1").bucket, "stuck");
+  assert.deepEqual(s.tasks, { open: 5, user: 3, jori: 1, other: 1, overdue: 1 });
+  assert.ok(s.unknown.some((u) => u.section === "broken" && /boom/.test(u.why)));
+  const text = render(s);
+  assert.match(text, /\[tasks\] \[Acme Insurance\] Insurer payout/);
+  assert.match(text, /Task ledger: 5 open \(3 yours, 1 Jori's, 1 others'\), 1 overdue/);
+});
+
+test("owner and due filters", async () => {
+  const mk = (owner, due) => ({ owner, due });
+  assert.ok(ownerMatches(mk("user"), "me"));
+  assert.ok(!ownerMatches(mk("jori"), "me"));
+  assert.ok(ownerMatches(mk(undefined), "jori"), "no owner = Jori's own work");
+  assert.ok(ownerMatches(mk("Acme Insurance"), "others"));
+  assert.ok(ownerMatches(mk("Acme Insurance"), "acme"));
+  assert.ok(dueMatches(mk("x", "2026-03-09"), "overdue", NOW));
+  assert.ok(!dueMatches(mk("x", "2026-03-10"), "overdue", NOW));
+  assert.ok(dueMatches(mk("x", "2026-03-10"), "today", NOW));
+  assert.ok(dueMatches(mk("x", "2026-03-16"), "week", NOW));
+  assert.ok(!dueMatches(mk("x", "2026-03-18"), "week", NOW));
+  assert.ok(!dueMatches(mk("x", null), "week", NOW));
+  const items = [{ section: "tasks", bucket: "queued", id: "a", what: "a", state: "s", owner: "user", due: "2026-03-09", detail: {} }];
+  const s = await snap({ sections: ["plugins"], owner: "me", due: "overdue", pluginCollectors: async () => [{ name: "p", module: { collect: async () => ({ items, unknown: [] }) } }] });
+  assert.equal(s.items.length, 1);
+  const none = await snap({ sections: ["plugins"], owner: "jori", pluginCollectors: async () => [{ name: "p", module: { collect: async () => ({ items, unknown: [] }) } }] });
+  assert.equal(none.items.length, 0);
+});
+
+test("watches: each active one listed, with when it fires or what it waits for", async () => {
+  const rules = [
+    { id: "w-at", title: "Remind about the film", status: "active", trigger_kind: "at", fire_at: "2026-03-13T14:00:00Z", fire_count: 0 },
+    { id: "w-ev", title: "Reply from the bank", status: "active", trigger_kind: "event", condition: "a reply from the bank about the account", fire_count: 0 },
+    { id: "w-old", title: "Old", status: "done", trigger_kind: "at", fire_at: "2026-01-01T00:00:00Z" },
+  ];
+  assert.deepEqual(watchList(rules).map((w) => w.id), ["w-at", "w-ev"]);
+  const s = await snap({ sections: ["watches"], watchCounts: undefined, watchRules: async () => rules });
+  assert.deepEqual(s.watches, { active: 2, done: 1 });
+  const text = render(s);
+  assert.match(text, /Reply from the bank \(w-ev\): event, waits for: a reply from the bank/);
+  assert.match(text, /Remind about the film \(w-at\): at, fires 2026-03-13T14:00:00Z/);
 });

@@ -151,6 +151,7 @@ function cmdHelp(extensions = []) {
   console.log('  whereami [--json|--banner|--role]  which machine am I on (the production host vs another)');
   console.log('  status                        system health dashboard + what Jori is doing');
   console.log('  status --work [--json] [--match T] [--section S] [--deep]   only the work snapshot: running, waiting on you, stuck, failed, done (bin/self-status)');
+  console.log('  agenda [--owner me|jori|others|<name>] [--due overdue|today|week] [--json]   what Jori owes you, what waits on you, what others owe you (bin/agenda)');
   console.log('  services [--json]             LaunchAgents + tmux status');
   console.log('  doctor [--json] [--repair]    run drift checks; --repair auto-fixes schedule drift + orphan scripts');
   console.log(`  activity [--json]             ${OWNER}'s inferred state (active/winding_down/sleeping)`);
@@ -445,6 +446,13 @@ function runSelfStatus(extra) {
   const { spawnSync } = require('child_process');
   const r = spawnSync(process.execPath, [path.join(__dirname, 'self-status'), ...extra], { stdio: 'inherit' });
   return r.status ?? 1;
+}
+
+// `jori agenda [flags]`: one list of what is owed, by whom (bin/agenda).
+function cmdAgenda(args) {
+  const { spawnSync } = require('child_process');
+  const r = spawnSync(process.execPath, [path.join(__dirname, 'agenda'), ...args], { stdio: 'inherit' });
+  process.exit(r.status ?? 1);
 }
 
 function cmdStatus(args) {
@@ -3823,6 +3831,7 @@ const dispatch = {
   whereami: cmdWhereami,
   host: cmdWhereami,
   status: cmdStatus,
+  agenda: cmdAgenda,
   services: cmdServices,
   logs: cmdLogs,
   cron: cmdCron,

@@ -72,6 +72,7 @@ installation's own people, businesses or accounts, use `--local`: it goes in
 | `cron_tags` | Crontab lines your plugin's own code writes and removes (a one-off reminder), marked with a comment tag. The manager leaves them alone while the plugin is on and removes them when it is turned off. |
 | `runtime/` | A folder with `manifest.json` + `index.mjs` adds MCP tools and skills to the agents while the plugin is on (`agent/plugins/loader.mjs`). |
 | `approvals` | Actions that run only after the user approves them with Face ID: `{ "<action>": { "title", "run", "ttl_minutes", "timeout_seconds" } }`. See "Actions that need your approval" below. |
+| `self_status` | A module (`lib/<name>.mjs`) exporting `collect({ now, root, match })` that returns `{ items, unknown, extra }` in `lib/self-status.mjs`'s item shape (optional `owner`, `due`). While the plugin is on, `jori status --work` and the `self_status` tool include what it reports, so Jori's own work kept by the plugin is never invisible. Read-only and fast (well under a second). |
 | `services` | Outside services the plugin uses, for the control room's Services page. |
 | `provides_bins` | Commands in `bin/`. They must not also exist in the core `bin/`. |
 | `core` | Only for Jori's own upkeep: always on, cannot be turned off or removed. |
