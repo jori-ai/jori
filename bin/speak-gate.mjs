@@ -98,6 +98,7 @@ import { resolvedAnswers } from "../lib/speak-gate-live.mjs";
 import { OWNER, ASSISTANT, TOOLS_DOC, IDENTITY_RULE, GOG, webAllowed as webAllowedFor, runAgent, lastJson, readLessons, checkRewrite, trimOriginal, isPureDeletion } from "../lib/speak-gate-agent.mjs";
 import { eventPeopleLine } from "../lib/meeting-event.mjs";
 import { financeScope, financeRecords, FINANCE_EVIDENCE_TITLE, PREMISE_RULE, applyPremiseRule } from "../lib/speak-gate-finance.mjs";
+import { partsLeft, secondReviewBlock, mergeSecond } from "../lib/speak-gate-second.mjs";
 
 const require = createRequire(import.meta.url);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -312,9 +313,10 @@ function prompt(input, ev, extra) {
   const lessons = readLessons().map((l) => `- ${l.text}`).join("\n");
   const checks = input.kind === "report"
     ? `This is a REPORT EMAIL ${OWNER} set up (a scheduled brief, summary or report), shown as text. Two questions:
-1. TRUE — verify its factual claims against the sources (tools below), the ones that matter most first. A claim the sources contradict, or a hedge where the answer is findable, must be fixed.
+1. TRUE — verify its factual claims against the sources (tools below), the ones that matter most first. A claim the sources contradict, or a hedge where the answer is findable, must be fixed. A line that summarises another email (who wrote to whom, who is booked or asked, dates, amounts) is true only if you opened that email: a summary written from an excerpt can cast ${OWNER} in the wrong role, so check who is writing to whom.
 3. PHRASING — plain, clear, no internal jargon.
-A report is NEVER dropped or held: the verdict is "send" or "rewrite". For "rewrite", "message" is the corrected text of only the parts you would change, each as "<what it said> → <what it should say>", one per line.`
+Every part of the report is either verified or named in "unchecked" (a section, a line): a second reviewer takes what you name, so list it rather than skip it in silence. An empty list means you checked it all.
+A report is NEVER dropped or held: the verdict is "send" or "rewrite". For "rewrite", "message" is the corrected text of only the parts you would change, each as "<what it said> → <what it should say>", one per line, "<what it said>" copied exactly from the message so it can be found and replaced.`
     : reply
     ? `This is a REPLY to something ${OWNER} just wrote. Two questions:
 1. TRUE — verify every factual claim against the sources (tools below). A claim the sources contradict, or a hedge ("I can't tell whether…", "tell me if…") where the answer is findable, must be fixed — find the answer and put it in.${input.replied_to ? `
@@ -337,6 +339,7 @@ ${PREMISE_RULE}
 
 A REWRITE NEVER CLAIMS MORE than the original and the sources you checked show. Repair by removing, softening, shortening or reordering what is there. A message that says a change was approved, applied or committed must not become "live", "running" or "working" unless a source you checked shows it running. Add a fact the original did not state (a time, a name, a status, that something did or did not happen) only when you found it in a source you checked, and put it in checks with where you found it. When a correction would need a fact you did not find, say less instead: cut the wrong part rather than replace it with a guess. Not finding something does not show it is not there: never write that something is missing, unanswered or not on record unless a source you read says so. A separate check reads your rewrite against the original, the evidence below and your checks; when the rewrite says anything none of them shows, the rewrite is withdrawn, and if you found the original wrong, only the wrong part is cut from it when that can be done cleanly (a proactive message whose whole point is wrong is held); otherwise the original is sent as written.
 
+${input.focus && input.focus.length ? secondReviewBlock(input.focus, input.first_pass) : ""}
 RESEARCH FIRST. Use the tools to verify the claims and look for answers before you decide; check several sources, not one. Budget: a few minutes. You cannot change anything, and must not try.
 
 ${TOOLS_DOC}
@@ -345,12 +348,12 @@ THE MESSAGE:
 """${input.message}"""
 ${evidenceText(input, ev, extra)}
 When done, end your answer with ONE LINE of compact JSON (nothing after it):
-{"verdict":"${reply ? "send|rewrite" : "send|rewrite|resolve|digest|drop"}","message":"<the rewritten text, only for rewrite>","research_plan":"<only for resolve: the answer you found and its source, or what is left to do>","checks":{"true":"ok|<problem>","${reply ? "phrasing" : "self_resolve"}":"ok|<problem>"${reply ? "" : ',"phrasing":"ok|<problem>","value":"ok|<problem>"'}},"premise":"n/a|backed|unbacked|contradicted","premise_note":"<only when unbacked or contradicted: what the record shows or lacks>","sources":["<each source you checked, short>"],"reason":"<≤200 chars>"}`;
+{"verdict":"${reply ? "send|rewrite" : "send|rewrite|resolve|digest|drop"}","message":"<the rewritten text, only for rewrite>","research_plan":"<only for resolve: the answer you found and its source, or what is left to do>","checks":{"true":"ok|<problem>","${reply ? "phrasing" : "self_resolve"}":"ok|<problem>"${reply ? "" : ',"phrasing":"ok|<problem>","value":"ok|<problem>"'}},"premise":"n/a|backed|unbacked|contradicted","premise_note":"<only when unbacked or contradicted: what the record shows or lacks>","sources":["<each source you checked, short>"],"unchecked":["<each part of the message you did not verify; [] when you checked it all>"],"reason":"<≤200 chars>"}`;
 }
 
-async function judge(input, ev, extra) {
+async function judge(input, ev, extra, timeoutS = null) {
   const reply = input.kind === "reply" || input.kind === "report";
-  const timeoutMs = 1000 * Number(process.env.SPEAK_GATE_TIMEOUT_S || (reply ? 120 : 300));
+  const timeoutMs = 1000 * Number(timeoutS || process.env.SPEAK_GATE_TIMEOUT_S || (reply ? 120 : 300));
   const { text, err } = await runAgent(prompt(input, ev, extra), { model: MODELS.sonnet, effort: reply ? "low" : "medium", timeoutMs, web: webAllowed(input) });
   if (!text) throw new Error(`judge_unavailable:${err?.killed ? "timeout" : (err?.code || "empty")}`);
   if (text.startsWith("Not logged in")) throw new Error("judge_unavailable:not_logged_in");
@@ -464,6 +467,34 @@ async function vetRewrite(input, r, records, t0) {
   };
 }
 
+// ─── The second review of an email ─────────────────────────────────────────
+//
+// The judge lists the parts of an email it did not verify (`unchecked`). A
+// second judge pass verifies exactly those, against their sources, and its
+// findings are merged into the first's (lib/speak-gate-second.mjs). Emails only
+// (channel "email"), once. It starts only when the first pass left time for it
+// and is capped so the rewrite check after it still has its own time: the live
+// sender kills the gate at its budget + 90 s. Any failure keeps the first pass's
+// result and records why. Off: SPEAK_GATE_NO_SECOND_REVIEW=1.
+const SECOND_START_LIMIT_MS = 70000;
+const SECOND_END_LIMIT_MS = 150000;
+const SECOND_MAX_S = 90;
+
+async function secondReview(input, ev, extra, r, t0) {
+  const left = partsLeft(r);
+  if (input.channel !== "email" || process.env.SPEAK_GATE_NO_SECOND_REVIEW === "1") return r;
+  if (!left.length) return r.checks && typeof r.checks === "object" && !Array.isArray(r.checks) ? { ...r, checks: { ...r.checks, unchecked: [] } } : r;
+  const elapsed = Date.now() - t0;
+  if (elapsed > SECOND_START_LIMIT_MS) return mergeSecond(r, null, left, { error: `no time left (${Math.round(elapsed / 1000)} s used)` });
+  const timeoutS = Math.min(SECOND_MAX_S, Math.floor((SECOND_END_LIMIT_MS - elapsed) / 1000));
+  try {
+    const second = applyPremiseRule(input, await judge({ ...input, focus: left, first_pass: r }, ev, extra, timeoutS));
+    return applyPremiseRule(input, mergeSecond(r, second, left));
+  } catch (e) {
+    return mergeSecond(r, null, left, { error: String(e.message || e).slice(0, 160) });
+  }
+}
+
 // ─── Main ───────────────────────────────────────────────────────────────────
 
 let input;
@@ -488,6 +519,7 @@ try {
   const extra = { thread, open, found, recent, finance, work: workRecords(input.message) };
   const evidence_ms = Date.now() - te;
   let r = applyPremiseRule(input, await judge(input, ev, extra));
+  r = await secondReview(input, ev, extra, r, t0);
   if (r.verdict === "rewrite") r = await vetRewrite(input, r, evidenceText(input, ev, extra), t0);
   out({ ...r, ms: Date.now() - t0, evidence_ms }, ctx);
 } catch (e) {
