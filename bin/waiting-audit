@@ -1,0 +1,148 @@
+#!/usr/bin/env node
+// waiting-audit — shadow capture of what the owner is waiting on from
+// institutions, government and paid professionals (harness W9a).
+// Design: lib/waiting-audit.mjs. Writes only data/waiting-audit/; sends nothing.
+//
+// Usage:
+//   waiting-audit run [--dry] [--since ISO]   read mail threads with activity since the watermark
+//   waiting-audit list [--json]               matters with open items, overdue first
+//   waiting-audit stats [--json]
+//
+// run exits 0 always; failures go to data/waiting-audit/runs.jsonl only.
+
+import fs from "node:fs";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import * as W from "../lib/waiting-audit.mjs";
+
+const require = createRequire(import.meta.url);
+const { installTools } = require("../lib/root.cjs");
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const DATA = process.env.WAITING_AUDIT_DATA_DIR || installTools("data");
+const D = W.dirs(DATA);
+const args = process.argv.slice(2);
+const cmd = args[0] || "stats";
+const flag = (k) => args.includes(k);
+const opt = (k, d = null) => { const i = args.indexOf(k); return i >= 0 && args[i + 1] ? args[i + 1] : d; };
+const dry = flag("--dry");
+
+function ownerName() {
+  try { const o = require("../lib/instance.cjs").instance().owner_name || "the owner"; return o.charAt(0).toUpperCase() + o.slice(1); } catch { return "the owner"; }
+}
+
+async function model(prompt) {
+  if (process.env.WAITING_AUDIT_MODEL_FIXTURE) {
+    const f = process.env.WAITING_AUDIT_MODEL_FIXTURE;
+    const list = JSON.parse(fs.readFileSync(f, "utf8"));
+    const next = list.shift();
+    fs.writeFileSync(f, JSON.stringify(list));
+    return next ?? null;
+  }
+  const { runToollessDetailed } = await import("../lib/jev-claude.mjs");
+  const { extractJsonObject } = await import("../lib/extract-json.mjs");
+  const { MODELS } = require("../lib/models.cjs");
+  const { out, error } = await runToollessDetailed({ model: MODELS.sonnet, prompt, timeoutMs: 240_000, effort: "low" });
+  if (error) throw new Error(`model ${error.kind}`);
+  return extractJsonObject(out);
+}
+
+// Mail threads with activity since `sinceMs`: a structural query (time and
+// Gmail's own categories), never words picked by code. The assistant's own
+// mail is left out. Each thread trimmed like resolve-first's mail look.
+async function threadsSince(sinceMs) {
+  if (process.env.WAITING_AUDIT_THREADS_FIXTURE) return JSON.parse(fs.readFileSync(process.env.WAITING_AUDIT_THREADS_FIXTURE, "utf8"));
+  const RF = await import("../lib/hum-resolve-first.mjs");
+  const inst = require("../lib/instance.cjs");
+  const acct = inst.instance().owner_email ? ["--account", inst.instance().owner_email] : [];
+  const own = (() => { try { return inst.agentAddresses().filter(Boolean).map((a) => a.toLowerCase()); } catch { return []; } })();
+  const env = { ...process.env };
+  if (!env.GOG_KEYRING_PASSWORD) {
+    try { for (const l of fs.readFileSync(path.join(installTools(""), ".env"), "utf8").split("\n")) if (l.startsWith("GOG_KEYRING_PASSWORD=")) env.GOG_KEYRING_PASSWORD = l.slice(21).trim(); } catch { /* keychain */ }
+  }
+  const GOG = process.env.WAITING_AUDIT_GOG_BIN || "/opt/homebrew/bin/gog";
+  const q = `after:${Math.floor(sinceMs / 1000)} -category:promotions -category:social -category:forums`;
+  const r = await RF.runCmd(GOG, ["gmail", "search", "--max", String(W.WAIT.max_threads), "--json", ...acct, "--", q], { env, timeoutMs: 30_000 });
+  if (!r.ok) throw new Error(`gmail search: ${r.error || "failed"}`);
+  const j = JSON.parse(r.out);
+  const list = (Array.isArray(j) ? j : j?.threads || []).filter((t) => t?.id && !own.some((a) => String(t.from || "").toLowerCase().includes(a)));
+  const out = [];
+  for (const t of list.slice(0, W.WAIT.max_threads)) {
+    const b = await RF.runCmd(GOG, ["gmail", "thread", "get", "--plain", "--full", ...acct, "--", String(t.id)], { env, timeoutMs: 20_000 });
+    if (!b.ok) continue;
+    out.push({ id: String(t.id), from: t.from, subject: t.subject, date: t.date, text: RF.trimThread(b.out, { cap: W.WAIT.thread_chars, maxMessages: 5 }) });
+  }
+  return out;
+}
+
+function brakeHolds() {
+  if (process.env.WAITING_AUDIT_NO_BRAKE === "1") return null;
+  try {
+    const r = spawnSync(path.join(HERE, "allowance-brake"), ["check", "waiting-audit", "--json"], { encoding: "utf8", timeout: 30_000 });
+    return r.status === 3 ? (String(r.stdout || "").trim().slice(0, 200) || "held") : null;
+  } catch { return null; }
+}
+const logRun = (row) => { try { W.appendRow(D.log, { at: new Date().toISOString(), ...row }); } catch { /* quiet */ } };
+
+async function run(nowMs) {
+  const st = W.readJson(D.state, {});
+  const sinceIso = opt("--since") || st.through || new Date(nowMs - W.WAIT.first_days * 86_400_000).toISOString();
+  const threads = await threadsSince(Date.parse(sinceIso));
+  const store = W.readJson(D.matters, { matters: {} });
+  const byId = new Map(threads.map((t) => [t.id, t]));
+  const total = { threads: threads.length, batches: 0, matters_new: 0, items_new: 0, items_closed: 0, holding: 0, skipped_kind: 0, bad_quote: 0 };
+  const today = new Date(nowMs).toISOString().slice(0, 10);
+  for (const b of W.batches(threads)) {
+    const raw = await model(W.extractPrompt(b, W.openItemsFor(store, b), { owner: ownerName(), today }));
+    if (raw === null || raw === undefined) throw new Error("no model answer");
+    const c = W.applyUpdates(store, raw, byId, { nowMs });
+    total.batches++;
+    for (const k of Object.keys(c)) total[k] += c[k];
+  }
+  if (!dry) {
+    W.writeJson(D.matters, store);
+    W.writeJson(D.state, { through: new Date(nowMs).toISOString(), last_run: new Date(nowMs).toISOString() });
+  }
+  return { ...total, overdue: W.overdue(store, nowMs).length, ...(dry ? { matters: store.matters } : {}) };
+}
+
+async function main() {
+  const nowMs = Number(process.env.WAITING_AUDIT_NOW_MS) || Date.now();
+  if (cmd === "run") {
+    if (fs.existsSync(D.off)) { process.stdout.write("waiting-audit: off\n"); return; }
+    const held = brakeHolds();
+    if (held) { logRun({ held }); process.stdout.write("waiting-audit: held by the allowance brake\n"); return; }
+    try {
+      const res = await run(nowMs);
+      if (!dry) logRun({ ...res });
+      process.stdout.write(JSON.stringify(res) + "\n");
+    } catch (e) {
+      logRun({ error: String(e?.message || e).slice(0, 160) });
+      process.stdout.write(`waiting-audit: ${e?.message || e}\n`);
+    }
+    return;
+  }
+  const store = W.readJson(D.matters, { matters: {} });
+  if (cmd === "stats") {
+    const s = W.stats(store, nowMs);
+    process.stdout.write(flag("--json") ? JSON.stringify(s) + "\n" : `Waiting on others (shadow): ${s.matters} matters, ${s.items_open} open items (${s.overdue_them} of theirs overdue, ${s.overdue_owner} of yours), ${s.items_closed} closed. Dates by basis: ${JSON.stringify(s.by_basis)}. ${s.maybe_same} matters may be the same as another.\n`);
+    return;
+  }
+  if (cmd === "list") {
+    const od = W.overdue(store, nowMs);
+    if (flag("--json")) { process.stdout.write(JSON.stringify({ overdue: od, matters: Object.values(store.matters) }) + "\n"); return; }
+    for (const o of od) process.stdout.write(`OVERDUE ${String(o.days_late).padStart(3)}d  ${o.owner === "them" ? "they owe" : "you owe"}  ${o.matter}${o.case_numbers?.length ? ` (${o.case_numbers.join(", ")})` : ""}: ${o.what}  [due ${o.expected_by}, ${o.basis}]\n`);
+    for (const m of Object.values(store.matters)) {
+      const open = (m.items || []).filter((i) => i.status === "open");
+      if (!open.length) continue;
+      process.stdout.write(`${m.counterparty} [${m.kind}]${m.case_numbers.length ? ` ${m.case_numbers.join(", ")}` : ""}\n`);
+      for (const i of open) process.stdout.write(`  - ${i.owner === "them" ? "they owe" : "you owe"}: ${i.what}${i.expected_by ? ` by ${i.expected_by} (${i.basis})` : ""}\n`);
+    }
+    return;
+  }
+  process.stderr.write("usage: waiting-audit run|list|stats [--dry] [--since ISO] [--json]\n");
+  process.exitCode = 2;
+}
+
+main().catch((e) => { logRun({ error: String(e?.message || e).slice(0, 160) }); });
