@@ -40,6 +40,15 @@
 // does `usd_per_allowance` from the config stand in. A per-job `cost_estimate`
 // (share of the week) overrides all three.
 //
+// A job that runs on more than one model family (a build that goes to a cheap
+// model when small and to the top one when large) has a history with two
+// humps, and the median of both lands on the cheap one, so the dear runs read
+// several times too small. A caller that knows which family this run will use
+// passes `--tier opus|sonnet|haiku`: the estimate then comes from the job's
+// recent runs on that family (its models[] in the ledger row), once there are
+// MIN_TIER_RUNS of them, and from the whole history otherwise. The tier is
+// kept on a hold record so `release` prices the held run the same way.
+//
 // A job is OVER when the week is already past the threshold, or when
 // projected + this run's estimate reaches it. What happens then is the job's
 // IMPORTANCE, set by the installation:
@@ -91,9 +100,10 @@
 // reason one silently stops for good.
 //
 // Usage:
-//   allowance-brake check <job> [--key <id>] [--json] [--no-ask]
+//   allowance-brake check <job> [--key <id>] [--tier opus|sonnet|haiku] [--json] [--no-ask]
 //        exit 0 = run · 3 = hold · 4 = run on the cheaper model
 //        (--json carries `model` and `effort` for exit 4)
+//        --tier: the model family the run will use; prices it from that family's runs
 //   allowance-brake apply <ref>              act on an answered budget card
 //   allowance-brake release [--dry-run]      relaunch held jobs the week has room for again
 //                                            (run hourly by trigger-system-issue-review.sh)
@@ -124,6 +134,8 @@ const KEEP_HELD_DAYS = 9;       // a held record no trigger consumed is dropped 
 const HELD_NOTE_DAYS = 2;       // a released hold older than this is not reported to the run
 const EST_RUNS = 10;            // the estimate is the median of this many recent runs
 const EST_WINDOW_DAYS = 30;     // ... taken from the last month when the job ran in it
+const MIN_TIER_RUNS = 3;        // a --tier estimate needs this many recent runs on that family, else the whole history prices it
+const TIERS = ["opus", "sonnet", "haiku"];
 const MIN_RATE_DELTA = 0.03;    // a span that moved the week less than this cannot price an allowance
 const DEFAULT_USD_PER_ALLOWANCE = 1400;
 const MIN_WEEK_DELTA = 0.3;        // a window that moved less than this since the brake first saw it cannot price a week
@@ -137,6 +149,10 @@ const OPT_DELAY = "Wait until the weekly allowance resets";
 
 function arg(name) { const i = process.argv.indexOf("--" + name); return i > 0 ? process.argv[i + 1] : null; }
 const flag = (name) => process.argv.includes("--" + name);
+/** The family a run will use, from `--tier`; anything else is no tier (the whole history prices it). */
+const tierArg = () => { const t = String(arg("tier") || "").toLowerCase(); return TIERS.includes(t) ? t : null; };
+/** The family a ledger row ran on, from its models[] ids ("claude-opus-5-5" -> "opus"); null when unknown. */
+const tierOf = (models) => { const id = String((Array.isArray(models) ? models[0] : models) || "").toLowerCase(); return TIERS.find((t) => id.includes(t)) || null; };
 
 const NOW = arg("now") ? Date.parse(arg("now")) : Date.now();
 const EVENTS_DIR = arg("events-dir") || installTools("agent/logs");
@@ -203,7 +219,7 @@ function ledgerRows() {
       const t = Date.parse(r.ts || "");
       const c = Number(r.total_cost_usd);
       if (!Number.isFinite(t) || !Number.isFinite(c) || t > NOW) continue;
-      out.push({ t, job: r.source || null, usd: c });
+      out.push({ t, job: r.source || null, usd: c, tier: tierOf(r.models) });
     }
   }
   return out;
@@ -339,20 +355,26 @@ function rememberWeek(st, r, rows) {
   return changed;
 }
 
-/** One run of `job` as a share of the week: {share, usd, runs, basis} (share 0 when unknown). */
-function estimate(job, cfg, r, rows) {
+/** One run of `job` as a share of the week: {share, usd, runs, basis} (share 0 when unknown).
+ *  With `tier`, a job's runs on that model family price it once there are MIN_TIER_RUNS of them. */
+function estimate(job, cfg, r, rows, tier = null) {
   const entry = cfg.jobs[job] || {};
   const fixed = Number(entry.cost_estimate);
   if (fixed > 0 && fixed < 1) return { share: fixed, usd: null, runs: 0, basis: "config" };
   // Recent runs only when there are any: a job's cost moves with its playbook,
   // and months-old runs drag the median away from what a run costs today.
-  const all = rows.filter((x) => x.job === job).sort((a, b) => b.t - a.t);
+  let all = rows.filter((x) => x.job === job).sort((a, b) => b.t - a.t);
+  let usedTier = null;
+  if (tier) {
+    const same = all.filter((x) => x.tier === tier && NOW - x.t <= EST_WINDOW_DAYS * 864e5); // kernel-guard-ok: EST_ is the estimate window, not a timezone
+    if (same.length >= MIN_TIER_RUNS) { all = same; usedTier = tier; }
+  }
   const recent = all.filter((x) => NOW - x.t <= EST_WINDOW_DAYS * 864e5);
   const mine = (recent.length ? recent : all).slice(0, EST_RUNS);
   if (!mine.length) return { share: 0, usd: null, runs: 0, basis: "no history" };
   const usd = median(mine.map((x) => x.usd));
   const per = usdPerAllowance(cfg, r, rows);
-  return { share: +(usd / per.usd).toFixed(4), usd: +usd.toFixed(2), runs: mine.length, basis: per.basis };
+  return { share: +(usd / per.usd).toFixed(4), usd: +usd.toFixed(2), runs: mine.length, basis: per.basis, ...(usedTier ? { tier: usedTier } : {}) };
 }
 
 function readState() {
@@ -406,13 +428,13 @@ const importanceOf = (entry) => (entry && IMPORTANCE.has(entry.importance) ? ent
 
 function emit(obj, line) { process.stdout.write((flag("json") ? JSON.stringify(obj) : line) + "\n"); }
 
-function recordHeld(st, job, label, r) {
+function recordHeld(st, job, label, r, tier = null) {
   if (!label) return;
   st.held = st.held || {};
   const prev = st.held[job];
   // Keep the first hold of THIS window; a record left from an earlier window starts over.
   const same = prev && !prev.released_at && Date.parse(prev.resets_at || "") > NOW;
-  st.held[job] = { held_since: (same && prev.held_since) || new Date(NOW).toISOString(), resets_at: r.resets_at, release_label: label, utilization: r.utilization, projected: r.projected ?? null };
+  st.held[job] = { held_since: (same && prev.held_since) || new Date(NOW).toISOString(), resets_at: r.resets_at, release_label: label, utilization: r.utilization, projected: r.projected ?? null, ...(tier ? { tier } : {}) };
 }
 
 /** Close a job's open budget questions (the hold they asked about is over). */
@@ -474,6 +496,7 @@ function check(job) {
   const cfg = config();
   if (!job) { process.stderr.write("usage: allowance-brake check <job>\n"); return 64; }
   const key = arg("key");
+  const tier = tierArg();
   if (!Object.prototype.hasOwnProperty.call(cfg.jobs, job)) {
     emit({ decision: "run", job, reason: "not under the governor" }, `run: ${job} is not under the governor`);
     return 0;
@@ -486,7 +509,7 @@ function check(job) {
   }
   const r = reading(cfg);
   const rows = ledgerRows();
-  const est = estimate(job, cfg, r, rows);
+  const est = estimate(job, cfg, r, rows, tier);
   const label = entry.release_label || null;
   const over = isOver(r, est, cfg);
   const facts = { job, importance, estimate: est, ...r };
@@ -522,7 +545,7 @@ function check(job) {
   const why = r.hold ? r.reason : `the week is at ${pct(r.utilization)}, on pace for ${pct(r.projected)} by the reset, and this run adds ~${sharePct(est.share)}: past the ${pct(brakeOf(r, cfg))}${brakeOf(r, cfg) < cfg.threshold ? " last-day" : ""} brake`;
 
   if (importance === "optional") {
-    recordHeld(st, job, label, r);
+    recordHeld(st, job, label, r, tier);
     return hold(why);
   }
 
@@ -530,7 +553,7 @@ function check(job) {
   const a = st.answers && st.answers[job];
   const answerFits = a && !a.consumed_at && Date.parse(a.resets_at || "") > NOW && (!a.key || !key || a.key === key);
   if (answerFits) {
-    if (a.choice === "delay") { recordHeld(st, job, label, r); return hold(`${why}; you chose to wait for the reset`); }
+    if (a.choice === "delay") { recordHeld(st, job, label, r, tier); return hold(`${why}; you chose to wait for the reset`); }
     a.consumed_at = new Date(NOW).toISOString();
     if (a.choice === "cheaper" && entry.cheaper && entry.cheaper.model) {
       return runNow("cheaper", `you chose the cheaper model (${entry.cheaper.model}) for this run`, { model: entry.cheaper.model, effort: entry.cheaper.effort || null });
@@ -562,7 +585,7 @@ function check(job) {
     closeQuestions(st, job, "small run on the last day");
     return runNow("run", `a small run (~${sharePct(est.share)} of the week) goes ahead on the last day without asking: the week is at ${pct(r.utilization)} and on pace for ${pct(endsAt)}, under the ${pct(fd.small_ceiling)} ceiling with it`, { small: true });
   }
-  recordHeld(st, job, label, r);
+  recordHeld(st, job, label, r, tier);
   const pending = st.asks && st.asks[job];
   if (pending && Date.parse(pending.resets_at || "") > NOW && (st.questions || []).some((q) => q.id === pending.id && q.status === "open")) {
     return hold(`${why}; waiting for your answer (${pending.ref})`);
@@ -638,7 +661,7 @@ function release() {
     const a = st.answers && st.answers[job];
     if (!reset && a && a.choice === "delay" && !a.consumed_at && Date.parse(a.resets_at || "") > NOW) continue;
     rows = rows || ledgerRows();
-    if (isOver(r, estimate(job, cfg, r, rows), cfg)) continue;
+    if (isOver(r, estimate(job, cfg, r, rows, h.tier || null), cfg)) continue;
     if (flag("dry-run")) { process.stdout.write(`would release ${job}: launchctl kickstart gui/${process.getuid()}/${h.release_label}\n`); continue; }
     try {
       kick(h.release_label);

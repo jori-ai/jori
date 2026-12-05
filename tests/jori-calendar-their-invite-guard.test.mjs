@@ -21,7 +21,7 @@ fs.writeFileSync(FAKE_GOG, `#!/usr/bin/env node
 import fs from "node:fs";
 const argv = process.argv.slice(2);
 const items = process.env.GOG_FAKE_EVENTS_FILE ? JSON.parse(fs.readFileSync(process.env.GOG_FAKE_EVENTS_FILE, "utf8")).items : [];
-if (argv[0] === "calendar" && argv[1] === "events") { process.stdout.write(JSON.stringify({ items })); process.exit(0); }
+if (argv[0] === "calendar" && argv[1] === "events") { process.stdout.write(JSON.stringify({ events: items })); process.exit(0); }
 if (argv[0] === "calendar" && argv[1] === "event") { const ev = items.find((e) => e.id === argv[3]); if (!ev) process.exit(1); process.stdout.write(JSON.stringify(ev)); process.exit(0); }
 process.exit(0);
 `);

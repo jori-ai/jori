@@ -89,3 +89,18 @@ test("gog's keyring and OAuth client file are secrets; its attachments are not",
   assert.equal(protectedPath(`${g}/credentials.json`, o), "gog-keyring");
   assert.equal(protectedPath(`${g}/gmail-attachments/a.pdf`, o), null);
 });
+
+test("gwscli's cached token and OAuth client are secrets; its config is not", () => {
+  const o = { cwd: ROOT, root: ROOT, home: HOME };
+  const g = `${HOME}/Library/Application Support/gwscli`;
+  assert.equal(protectedPath(`${g}/token.json`, o), "gwscli-token");
+  assert.equal(protectedPath(`${g}/client_credentials.json`, o), "gwscli-token");
+  assert.equal(protectedPath(`${g}/token.json.lock`, o), "gwscli-token");
+  assert.equal(protectedPath(g, o), "gwscli-token"); // a folder-wide grep or cat reaches the token
+  assert.equal(protectedPath(`${g}/config.json`, o), null);
+  assert.equal(protectedPath(`${HOME}/Library/Application Support/gwscli-other/token.json`, o), null);
+  const hits = findAccesses({ tool_name: "Bash", cwd: ROOT, tool_input: { command: `cat "${g}/token.json"` } }, { root: ROOT, home: HOME });
+  assert.deepEqual(hits.map((h) => h.kind), ["gwscli-token"]);
+  const grepHits = findAccesses({ tool_name: "Grep", cwd: ROOT, tool_input: { pattern: "refresh", path: g } }, { root: ROOT, home: HOME });
+  assert.deepEqual(grepHits.map((h) => h.kind), ["gwscli-token"]);
+});

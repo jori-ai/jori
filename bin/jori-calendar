@@ -45,7 +45,9 @@
 // a single turn's judgment instead of being enforced in code (agent/CLAUDE.md
 // § Rule 0b — code owns geometry, a model owns language). So `create` now reads
 // the target window back from Google before writing, and refuses when an opaque
-// (busy) event already occupies it, pointing the caller at `update` instead.
+// (busy) event already occupies that same slot, pointing the caller at `update`
+// instead (2026-12-03: the same slot, start and end within 15 minutes, on any of
+// the owner's commitment calendars; see the guard below).
 //
 // WHY CREATE ALSO GUARDS A BOOKING REFERENCE (2026-11-03). A branch
 // appointment was confirmed for six days out and triage put it on the calendar.
@@ -152,8 +154,20 @@ const LOG = process.env.JORI_CALENDAR_LOG_FILE || path.join(installRoot(), "data
 const ACCOUNT = instance().owner_email;
 const ACCOUNT_ARGS = ACCOUNT ? ["--account", ACCOUNT] : [];
 // agent/local/config/calendar.json: `self_addresses` — the owner's other
-// addresses, which are the organizer too and never count as attendees.
-const CAL = localConfig("calendar", { self_addresses: [] });
+// addresses, which are the organizer too and never count as attendees;
+// `conflict_calendars` — the calendars besides primary that hold the owner's
+// commitments (ids, or {"id", "name"}), read by the overlap guard below and by
+// bin/calendar-conflict-check.
+const CAL = localConfig("calendar", { self_addresses: [], conflict_calendars: [] });
+
+// `gog calendar events -j` prints {"events": [...]}. The read guards below once
+// read an `items` field that gog does not print, so every read came back empty
+// and the overlap, booking-reference and their-invite guards never refused
+// anything (their tests served `items`). Accept both shapes.
+function eventsOf(stdout) {
+  const j = JSON.parse(stdout);
+  return (j && (j.events || j.items)) || [];
+}
 
 // The user is the organizer, never an "attendee" in the sense this guard
 // cares about. Everyone else requires the user's explicit, quoted ask.
@@ -400,7 +414,7 @@ if (attendees.length && (cmd === "create" || cmd === "update")) {
       "--from", pad(from, -THEIR_INVITE_SLACK_MS), "--to", pad(to, THEIR_INVITE_SLACK_MS),
     ], { encoding: "utf8" });
     let items = [];
-    if (probe.status === 0 && probe.stdout) { try { items = JSON.parse(probe.stdout).items || []; } catch { items = []; } }
+    if (probe.status === 0 && probe.stdout) { try { items = eventsOf(probe.stdout); } catch { items = []; } }
     const found = findTheirInvites(items, { invitees, from, to, owners: SELF, slackMs: THEIR_INVITE_SLACK_MS });
     if (found.length && theirInviteOk.trim().length < MIN_OVERLAP_OK_CHARS) {
       die([
@@ -450,7 +464,7 @@ if (cmd === "create" && bookingRef) {
     const probe = spawnSync(GOG, [...base, ...extra], { encoding: "utf8" });
     if (probe.status !== 0 || !probe.stdout) continue; // fail open, like the overlap guard
     let items = [];
-    try { items = JSON.parse(probe.stdout).items || []; } catch { items = []; }
+    try { items = eventsOf(probe.stdout); } catch { items = []; }
     for (const e of items) if (e && e.id && eventCarriesRef(e, bookingRef)) found.set(e.id, e);
   }
   if (found.size && bookingDupOk.trim().length < MIN_OVERLAP_OK_CHARS) {
@@ -490,47 +504,94 @@ if (cmd === "create" && bookingRef) {
 // A create that is itself FREE (transparent) is never a double-booking either:
 // an awareness event such as a delivery's arrival window (email-triage-rules.md
 // § Shipping) is allowed to sit on top of a busy meeting (2026-11-04).
+//
+// It refuses only an existing busy event in the SAME SLOT (start and end each
+// within SAME_SLOT_MS of the new one's): that is what a duplicate looks like
+// (both incidents: a lunch over its own placeholder, an appointment over the
+// other side's invitation for it). A partial overlap is not refused: measured
+// over the month to 2026-12-03, 26 of the 27 creates that overlapped an older
+// busy event were real stacked events (a port day over a recurring call, a
+// hotel stay over its first evening's plans), and free time is found with
+// `calendar-conflict-check` (and its --free-slots), not here.
+//
+// When the target is one of the owner's commitment calendars (primary, or one
+// listed in `conflict_calendars`), the other commitment calendars are read too:
+// the same appointment put on a second calendar is a duplicate just the same.
+// Each read fails open on its own, so a calendar that cannot be read never
+// blocks a create. A create on any other calendar checks only itself.
+const SAME_SLOT_MS = 15 * 60 * 1000;
 const createIsFree = ["transparent", "free"].includes(String(peekFlag("--transparency") || "").toLowerCase());
+const isPrimaryId = (id) => SELF.has(String(id || "").toLowerCase());
+const commitmentCalendars = [{ id: "primary", name: "primary" }];
+for (const c of Array.isArray(CAL.conflict_calendars) ? CAL.conflict_calendars : []) {
+  const id = String((c && typeof c === "object") ? c.id || "" : c || "").trim();
+  if (id && !isPrimaryId(id) && !commitmentCalendars.some((x) => x.id === id)) {
+    commitmentCalendars.push({ id, name: (c && typeof c === "object" && c.name) ? String(c.name) : id });
+  }
+}
+const sameCalendar = (a, b) => a === b || (isPrimaryId(a) && isPrimaryId(b));
 if (cmd === "create" && !createIsFree) {
   const from = peekFlag("--from");
   const to = peekFlag("--to");
   if (from && to) {
-    const probe = spawnSync(GOG, [
-      "calendar", "events", calendar,
-      ...ACCOUNT_ARGS, "--no-input", "-j",
-      "--from", from, "--to", to,
-    ], { encoding: "utf8" });
-    if (probe.status === 0 && probe.stdout) {
+    const busyOn = (cal) => {
+      const probe = spawnSync(GOG, [
+        "calendar", "events", cal,
+        ...ACCOUNT_ARGS, "--no-input", "-j",
+        "--from", from, "--to", to,
+      ], { encoding: "utf8" });
+      // A failed or unparseable read fails open, per the comment above this
+      // block. A stderr note would just be noise here; the audit log below
+      // still records whether an override was passed.
+      if (probe.status !== 0 || !probe.stdout) return [];
       let items = [];
-      try { items = JSON.parse(probe.stdout).items || []; } catch { items = []; }
-      const overlapping = items.filter((e) =>
+      try { items = eventsOf(probe.stdout); } catch { items = []; }
+      const newStart = Date.parse(from), newEnd = Date.parse(to);
+      const at = (p) => Date.parse(p?.dateTime || p?.date || "");
+      return items.filter((e) =>
         e && e.status !== "cancelled" && (e.transparency || "opaque") !== "transparent"
+        && Math.abs(at(e.start) - newStart) <= SAME_SLOT_MS && Math.abs(at(e.end) - newEnd) <= SAME_SLOT_MS
       );
-      if (overlapping.length && overlapOk.trim().length < MIN_OVERLAP_OK_CHARS) {
-        die([
+    };
+    const overlapping = busyOn(calendar);
+    const elsewhere = commitmentCalendars.some((c) => sameCalendar(c.id, calendar))
+      ? commitmentCalendars.filter((c) => !sameCalendar(c.id, calendar))
+        .flatMap((c) => busyOn(c.id).map((e) => ({ e, cal: c })))
+      : [];
+    const line = (e) => {
+      const start = e.start?.dateTime || e.start?.date || "?";
+      const end = e.end?.dateTime || e.end?.date || "?";
+      return `  · "${e.summary || "(untitled)"}"  ${start} → ${end}  (id: ${e.id})`;
+    };
+    if ((overlapping.length || elsewhere.length) && overlapOk.trim().length < MIN_OVERLAP_OK_CHARS) {
+      die([
+        ...(overlapping.length ? [
           `REFUSED: ${overlapping.length} existing event(s) already occupy this slot on "${calendar}":`,
           "",
-          ...overlapping.map((e) => {
-            const start = e.start?.dateTime || e.start?.date || "?";
-            const end = e.end?.dateTime || e.end?.date || "?";
-            return `  · "${e.summary || "(untitled)"}"  ${start} → ${end}  (id: ${e.id})`;
-          }),
+          ...overlapping.map(line),
           "",
           "Creating a second event here leaves two overlapping events on the calendar.",
           "The correct move is almost always to AMEND the existing one instead:",
           `  jori-calendar update <eventId> --calendar ${calendar} --summary "…" [--from/--to/--description …]`,
           "",
-          "If the overlap is genuinely intentional (the user wants two concurrent",
-          "events, or this really is a deliberate double-book), say why:",
-          '  --overlap-ok "<why this really is a second, separate event>"',
+        ] : [
+          `REFUSED: an event already occupies this same slot on another of the user's calendars:`,
           "",
-          "See agent/CLAUDE.md § Calendar Invitations and the calendar-scheduling skill.",
-        ], 7);
-      }
+        ]),
+        ...elsewhere.map(({ e, cal }) => `${line(e)}  on "${cal.name}"`),
+        ...(elsewhere.length ? [
+          "",
+          "If that is this same appointment, do not add a second copy (amend that one;",
+          "a copy kept only for tracking goes on with --transparency transparent).",
+          "",
+        ] : []),
+        "If the overlap is genuinely intentional (the user wants two concurrent",
+        "events, or this really is a deliberate double-book), say why:",
+        '  --overlap-ok "<why this really is a second, separate event>"',
+        "",
+        "See agent/CLAUDE.md § Calendar Invitations and the calendar-scheduling skill.",
+      ], 7);
     }
-    // else: the read failed or returned nothing parseable — fail open, per the
-    // comment above this block. A stderr note would just be noise here; the
-    // audit log below still records whether an override was passed.
   }
 }
 

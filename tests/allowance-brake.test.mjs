@@ -582,3 +582,78 @@ it("a window that can price itself still uses its own measurement, and a dry-run
   run(fx, ["release", "--dry-run"]);
   assert.equal(fs.readFileSync(fx.state, "utf8"), before);
 });
+
+// ─── A job that runs on two model families is priced from the one it will use ─
+// chat-build goes to Sonnet when small and to Opus when large: its history has
+// two humps and the median of both reads the dear runs several times too small.
+const TWO_HUMPS = (opusRuns = 4) => [
+  ...[25, 26, 27, 28, 29, 30].map((d) => ({ ts: `2026-10-${d}T10:00:00Z`, source: "chat-build", total_cost_usd: 1, models: ["claude-sonnet-5-5"] })),
+  ...[27, 28, 30, 31].slice(0, opusRuns).map((d) => ({ ts: `2026-10-${d}T16:00:00Z`, source: "chat-build", total_cost_usd: 20, models: ["claude-opus-5-5"] })),
+];
+
+it("--tier prices a run from the job's runs on that model family, and falls back to the whole history without enough of them", () => {
+  const fx = fixture({ points: COOL, config: { ...GOV, usd_per_allowance: 1000 } });
+  ledger(fx, TWO_HUMPS());
+  const none = run(fx, ["check", "chat-build", "--json"]);
+  assert.equal(none.json.estimate.runs, 10);
+  assert.equal(none.json.estimate.share, 0.001, "the median of both humps is the cheap one");
+  assert.equal(none.json.estimate.tier, undefined);
+  const opus = run(fx, ["check", "chat-build", "--tier", "opus", "--json"]);
+  assert.equal(opus.json.estimate.tier, "opus");
+  assert.equal(opus.json.estimate.runs, 4);
+  assert.equal(opus.json.estimate.share, 0.02);
+  const sonnet = run(fx, ["check", "chat-build", "--tier", "Sonnet", "--json"]);
+  assert.equal(sonnet.json.estimate.tier, "sonnet");
+  assert.equal(sonnet.json.estimate.share, 0.001);
+  // Two Opus runs are not a family to price from: the whole history stands.
+  const thin = fixture({ points: COOL, config: { ...GOV, usd_per_allowance: 1000 } });
+  ledger(thin, TWO_HUMPS(2));
+  const t = run(thin, ["check", "chat-build", "--tier", "opus", "--json"]);
+  assert.equal(t.json.estimate.runs, 8);
+  assert.equal(t.json.estimate.tier, undefined);
+  // A tier the governor does not know is no tier at all.
+  const odd = run(fx, ["check", "chat-build", "--tier", "gemma", "--json"]);
+  assert.equal(odd.json.estimate.runs, 10);
+  assert.equal(odd.json.estimate.tier, undefined);
+});
+
+it("last day: a large Opus build is not a 'small run', a small Sonnet one still is", () => {
+  const cfg = { threshold: 0.95, usd_per_allowance: 1000, final_day: { hours: 24, threshold: 0.90, small_share: 0.005, small_ceiling: 0.98 },
+    jobs: { "chat-build": { importance: "important", release_label: "ai.test.build" } } };
+  const fx = fixture({ points: LAST_DAY, config: cfg });
+  ledger(fx, TWO_HUMPS());
+  const small = run(fx, ["check", "chat-build", "--tier", "sonnet", "--json"], LAST_DAY_NOW);
+  assert.equal(small.rc, 0, small.out);
+  assert.equal(small.json.small, true);
+  const big = run(fx, ["check", "chat-build", "--tier", "opus", "--key", "req-1", "--json"], LAST_DAY_NOW);
+  assert.equal(big.rc, 3, big.out);
+  assert.equal(big.json.small, undefined);
+  assert.match(big.json.reason, /asked you/); // lang-regex-ok: the governor's own output
+  assert.equal(JSON.parse(fs.readFileSync(fx.state, "utf8")).questions[0].estimate.share, 0.02);
+  // A caller that passes no tier keeps the old reading: the median of both humps says small.
+  const blindFx = fixture({ points: LAST_DAY, config: cfg });
+  ledger(blindFx, TWO_HUMPS());
+  const blind = run(blindFx, ["check", "chat-build", "--json"], LAST_DAY_NOW);
+  assert.equal(blind.rc, 0, blind.out);
+  assert.equal(blind.json.small, true);
+});
+
+it("a hold keeps its tier, so `release` prices the held run the same way", () => {
+  // 0.75 -> 0.80 over the day: on pace for ~0.94, so a 2% Opus run is over the 95% brake and a 0.1% Sonnet one is not.
+  const fx = fixture({ points: [["2026-11-01T08:00:00Z", 0.75], ["2026-11-02T07:50:00Z", 0.80]], config: { ...GOV, usd_per_allowance: 1000 } });
+  ledger(fx, TWO_HUMPS());
+  const r = run(fx, ["check", "chat-build", "--tier", "opus", "--key", "req-1", "--json"]);
+  assert.equal(r.rc, 3, r.out);
+  assert.equal(JSON.parse(fs.readFileSync(fx.state, "utf8")).held["chat-build"].tier, "opus");
+  // `release` prices the held run from its Opus runs: still over, so not relaunched.
+  assert.ok(!run(fx, ["release", "--dry-run"]).out.includes("would release"));
+  // The same record without its tier is priced from the median of both humps and would be let go.
+  const st = JSON.parse(fs.readFileSync(fx.state, "utf8"));
+  delete st.held["chat-build"].tier;
+  fs.writeFileSync(fx.state, JSON.stringify(st));
+  assert.ok(run(fx, ["release", "--dry-run"]).out.includes("would release chat-build"));
+  // No tier on the check, no key in the record.
+  const plain = fixture({ points: HOT, config: { ...GOV, usd_per_allowance: 1000 } });
+  run(plain, ["check", "chat-build", "--key", "req-1", "--json"]);
+  assert.equal("tier" in JSON.parse(fs.readFileSync(plain.state, "utf8")).held["chat-build"], false);
+});

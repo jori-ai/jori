@@ -294,9 +294,10 @@ function gather({ now = Date.now(), cfg = settings(), gog = gogJson, ws = null, 
   return bundle;
 }
 
-// Rewrite only the `## Tasks` section of a project page's block from the
-// ledger (after a task changed outside the nightly turn: the sync, the dream,
-// chat). Leaves a page without a block alone. Returns whether it saved.
+// Rewrite only the code-written sections of a project page's block (`## Tasks`
+// and `## Just in`) from the ledger (after a task or an outside update changed
+// outside the nightly turn: the sync, the dream, chat, a tracker's tool).
+// Leaves a page without a block alone. Returns whether it saved.
 function refreshPageTasks(id, { ws = wikiStore(), ledger = null, by = "projects:tasks", now = Date.now() } = {}) {
   const pt = require("./project-tasks.js");
   const row = ws.getPage(id);
@@ -305,7 +306,7 @@ function refreshPageTasks(id, { ws = wikiStore(), ledger = null, by = "projects:
   if (!block) return false;
   const fm = frontmatterOf(row);
   const status = STATUSES.includes(fm.project_status) ? fm.project_status : "active";
-  const section = pt.injectTasks(block, pt.renderTasksSection(ledger || pt.load(), id, { now }));
+  const section = pt.injectCode(block, ledger || pt.load(), id, { now });
   if (section === block) return false;
   const next = renderBlock(row.raw_md, { section, status, today: now });
   const out = ws.savePage(row.basename || id, next, { editedBy: by });

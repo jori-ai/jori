@@ -289,3 +289,19 @@ test("a threaded reply's prompt quotes the message replied to and marks its ques
   assert.ok(p.includes("[1] (asked") && p.split("\n").find((l) => l.startsWith("[1]")).includes("THE MESSAGE THE USER REPLIED TO"));
   assert.ok(!p.split("\n").find((l) => l.startsWith("[2]")).includes("REPLIED TO"));
 });
+
+// 2026-12-03: a typed answer to a stop card ("On the ferry") reached the
+// chat agent with no hint and was filed as a hum answer; the visit stayed open and was asked again.
+test("a typed reply to a stop card names the visit and the findme command that files it", () => {
+  const vid = "11111111-2222-3333-4444-555555555555";
+  for (const kind of ["location_stop", "location_ask"]) {
+    const card = { content: "Where was this?", metadata: { choices: JSON.stringify({ v: 1, kind, ref: vid, options: [{ label: "Cafe One" }], subject: { start: "2026-12-03T14:39:00Z", end: "2026-12-03T17:31:00Z" } }) } };
+    const hint = cardReplyHint(card);
+    assert.match(hint, new RegExp(`Stop question ${vid}`));
+    assert.match(hint, new RegExp(`bin/findme resolve ${vid} `));
+    assert.match(hint, new RegExp(`bin/findme note ${vid} `));
+    assert.match(hint, /do NOT use hum-answer/);
+  }
+  // no ref, nothing to file against
+  assert.equal(cardReplyHint({ metadata: { choices: { kind: "location_stop", options: [] } } }), "");
+});

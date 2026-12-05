@@ -149,6 +149,9 @@ and `up_at` is the first good sweep, so each time is good to about one sweep
 than the hold or the DOWN_AFTER bar never goes DOWN and is not logged.
 `home-devices outages` reads it back.
 
+A home's internet outage is ONE email down and ONE back, not one per device:
+see group_by_site.
+
 Alerts go out as ONE email per sweep via email-send to the instance owner
 (`alert_to` in the roster overrides); if the send fails (e.g. the site's
 internet is down, which minibeat reports separately) they stay queued in the
@@ -959,7 +962,17 @@ def send_email(cfg, events):
     ups = [e for e in events if e["kind"] == "up"]
     lows = [e for e in events if e["kind"] == "battery"]
     charged = [e for e in events if e["kind"] == "recharged"]
-    if lows and not (downs or ups):
+    site_downs = [e for e in events if e["kind"] == "site_down"]
+    site_ups = [e for e in events if e["kind"] == "site_up"]
+    if site_downs or site_ups:
+        parts = []
+        if site_downs:
+            parts.append("Internet down at " + ", ".join(e["site"] for e in site_downs))
+        for e in site_ups:
+            parts.append(f"Internet back at {e['site']} (down {fmt_span(_mins(e['since'], e['at']) * 60)})")
+        others = len(downs) + len(ups) + len(lows) + len(charged)
+        subj = "; ".join(parts) + (f"; {others} other device alert{'s' if others != 1 else ''}" if others else "")
+    elif lows and not (downs or ups):
         subj = "Low battery: " + "; ".join("%s %s%%" % (describe(e), e["pct"]) for e in lows)
     elif charged and not (downs or ups or lows):
         subj = f"Recharged: {'; '.join(describe(e) for e in charged)}"
@@ -973,6 +986,27 @@ def send_email(cfg, events):
         subj = subj[:117] + "..."
     causes = {s.get("label", k): s.get("unreachable_cause") for k, s in cfg.get("sites", {}).items()}
     lines = []
+    if site_downs:
+        lines.append("INTERNET DOWN")
+        for e in site_downs:
+            key = e.get("site_key")
+            lines.append(f"  - {e['site']}: down since {local_time(e['at'])} ({e['cause']}: {e['detail']})")
+            cause = (cfg.get("sites", {}).get(key) or {}).get("unreachable_cause")
+            if cause:
+                lines.append(f"    {cause}")
+            if e.get("note"):
+                lines.append(f"    {e['note']}")
+            lines.append(f"    The devices there go offline with it, so they won't each email: one email when {e['site']}'s internet is back.")
+        lines.append("")
+    if site_ups:
+        lines.append("INTERNET BACK")
+        for e in site_ups:
+            lines.append(f"  - {e['site']}: back at {local_time(e['at'])}, down since {local_time(e['since'])} ({fmt_span(_mins(e['since'], e['at']) * 60)})")
+            if e.get("still_down"):
+                lines.append(f"    Still offline since the internet came back: {', '.join(e['still_down'])}. Each one emails on its own when it returns.")
+            else:
+                lines.append("    Every device there is back online.")
+        lines.append("")
     if downs:
         lines.append("OFFLINE")
         for e in downs:
@@ -1043,6 +1077,136 @@ def log_outages(rows):
                 f.write(json.dumps(r) + "\n")
     except OSError as e:
         print(f"outage log not written: {e}", file=sys.stderr)
+
+
+# ── One email per home when its internet goes ──────────────────────────────
+#
+# When a home's internet drops, every device there drops with it, each on its
+# own clock (the anchor after 3 sweeps, Ring's cloud a few minutes later, a
+# lock with a hold later still), and each came back on its own clock too. That
+# was an Offline email per device and a Back online email per device for one
+# outage. The owner, 2026-12-03: "If the internet drops at any property we
+# need a single email saying the internet to that property is down - not
+# multiple emails about each device."
+#
+# So a site has an internet SIGNAL: its anchor (a remote site's routed device,
+# a router site's router), its `ttlock_internet` entry, or any entry marked
+# `internet: true`. A site with no signal falls back to "every immediate-tier
+# device there is DOWN" (at least 2 of them).
+#
+#   - While a site's signal is failing but not yet DOWN, a device's DOWN at
+#     that site is held (at most HOLD_MIN), so a camera that trips one sweep
+#     before the anchor does not get its own email.
+#   - When the signal goes DOWN: ONE "Internet down at <home>" event, and every
+#     device DOWN at that site (held, queued or still to come) is folded into
+#     it instead of emailed.
+#   - When the signal is back: the home is "recovering" until every folded
+#     device is back too, or SETTLE_MIN has passed, so the devices that
+#     reconnect a few minutes after the line does are not each a Back online
+#     email. Then ONE "Internet back at <home>" event, naming any device still
+#     offline; from then on those are watched one by one again.
+#   - A signal that drops again while recovering is the same outage.
+#
+# Every device still gets its own outage-log rows and `status` line; only the
+# email is grouped. The site's state is state["sites"][key].
+
+HOLD_MIN = 10
+SETTLE_MIN = 10
+
+
+def site_signals(cfg, key):
+    return [d for d in cfg.get("devices", []) if d.get("site") == key and d.get("tier") != "daily"
+            and (d.get("internet") or d.get("anchor") or d.get("check") in ("router", "ttlock_internet"))]
+
+
+def _ev_site(e, by_label):
+    return e.get("site_key") or by_label.get(e.get("site"))
+
+
+def _mins(a, b):
+    return (dt.datetime.fromisoformat(b) - dt.datetime.fromisoformat(a)).total_seconds() / 60
+
+
+def group_by_site(cfg, state, t):
+    sites = cfg.get("sites", {})
+    by_label = {v.get("label", k): k for k, v in sites.items()}
+    devs = state["devices"]
+    sstate = state.setdefault("sites", {})
+    held = state.setdefault("held", [])
+    pending = state["pending"]
+    for key, site in sites.items():
+        label = site.get("label", key)
+        immediate = [d for d in cfg.get("devices", []) if d.get("site") == key and d.get("tier") != "daily"]
+        if not immediate:
+            continue
+        signals = site_signals(cfg, key)
+        st = lambda d: devs.get(d["name"], {})
+        if signals:
+            down_sigs = [d for d in signals if st(d).get("status") == "down"]
+            sig_down = bool(down_sigs)
+            failing = any(st(d).get("status") == "up" and st(d).get("fails") for d in signals)
+        else:
+            down_sigs = [d for d in immediate if st(d).get("status") == "down"]
+            sig_down = len(immediate) >= 2 and len(down_sigs) == len(immediate)
+            failing = len(immediate) >= 2 and any(st(d).get("status") == "up" and st(d).get("fails") for d in immediate)
+        mine = lambda e: _ev_site(e, by_label) == key and e.get("kind") in ("down", "up")
+        s = sstate.get(key)
+
+        if sig_down and (not s or s.get("status") == "recovering"):
+            if s:  # dropped again while recovering: the same outage
+                s["status"] = "down"
+                s.pop("back_at", None)
+            else:
+                since = min((st(d).get("since") or t) for d in down_sigs)
+                cause = down_sigs[0]
+                s = sstate[key] = {"status": "down", "since": since, "folded": []}
+                pending.append({"kind": "site_down", "site": label, "site_key": key, "at": since,
+                                "cause": cause["name"], "detail": st(cause).get("detail", ""),
+                                "last_seen": st(cause).get("last_seen"),
+                                **({"note": cause["down_note"]} if cause.get("down_note") else {})})
+        if s and s["status"] in ("down", "recovering"):
+            # Fold this site's device events (queued, held, or new) into the outage.
+            for q in (pending, held):
+                keep = []
+                for e in q:
+                    if mine(e):
+                        if e["kind"] == "down" and e["name"] not in s["folded"]:
+                            s["folded"].append(e["name"])
+                        elif e["kind"] == "up" and e["name"] not in s["folded"]:
+                            keep.append(e)  # announced down before the outage: its return is news
+                        continue
+                    keep.append(e)
+                q[:] = keep
+            if s["status"] == "down" and not sig_down:
+                s["status"], s["back_at"] = "recovering", t
+            if s["status"] == "recovering":
+                still = [n for n in s["folded"] if devs.get(n, {}).get("status") == "down"]
+                if not still or _mins(s["back_at"], t) >= SETTLE_MIN:
+                    pending.append({"kind": "site_up", "site": label, "site_key": key, "since": s["since"],
+                                    "at": s["back_at"], "still_down": still})
+                    del sstate[key]
+            continue
+
+        # No outage: hold this site's device DOWNs while its signal is failing.
+        if failing:
+            for e in [e for e in pending if mine(e) and e["kind"] == "down"]:
+                pending.remove(e)
+                held.append({**e, "held_at": t})
+        keep = []
+        for e in held:
+            if _ev_site(e, by_label) == key and (not failing or _mins(e.get("held_at", t), t) >= HOLD_MIN):
+                e = {k: v for k, v in e.items() if k != "held_at"}
+                pending.append(e)
+            else:
+                keep.append(e)
+        held[:] = keep
+    # Sites dropped from the roster take their state with them.
+    for key in [k for k in sstate if k not in sites]:
+        del sstate[key]
+    if not held:
+        state.pop("held", None)
+    if not sstate:
+        state.pop("sites", None)
 
 
 # ── The daily tier ─────────────────────────────────────────────────────────
@@ -1297,7 +1461,8 @@ def _sweep(args, cfg):
     outage_rows = []
     for d in roster:
         name = d["name"]
-        tag = {"site": labels.get(d["site"], d["site"]), "anchor": bool(d.get("anchor") or d.get("check") == "router")}
+        tag = {"site": labels.get(d["site"], d["site"]), "site_key": d["site"],
+               "anchor": bool(d.get("anchor") or d.get("check") == "router")}
         daily = d.get("tier") == "daily"
         # A daily-tier change waits for the daily summary (flush_daily); the
         # rest is emailed now.
@@ -1343,6 +1508,7 @@ def _sweep(args, cfg):
     names = {d["name"] for d in roster}
     state["devices"] = {k: v for k, v in state["devices"].items() if k in names}
     state["last_sweep"] = t
+    group_by_site(cfg, state, t)
 
     thresh = cfg.get("ring_battery_alert_pct")
     ring = ring_connections(cfg) if thresh and any(d.get("check") == "ring" for d in roster) else None
@@ -1406,6 +1572,12 @@ def cmd_status(_args, cfg):
         print(f"daily tier, waiting for the summary: {len(state['daily_events'])} change(s)")
     for rname, b in sorted(state.get("ring_battery", {}).items()):
         print(f"  batt {rname:28} {b.get('pct')}%{'  (low-battery alert sent)' if b.get('alerted') else ''}")
+    labels = {k: v.get("label", k) for k, v in cfg.get("sites", {}).items()}
+    for key, ss in sorted(state.get("sites", {}).items()):
+        what = "internet DOWN" if ss["status"] == "down" else f"internet back {local_time(ss['back_at'])}, waiting for its devices"
+        print(f"  site {labels.get(key, key)}: {what} (since {local_time(ss['since'])}); folded: {', '.join(ss['folded']) or 'none'}")
+    if state.get("held"):
+        print(f"held while their home's internet is in doubt: {', '.join(e['name'] for e in state['held'])}")
     if state.get("pending"):
         print(f"queued, not yet emailed: {len(state['pending'])}")
 

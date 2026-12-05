@@ -343,3 +343,94 @@ test("the email and the wiki page print a continuation's prose under its own hea
   assert.ok(!render.assemble(skeleton, { prose: { "s-1": "MORNING" } }).includes("{{PROSE"));
   assert.ok(!render.assemble(skeleton, { prose: { "s-1~1": "NOT PRINTED" } }).includes("NOT PRINTED"));
 });
+
+// A meeting its record says only PARTLY happened is not worded as one that took place. A recurring
+// video call whose room was open 21 minutes with only the user in it (the invitee had declined) read
+// "took place on Zoom" under "Events not matched", and as a plain block with no word of it inside a
+// stop, so the review rejected the day. The block's line and the unmatched list now say it only
+// partly took place; the record's own reason is not printed (the review's fact sheet does not carry
+// it for a meeting that happened, so a printed reason reads as invented) and is the narrator's to use.
+// JORI_RECORD_PARTLY_NOTE=0 restores the plain wording.
+const PARTLY_REASON = "The room was open 10:00-10:21am with only you in it; Pat declined the invite and no one else joined.";
+const partlyRecord = (over = {}) => ({ summary: "Sync with Pat", calendar: { start: iso("10:00"), end: iso("10:30"), location: "https://zoom.example/j/1" },
+  happened: { value: "partly" }, where: { mode: "virtual", platform: "zoom", stop_id: "s-1" },
+  start: iso("10:00"), end: iso("10:21"), participants: { names: [] }, what: null, reason: PARTLY_REASON, ...over });
+const partlyDay = (rec, withStop = true) => ({ date: "2026-11-25", tz: TZ, tzs: [TZ],
+  stops: withStop ? [stop("s-1", "08:00", "18:00", "Home", { address: "12 Palm Way, Springfield" })] : [],
+  travel_legs: [], unmatched_calendar_events: [], calendar_busy: [], meeting_records: { status: "ok", records: [rec] } });
+const flatText = (html) => html.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ");
+
+test("a partly-held meeting block says it only partly took place, and does not print the record's reason", () => {
+  const d = partlyDay(partlyRecord());
+  const page = flatText(render.assemble(render.buildSkeleton(d, {}), { prose: {} }));
+  assert.match(page, /Sync with Pat · 21 min · on Zoom, while at Home Only partly took place\./);
+  assert.ok(!/declined|no one else joined/.test(page), page);
+  const md = render.buildMarkdown(d, { prose: {} });
+  assert.match(md, /Only partly took place\./);
+  assert.ok(!/declined/.test(md), md);
+});
+
+test("a meeting that fully happened keeps its own line and gains no partly note", () => {
+  const d = partlyDay(partlyRecord({ happened: { value: "yes" }, what: { text: "You went over the plan." }, participants: { names: ["Pat"] } }));
+  const page = flatText(render.assemble(render.buildSkeleton(d, {}), { prose: {} }));
+  assert.match(page, /You went over the plan\./);
+  assert.ok(!/partly/i.test(page), page);
+});
+
+test("a partly-held meeting with its own line keeps it and adds that it only partly took place", () => {
+  const page = flatText(render.assemble(render.buildSkeleton(partlyDay(partlyRecord({ what: { text: "You looked at the roadmap alone." } })), {}), { prose: {} }));
+  assert.match(page, /You looked at the roadmap alone\. Only partly took place\./);
+});
+
+test("a partly-held meeting no stop holds is listed as only partly taking place, never as taking place", () => {
+  const d = partlyDay(partlyRecord({ where: { mode: "virtual", platform: "zoom", stop_id: null } }), false);
+  const listed = eventsNotMatched(d);
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0]._note, "only partly took place on Zoom");
+});
+
+test("JORI_RECORD_PARTLY_NOTE=0 restores the plain wording", () => {
+  process.env.JORI_RECORD_PARTLY_NOTE = "0";
+  try {
+    assert.equal(eventsNotMatched(partlyDay(partlyRecord({ where: { mode: "virtual", platform: "zoom", stop_id: null } }), false))[0]._note, "took place on Zoom");
+    assert.ok(!/partly/i.test(flatText(render.assemble(render.buildSkeleton(partlyDay(partlyRecord()), {}), { prose: {} }))));
+  } finally { delete process.env.JORI_RECORD_PARTLY_NOTE; }
+});
+
+// A call the call reader left out because the other side never joined is measured evidence: a
+// meeting record that reads the same slot as "partly" (the room open with only the user in it) is not
+// drawn as a meeting block. The day printed the block, "1 meeting" in its caption and the call
+// reader's own note that nobody joined, and the review rejected it as a contradiction.
+// JORI_RECORD_LEFT_OUT=0 restores drawing it.
+const LEFT_OUT = { start: new Date(iso("10:00")).toISOString(), end: new Date(iso("10:30")).toISOString(), why: "Zoom shows Pat never joined your room then" };
+const leftOutDay = (rec, left = [LEFT_OUT]) => ({ ...partlyDay(rec), calls_left_out: left });
+
+test("a partly record for a call the call reader left out is listed with its note, not drawn as a meeting", () => {
+  const d = leftOutDay(partlyRecord());
+  assert.equal(attendedEvents(d).byStop["s-1"], undefined);
+  const page = flatText(render.assemble(render.buildSkeleton({ ...d, map_url: "https://example.test/map.png" }, {}), { prose: {} }));
+  assert.ok(!/Sync with Pat · 21 min/.test(page), page);
+  assert.ok(!/meeting/.test(page.match(/\d+ stops?[^<]{0,40}/)?.[0] || ""), page);
+  const listed = eventsNotMatched(d);
+  assert.equal(listed.length, 1);
+  assert.equal(listed[0]._note, "did not take place as a call (Zoom shows Pat never joined your room then)");
+  assert.ok(!listed[0]._untimed);
+  // the plan's own hour, not the room's measured one
+  assert.equal(listed[0].start, iso("10:00"));
+  assert.equal(listed[0].end, iso("10:30"));
+});
+
+test("the user's own word on the record outranks the call reader's left-out note, and a yes record is untouched", () => {
+  const said = leftOutDay(partlyRecord({ corrected_by: [{ text: "we talked in the room anyway" }] }));
+  assert.equal(attendedEvents(said).byStop["s-1"].length, 1);
+  const yes = leftOutDay(partlyRecord({ happened: { value: "yes" }, what: { text: "You talked." }, participants: { names: ["Pat"] } }));
+  assert.equal(attendedEvents(yes).byStop["s-1"].length, 1);
+});
+
+test("a left-out call for another hour does not hide a partly record, and the switch restores drawing it", () => {
+  const other = leftOutDay(partlyRecord(), [{ start: new Date(iso("15:00")).toISOString(), end: new Date(iso("15:30")).toISOString(), why: "x" }]);
+  assert.equal(attendedEvents(other).byStop["s-1"].length, 1);
+  process.env.JORI_RECORD_LEFT_OUT = "0";
+  try { assert.equal(attendedEvents(leftOutDay(partlyRecord())).byStop["s-1"].length, 1); }
+  finally { delete process.env.JORI_RECORD_LEFT_OUT; }
+});

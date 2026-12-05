@@ -5,7 +5,10 @@
 # trigger-daily-summary-fix.sh), which then set JORI_BRAKE_DECIDED=1 so the
 # runner does not ask a second time.
 #
-#   allowance_gate <job> [<key>]
+#   allowance_gate <job> [<key> [<tier>]]
+#     <tier> (opus|sonnet|haiku) is the model family this run will use, for a job
+#     that runs on more than one: the governor prices the run from that family's
+#     runs (bin/allowance-brake check --tier).
 #     sets BRAKE_RC     0 run · 3 hold · 4 run on the cheaper model
 #          BRAKE_REASON the governor's one-line why
 #          BRAKE_MODEL  the full model id to use when BRAKE_RC=4 (else empty)
@@ -17,11 +20,11 @@
 ALLOWANCE_HELD_RC=75
 
 allowance_gate() {
-  local job="$1" key="${2:-}" out
+  local job="$1" key="${2:-}" tier="${3:-}" out
   BRAKE_RC=0; BRAKE_REASON=""; BRAKE_MODEL=""; BRAKE_EFFORT=""
   local brake="${JORI_INSTALL_TOOLS:?}/bin/allowance-brake"
   [ -x "$brake" ] || return 0
-  out="$("$brake" check "$job" --json ${key:+--key "$key"} 2>/dev/null)"
+  out="$("$brake" check "$job" --json ${key:+--key "$key"} ${tier:+--tier "$tier"} 2>/dev/null)"
   BRAKE_RC=$?
   case "$BRAKE_RC" in 0|3|4) ;; *) BRAKE_RC=0 ;; esac
   # One JSON line; node is on PATH in every caller (the signed ~/.local/node build).

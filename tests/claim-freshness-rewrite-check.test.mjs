@@ -292,3 +292,157 @@ test("both adjudicator prompts carry the rewrite limits, and the vintage case is
   assert.ok(cf.REWRITE_LIMITS.includes("when the evidence is undated, any dated row"), "undated replies keep dated-row corrections");
   assert.ok(sol.includes("Case (b) IS available here"));
 });
+
+// ─── the user's newest word stands (weekly review 2026-12-03) ─────────────
+//
+// Replay of a real chat, in neutral words. The user set a limit, raised it
+// eight minutes later, and the conversation moved on for ten more rows. A
+// reply then quoted the raised limit; memory surfaced only the first one, the
+// adjudicator "corrected" the reply back to it, and the rewrite check accepted
+// that as the user's own word: the exchange it read was the last four rows,
+// and the raise was eleven rows back.
+
+const T = (hhmm) => `2026-11-27T${hhmm}:00.000Z`;
+const NOW_MS = Date.parse(T("16:46"));
+const LIMIT_CHAT = [ // newest first, as the phone channel reads them
+  { role: "user", content: "Warmer", created_at: T("16:45") },
+  { role: "assistant", content: "Warmer it is. The coast beats the north on that.", created_at: T("16:45") },
+  { role: "user", content: "The coast is a stronger option than the north because of the colder.", created_at: T("16:45") },
+  { role: "assistant", content: "That leaves the coast, the islands and the north.", created_at: T("16:44") },
+  { role: "assistant", content: "…", created_at: T("16:44"), metadata: { is_ack: "1" } },
+  { role: "user", content: "Same for the capital. We have also just been to the lakes.", created_at: T("16:44") },
+  { role: "assistant", content: "The old town is off the list.", created_at: T("16:43") },
+  { role: "user", content: "We have all been to the old town together. Take it off.", created_at: T("16:43") },
+  { role: "assistant", content: "Understood: a place the dog can come to beats one it cannot.", created_at: T("16:43") },
+  { role: "user", content: "A destination we can take the dog to is better.", created_at: T("16:43") },
+  { role: "assistant", content: "Results for an 8-hour cap, ranked.", created_at: T("16:43") },
+  { role: "assistant", content: "Eight hours it is. I'm re-checking schedules both ways.", created_at: T("16:42") },
+  { role: "user", content: "Let's raise it to 8 hours", created_at: T("16:42") },
+  { role: "assistant", content: "Noted: under 7 hours, and nonstop preferred.", created_at: T("16:35") },
+  { role: "user", content: "Trips need to stay under 7 hours of flying.", created_at: T("16:34") },
+  { role: "user", content: "An idea from the morning, long before.", created_at: T("15:30") },
+];
+const CAP_REPLY = "Agreed: the coast beats the north on weather. If it is still fresh for you, I'll check the coast's return flight against your 8-hour cap.";
+
+test("the exchange covers the last 45 minutes with times, so a raised limit is in view", () => {
+  const ex = cf.renderExchange(LIMIT_CHAT, { nowMs: NOW_MS, ownerLabel: "User", assistantLabel: "Jori" });
+  const lines = ex.split("\n");
+  assert.ok(ex.includes("[2026-11-27 16:42 UTC] User: Let's raise it to 8 hours"), "the raise, eleven rows back, is there with its time");
+  assert.ok(ex.includes("[2026-11-27 16:34 UTC] User: Trips need to stay under 7 hours of flying."), "and the limit it raised");
+  assert.ok(lines.indexOf(lines.find((l) => l.includes("under 7 hours"))) < lines.indexOf(lines.find((l) => l.includes("raise it to 8"))), "oldest first");
+  assert.equal(lines.at(-1), "[2026-11-27 16:45 UTC] User: Warmer", "the newest line is what they just said");
+  assert.ok(!ex.includes("An idea from the morning"), "a row older than the window stays out");
+  assert.ok(!ex.includes("…"), "acks are skipped");
+});
+
+test("the exchange keeps at least the newest four rows, and a cap drops the oldest lines first", () => {
+  const quiet = [
+    { role: "user", content: "and the hotel?", created_at: T("16:45") },
+    { role: "assistant", content: "Booked for the 3rd.", created_at: T("09:00") },
+    { role: "user", content: "Book the hotel.", created_at: T("08:59") },
+    { role: "assistant", content: "Which nights?", created_at: T("08:58") },
+    { role: "user", content: "older still", created_at: T("08:00") },
+  ];
+  const ex = cf.renderExchange(quiet, { nowMs: NOW_MS, ownerLabel: "User", assistantLabel: "Jori" }).split("\n");
+  assert.equal(ex.length, 4, "a quiet chat still gives the last four rows");
+  const long = Array.from({ length: 40 }, (_, i) => ({ role: "user", content: `line ${i} ` + "x".repeat(400), created_at: T("16:40") }));
+  const capped = cf.renderExchange(long, { nowMs: NOW_MS, ownerLabel: "User" });
+  assert.ok(capped.length <= cf.EXCHANGE_MAX_CHARS);
+  assert.ok(capped.split("\n").at(-1).includes("line 0 "), "the newest line survives the cap");
+});
+
+test("a rewrite back to a limit the user later raised is rejected as superseded; the reply stands", async () => {
+  stage({ claims: ["the cap is 8 hours"], rewrite: CAP_REPLY.replace("8-hour", "7-hour"),
+    rows: [{ source: "chat", title: "chat", snippet: "Trips need to stay under 7 hours of flying.", created_at: T("16:34") }],
+    check: { verdict: "reject", kind: "superseded_by_newer", reason: "'Let's raise it to 8 hours' at 16:42 revised the 16:34 limit" } });
+  const conversation = cf.renderExchange(LIMIT_CHAT, { nowMs: NOW_MS, ownerLabel: "User", assistantLabel: "Jori" });
+  const out = await reply(CAP_REPLY, conversation);
+  assert.equal(out.verdict, "pass");
+  assert.equal(out.corrected_text, undefined, "the 8-hour reply is not overwritten");
+  assert.ok(out.reasons.includes("rewrite_rejected:superseded_by_newer"), out.reasons.join(" | "));
+  const [p] = prompts("check");
+  assert.ok(p.includes("[2026-11-27 16:42 UTC] User: Let's raise it to 8 hours"), "the checker sees the later word, with its time");
+  assert.ok(p.includes("superseded_by_newer —") && p.includes("the LATER line is their word on it"), "and is told the newest word stands");
+  assert.ok(cf.REWRITE_REJECT_KINDS.includes("superseded_by_newer"));
+});
+
+test("a long exchange reaches the gate with its newest end kept", async () => {
+  stage({ claims: [], rewrite: "", check: null });
+  const head = "User: " + "early ".repeat(1500);
+  await reply("ok.", `${head}\nUser: the newest line`);
+  const [p] = prompts("extract");
+  assert.ok(p.includes("User: the newest line"), "the cap trims the oldest end, never the newest");
+});
+
+// ─── a drop or rewrite must rest on the same matter, decided ──────────────
+//
+// Replay in neutral words: a proactive question about retiring one review's
+// old suggestions was dropped on the user's weeks-old musing that the questions might
+// not be needed at all, written about a different review. The adjudicator now
+// names the row and says whether it is the same matter and whether it is a
+// musing; code reads only those two flags.
+
+const BACKLOG_Q = { text: "Your weekly review has a pile of unanswered suggestions that keeps growing, and none has ever been closed. Retire the ones older than 45 days that got no answer?", subject: "hum:decisions:imp:review-backlog" };
+function adjudicateDrop(evidence) {
+  process.env.STUB_EXTRACT = JSON.stringify({ claims: [{ claim: "none of the review's suggestions has ever been closed", why_mutable: "the user may have decided", memory_query: "has the user decided about old review suggestions" }] });
+  const v = { verdict: "drop", reason: "Chat 2026-11-08: the user said every review starts over" };
+  if (evidence !== undefined) v.evidence = evidence;
+  process.env.STUB_ADJUDICATE = JSON.stringify(v);
+  process.env.STUB_CHECK = "";
+  process.env.FAKE_RECALL = JSON.stringify({ results: [{ source: "chat", title: "chat", snippet: "same answer for the rest of these. perhaps the questions aren't needed at all...", created_at: "2026-11-08T16:03:33Z" }], sources: ["chat"] });
+}
+
+test("a drop resting on a remark about a different matter is not acted on; the question goes out", async () => {
+  adjudicateDrop({ quote: "perhaps the questions aren't needed at all", date: "2026-11-08T16:03", same_subject: false, tentative: true });
+  const out = await cf.checkFreshness(BACKLOG_Q);
+  assert.equal(out.verdict, "pass");
+  assert.ok(out.reasons.includes("evidence_not_decisive:drop:different_subject"), out.reasons.join(" | "));
+  assert.equal(readJsonl(LOG).at(-1).evidence.quote, "perhaps the questions aren't needed at all", "the row it rested on is logged");
+});
+
+test("a drop resting on a 'maybe' about the same matter is not acted on either", async () => {
+  adjudicateDrop({ quote: "maybe we can retire them", date: "2026-11-20T10:00", same_subject: true, tentative: "true" });
+  const out = await cf.checkFreshness(BACKLOG_Q);
+  assert.equal(out.verdict, "pass");
+  assert.ok(out.reasons.includes("evidence_not_decisive:drop:tentative"));
+});
+
+test("a real dismissal of this very warning still drops it", async () => {
+  adjudicateDrop({ quote: "Skip that one, not worth a mention.", date: "2026-11-28T14:02", same_subject: true, tentative: false });
+  const out = await cf.checkFreshness({ text: "Heads up: the car return at 11:00 is after your 9:43 flight on Dec 5.", created_at: new Date(Date.now() - 2 * 864e5).toISOString(), subject: "hum:calendar:conflict" });
+  assert.equal(out.verdict, "drop");
+  assert.ok(!out.reasons.some((r) => r.startsWith("evidence_not_decisive")));
+});
+
+test("a drop with no row behind it (a rule, or silence), or with the field left out, stands as before", async () => {
+  for (const evidence of [null, undefined, "the row"]) {
+    adjudicateDrop(evidence);
+    const out = await cf.checkFreshness(BACKLOG_Q);
+    assert.equal(out.verdict, "drop", `evidence ${JSON.stringify(evidence)}`);
+  }
+});
+
+test("a rewrite resting on a musing sends the original, and the rewrite check is never asked", async () => {
+  stage({ claims: ["x"], rewrite: "As of Monday, x is off.", check: { verdict: "accept", kind: "dated_or_removed", reason: "r" } });
+  process.env.STUB_ADJUDICATE = JSON.stringify({ verdict: "rewrite", reason: "r", corrected_text: "As of Monday, x is off.", evidence: { quote: "we might drop x", date: "2026-11-30", same_subject: true, tentative: true } });
+  const out = await reply("x is on.", "User: and x?");
+  assert.equal(out.verdict, "pass");
+  assert.equal(out.corrected_text, undefined);
+  assert.ok(out.reasons.includes("evidence_not_decisive:rewrite:tentative"));
+  assert.equal(prompts("check").length, 0);
+});
+
+test("JORI_CF_EVIDENCE_GATE=0 restores acting on any drop", async () => {
+  adjudicateDrop({ quote: "perhaps the questions aren't needed at all", date: "2026-11-08", same_subject: false, tentative: true });
+  process.env.JORI_CF_EVIDENCE_GATE = "0";
+  try {
+    assert.equal((await cf.checkFreshness(BACKLOG_Q)).verdict, "drop");
+  } finally { delete process.env.JORI_CF_EVIDENCE_GATE; }
+});
+
+test("the adjudicator is asked to name its row and judge subject and tentativeness", () => {
+  const p = cf.ADJUDICATE_PROMPT("b", "2026-10-17T00:00:00Z", "2026-10-20T00:00:00Z", "c", false);
+  assert.ok(p.includes('"evidence":null|{"quote"') && p.includes("same_subject — ") && p.includes("tentative — "));
+  assert.deepEqual(cf.normalizeEvidence({ same_subject: "false", tentative: false, quote: "q" }), { quote: "q", date: "", same_subject: false, tentative: false });
+  assert.equal(cf.evidenceWeakness(cf.normalizeEvidence({ same_subject: true })), null, "unknown tentativeness is not a musing");
+});

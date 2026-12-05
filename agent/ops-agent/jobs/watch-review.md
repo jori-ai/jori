@@ -15,7 +15,7 @@ Then fix what's broken and keep a trend line.
 ## Inputs (gathered by the trigger before you run)
 
 Today's date is the newest `data/watch-review/<YYYY-MM-DD>-stats.json`.
-- `<day>-stats.json`: `watch stats --days 7 --json`. It covers engine liveness, watches created (`created_by`), decisions (verdict and decider: `jev` or `legacy` = Sonnet), questions asked/answered, and firings. Firings include delivery `sent`/`suppressed` (the precheck held it back) plus reasons, lateness, never-delivered, the user's reactions and task completion. It also holds `feedback` (the user's words, via `watch feedback`), `misses` (`watch miss`), `corrections` (`watch confirm|reject`), `retired`, and `per_watch`.
+- `<day>-stats.json`: `watch stats --days 7 --json`. It covers engine liveness, watches created (`created_by`), decisions (verdict and decider: `jev` or `legacy` = Sonnet), questions asked/answered, and firings. Firings include delivery `sent`/`suppressed` (the precheck held it back) plus reasons, lateness, never-delivered, the user's reactions and task completion. It also holds `rechecks` (how often a plan was re-checked because the moment it waits on moved, was late, vanished or passed, and what the model decided: `system/watch.md` § Waiting on Y), `feedback` (the user's words, via `watch feedback`), `misses` (`watch miss`), `corrections` (`watch confirm|reject`), `retired`, and `per_watch`.
 - `<day>-chat.json`: every message the user sent in chat over the last 7 days (`{id, at, text}`).
 - Live detail when needed: `watch list --all --json`, `watch show <id> --json`, `agent/logs/watch.log`, the Jev logs `data/jev-shadow/*.jsonl` (sites `watch-match`, `watch-answer`).
 
@@ -38,6 +38,7 @@ From the stats, flag each of these that is non-empty:
 - **Wrong fires:** `corrections` with `manual:rejected` after a firing, and feedback saying it was the wrong thing.
 - **Misses:** `misses`, and any from Step 1.
 - **Decisions:** `failed` decisions, and a high `legacy` share. Jev below threshold falls back to Sonnet, so that is a question-wording problem in `data/jev-questions/watch-match.json`. Also look at `ask` volume. Read the `watch-match` rows in `jev-shadow` for verdicts that look wrong given the candidate.
+- **Waiting on Y:** `rechecks.failed`, and any reminder whose feedback says it came at the wrong moment ("too late", "we already left"): check that the watch waited on the moment the user named (`when`, an anchor on the trip) rather than a guessed time, and what its re-checks decided (`watch show <id>`).
 - **Usefulness:** reactions, task completion, and the user's feedback words. Note which watches the user clearly valued.
 
 ## Step 3 — Fix (at most 3 per run)

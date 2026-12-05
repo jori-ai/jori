@@ -135,32 +135,28 @@ const log = (msg) => {
 // bounded so a correction cannot arrive minutes after the user has moved on.
 const REPLY_GATE_DEADLINE_MS = 45_000;
 
-// The exchange a reply answers, handed to the gate's claim extractor as
-// "<user>: …" / "Jori: …" lines, oldest first. Read alone, a reply cannot
-// be told apart from a stale status: a reply confirming a name or address the
-// user had just given gets re-checked against stored data and "corrected"
-// away from the user's own words.
-// It reaches the extractor only (see checkFreshness). Fail-soft: on any error,
-// just the user's message, or nothing.
-const REPLY_EXCHANGE_ROWS = 4;
-
+// The exchange a reply answers, handed to the gate's claim extractor and its
+// rewrite check as "[<time> UTC] <user>: …" / "… Jori: …" lines, oldest first.
+// Read alone, a reply cannot be told apart from a stale status: a reply
+// confirming a name or address the user had just given gets re-checked against
+// stored data and "corrected" away from the user's own words.
+// Which rows, and how they are cut: renderExchange in lib/claim-freshness.mjs
+// (every row of the last 45 minutes, at least the newest 4, at most 40, so a
+// later word of the user's is in view when an earlier one is quoted back).
+// Fail-soft: on any error, just the user's message, or nothing.
 async function replyExchange(rowId, repliedTo, channel = "chat") {
   const fallback = repliedTo ? `${OWNER_LABEL}: ${String(repliedTo).slice(0, 500)}` : "";
   try {
+    const { renderExchange, EXCHANGE_MAX_ROWS } = await import("../../lib/claim-freshness.mjs");
     const { data, error } = await supabase
       .from("jori_messages")
-      .select("id, role, content, metadata")
+      .select("id, role, content, metadata, created_at")
       .eq("channel", channel)
       .neq("id", rowId)
       .order("created_at", { ascending: false })
-      .limit(REPLY_EXCHANGE_ROWS * 2);
+      .limit(EXCHANGE_MAX_ROWS * 2);
     if (error || !Array.isArray(data)) return fallback;
-    const rows = data
-      .filter((m) => m?.metadata?.is_ack !== "1" && typeof m.content === "string" && m.content.trim())
-      .slice(0, REPLY_EXCHANGE_ROWS)
-      .reverse();
-    if (!rows.length) return fallback;
-    return rows.map((m) => `${m.role === "user" ? OWNER_LABEL : ASSISTANT}: ${m.content.slice(0, 500)}`).join("\n");
+    return renderExchange(data, { ownerLabel: OWNER_LABEL, assistantLabel: ASSISTANT }) || fallback;
   } catch {
     return fallback;
   }
@@ -647,6 +643,24 @@ async function buildFoundAnswersBlock() {
   }
 }
 
+/**
+ * A typed reply that is NOT threaded to any card, while a "where was this?" card
+ * asked in the last few hours is still unanswered: name the card(s) and the command
+ * that files the answer (lib/open-stop-cards.mjs), as a threaded reply gets. Without
+ * it the agent could file the answer on the wrong visit. Structured card fields only; whether the words answer a
+ * card is the agent's reading. Fail-soft: a missing hint is never worth losing the message.
+ */
+async function buildOpenStopBlock(row) {
+  if (!row || row.reply_to) return "";
+  try {
+    const { findOpenStopCards, openStopHint } = await import("../../lib/open-stop-cards.mjs");
+    return openStopHint(await findOpenStopCards(), REPLY_HINTS);
+  } catch (err) {
+    console.error(`[phone-channel] open stop card hint failed: ${err.message}`);
+    return "";
+  }
+}
+
 async function buildImprovementBlock(row) {
   if (!row?.reply_to) return "";
   try {
@@ -1025,6 +1039,7 @@ async function handleIncomingMessage(row) {
   const replyBlockP = buildReplyBlock(row, tz);
   const humBlockP = buildHumBlock(row, text);
   const improvementBlockP = buildImprovementBlock(row);
+  const openStopBlockP = buildOpenStopBlock(row);
   const foundBlockP = buildFoundAnswersBlock();
 
   // Fire-and-forget; see the header on startAck for the race with the reply.
@@ -1081,8 +1096,8 @@ async function handleIncomingMessage(row) {
     // them into this one message, photos first.
     const shareLine = metadata.source === "share" ? "\n[Shared into Jori from another app via the share sheet]" : ""; // control-scan-ok: the software's name
 
-    const [recallBlock, replyBlock, humBlock, improvementBlock, foundBlock, answerOutcome] =
-      await Promise.all([recallP, replyBlockP, humBlockP, improvementBlockP, foundBlockP, withCap(answerP, ANSWER_ROUTE_CAP_MS, null)]);
+    const [recallBlock, replyBlock, humBlock, improvementBlock, foundBlock, answerOutcome, openStopBlock] =
+      await Promise.all([recallP, replyBlockP, humBlockP, improvementBlockP, foundBlockP, withCap(answerP, ANSWER_ROUTE_CAP_MS, null), openStopBlockP]);
     let answerBlock = "";
     try { answerBlock = (await import("../../lib/answer-router.mjs")).routingBlock(answerOutcome, OWNER_LABEL); } catch { /* the hint is optional */ }
     profLog(msgId, "t1b_context", `recall=${recallBlock ? "yes" : "no"}`);
@@ -1094,7 +1109,7 @@ async function handleIncomingMessage(row) {
     // advances only once this turn has been handed over (live.commit below).
     const live = liveMessagesTurn({ tz: tz !== "unknown" ? tz : null, ownerLabel: OWNER_LABEL });
     profLog(msgId, "t1c_live_messages", `live=${live.block ? "yes" : "no"}`);
-    const builtContent = `${recallBlock}${live.block}${convoBlock}${replyBlock}${humBlock}${improvementBlock}${foundBlock}${answerBlock}New message from ${OWNER}:\n\n${text}\n\n[Current time: ${localTimeStr} ${tzAbbr}]${locationLine}${shareLine}${conversationLine}`;
+    const builtContent = `${recallBlock}${live.block}${convoBlock}${replyBlock}${humBlock}${improvementBlock}${openStopBlock}${foundBlock}${answerBlock}New message from ${OWNER}:\n\n${text}\n\n[Current time: ${localTimeStr} ${tzAbbr}]${locationLine}${shareLine}${conversationLine}`;
     const DISPATCH_URL = process.env.JORI_DISPATCH_URL;
 
     if (DISPATCH_URL) {

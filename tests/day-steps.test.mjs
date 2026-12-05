@@ -1188,3 +1188,74 @@ test("a driving excursion keeps its own distance and is left out of the miles wa
   process.env.JORI_WALKED_COUNTS_DRIVES = "1";
   try { assert.equal(Math.round(printedWalkMeters(d, d.stops)), 1200 + 7000); } finally { delete process.env.JORI_WALKED_COUNTS_DRIVES; }
 });
+
+// A daily sum uploaded before the day's later walks reached it is stale: the header
+// total came out below the walks printed under it. Either device's own count of the
+// day, and the walks the readings found, are a floor under it.
+test("a stale daily sum is lifted to what the readings hold", () => {
+  const d = day();
+  const rs = [
+    ...readings(at(0, 5), at(0, 10), 2, "phone"),
+    ...readings(at(8, 30), at(9), 90, "phone"),     // a 2,700-step walk, both devices carry it
+    ...readings(at(8, 30), at(9), 80, "watch"),
+    ...readings(at(12), at(12, 20), 100, "phone"),  // a 2,000-step walk, the phone only
+    ...readings(at(23, 50), at(23, 55), 2, "phone"),
+  ];
+  const st = annotateDaySteps(d, rs, 3000, { startMs: at(0), endMs: at(24) });
+  const inWalks = st.walks.reduce((a, w) => a + w.steps, 0);
+  assert.ok(inWalks >= 4700, "the walks add up to more than the stale sum");
+  assert.equal(st.daily_total_stale, 3000);
+  assert.equal(st.total_source, "readings_floor");
+  assert.ok(st.total >= inWalks, "the day's total is never below its walks");
+  assert.equal(st.total, 4720, "the phone's own count of the day");
+  const html = buildSkeleton(d);
+  assert.match(html, /4,720 steps/);
+});
+
+test("a daily sum at or above what the readings hold stands as Apple Health gave it", () => {
+  const d = day();
+  const st = annotateDaySteps(d, [...readings(at(0, 5), at(0, 10), 2), ...readings(at(8, 30), at(9), 90), ...readings(at(23, 50), at(23, 55), 2)],
+    9000, { startMs: at(0), endMs: at(24) });
+  assert.equal(st.total, 9000);
+  assert.equal(st.total_source, "apple_health_daily");
+  assert.equal(st.daily_total_stale, undefined);
+});
+
+test("JORI_STEPS_STALE_DAILY=0 keeps the daily sum even when the readings exceed it", () => {
+  process.env.JORI_STEPS_STALE_DAILY = "0";
+  try {
+    const st = annotateDaySteps(day(), [...readings(at(0, 5), at(0, 10), 2), ...readings(at(8, 30), at(9), 90), ...readings(at(23, 50), at(23, 55), 2)],
+      1000, { startMs: at(0), endMs: at(24) });
+    assert.equal(st.total, 1000);
+    assert.equal(st.total_source, "apple_health_daily");
+  } finally { delete process.env.JORI_STEPS_STALE_DAILY; }
+});
+
+// Apple Health's de-duplicated sum runs a little either side of the busier device's
+// own count; only a sum well under it, or under the printed walks, is stale.
+test("a daily sum a little under the busier device's count stands as Apple Health gave it", () => {
+  const rs = [
+    ...readings(at(0, 5), at(0, 10), 2, "phone"),
+    ...readings(at(8, 30), at(9), 90, "phone"),     // a 2,700-step walk
+    ...readings(at(11), at(15), 8, "phone"),        // about the house: 1,920 more
+    ...readings(at(23, 50), at(23, 55), 2, "phone"),
+  ];
+  const st = annotateDaySteps(day(), rs, 4500, { startMs: at(0), endMs: at(24) });
+  assert.equal(st.total, 4500, "the phone counted about 4,650; 4,500 is Apple's own figure");
+  assert.equal(st.total_source, "apple_health_daily");
+  assert.equal(st.daily_total_stale, undefined);
+});
+
+test("a daily sum under the walks printed beneath it is lifted to them, however close it is to the device's count", () => {
+  const rs = [
+    ...readings(at(0, 5), at(0, 10), 2, "phone"),
+    ...readings(at(8, 30), at(9), 90, "phone"),     // all of the day's steps are this 2,700-step walk
+    ...readings(at(23, 50), at(23, 55), 2, "phone"),
+  ];
+  const st = annotateDaySteps(day(), rs, 2600, { startMs: at(0), endMs: at(24) });
+  const inWalks = st.walks.reduce((a, w) => a + w.steps, 0);
+  assert.equal(inWalks, 2700);
+  assert.equal(st.total_source, "readings_floor");
+  assert.ok(st.total >= inWalks);
+  assert.equal(st.daily_total_stale, 2600);
+});

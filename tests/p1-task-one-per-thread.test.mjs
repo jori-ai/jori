@@ -74,3 +74,35 @@ test("JORI_TASK_COPIES_MERGE=0 never merges a task without our marker", () => {
     assert.deepEqual(out.map(t => t.id), ["one", "two"]);
   } finally { delete process.env.JORI_TASK_COPIES_MERGE; }
 });
+
+test("a burst of copies closed together folds into the earlier closing of the same to-do", () => {
+  // One to-do made in several copies: one is ticked off in the morning, the rest are
+  // cleared in the evening seconds apart. It is one to-do, listed once.
+  const notes = "Book any walkthrough, send the plans";
+  const copy = (id, at, due) => ({ id, title: "Answer the contractor", status: "completed", completed: at, notes, due });
+  const out = selectCompletedTasks([{ title: "My Tasks", tasks: [
+    copy("morning", "2026-10-16T15:07:43Z", "2026-10-16T00:00:00.000Z"),
+    copy("e1", "2026-10-17T01:02:46Z"), copy("e2", "2026-10-17T01:02:47Z"), copy("e3", "2026-10-17T01:02:49Z")] }],
+    "2026-10-16", "Pacific/Honolulu");
+  assert.deepEqual(out.map(t => t.id), ["morning"]);
+  assert.deepEqual(out[0].also_ids, ["e1", "e2", "e3"]);
+});
+
+test("a burst of copies with nothing earlier to fold into keeps its one line", () => {
+  const copy = (id, at) => ({ id, title: "Answer the contractor", status: "completed", completed: at, notes: "n" });
+  const out = selectCompletedTasks([{ title: "My Tasks", tasks: [
+    copy("e1", "2026-10-17T01:02:46Z"), copy("e2", "2026-10-17T01:02:47Z")] }], "2026-10-16", "Pacific/Honolulu");
+  assert.deepEqual(out.map(t => t.id), ["e1"]);
+  assert.deepEqual(out[0].also_ids, ["e2"]);
+});
+
+test("a lone later closing of a to-do closed earlier, or one with different notes, keeps its own line", () => {
+  const t = (id, at, notes) => ({ id, title: "Answer the contractor", status: "completed", completed: at, notes });
+  const lone = selectCompletedTasks([{ title: "My Tasks", tasks: [
+    t("a", "2026-10-16T06:00:00Z", "x"), t("b", "2026-10-16T15:00:00Z", "x")] }], "2026-10-16", "Asia/Jerusalem");
+  assert.deepEqual(lone.map(x => x.id), ["a", "b"]);
+  const differ = selectCompletedTasks([{ title: "My Tasks", tasks: [
+    t("a", "2026-10-16T06:00:00Z", "x"), t("b1", "2026-10-16T15:00:00Z", "y"), t("b2", "2026-10-16T15:00:05Z", "y")] }],
+    "2026-10-16", "Asia/Jerusalem");
+  assert.deepEqual(differ.map(x => x.id), ["a", "b1"], "different notes are a different to-do");
+});

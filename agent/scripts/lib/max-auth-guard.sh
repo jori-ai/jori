@@ -54,9 +54,24 @@ max_auth_scrub() {
 # Sets MAX_AUTH_SUMMARY to a one-line description of what `auth status` said.
 # Returns 0 only for a claude.ai login on a Claude subscription plan.
 max_auth_check() {
-  local claude="$1" out field
+  local claude="$1" out field exp_iso
   out="$("$claude" auth status --json 2>&1)"
   field() { printf '%s' "$out" | grep -oE "\"$1\": *(\"[^\"]*\"|true|false)" | head -n1 | sed -E 's/^[^:]*: *//; s/"//g'; }
+  # MAX_AUTH_LOGIN_EXPIRES: when this sign-in ends, as epoch seconds, from the CLI's
+  # `loginExpiresAt` (an ISO-8601 UTC string, printed by Claude Code 2.1.328; older
+  # builds print none). 0 when absent or unreadable. Reset on every call, and set
+  # before any return below, so a failed check never leaves the last good value.
+  # It never changes what this check accepts or refuses. lib/max-auth-probe.sh
+  # records it for watchdog.sh's renewal heads-up (which used to count days
+  # because it believed the CLI printed no expiry, so a sign-in done by hand was
+  # invisible to it).
+  MAX_AUTH_LOGIN_EXPIRES=0
+  exp_iso="$(field loginExpiresAt || true)"
+  case "$exp_iso" in
+    [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]*)
+      MAX_AUTH_LOGIN_EXPIRES="$(date -j -u -f '%Y-%m-%dT%H:%M:%S' "${exp_iso:0:19}" '+%s' 2>/dev/null || date -u -d "${exp_iso:0:19}Z" '+%s' 2>/dev/null)" || MAX_AUTH_LOGIN_EXPIRES=0
+      case "$MAX_AUTH_LOGIN_EXPIRES" in ''|*[!0-9]*) MAX_AUTH_LOGIN_EXPIRES=0 ;; esac ;;
+  esac
   MAX_AUTH_SUMMARY="loggedIn=$(field loggedIn) authMethod=$(field authMethod) apiProvider=$(field apiProvider) subscription=$(field subscriptionType)"
   [ "$(field loggedIn)" = "true" ] || return 1
   [ "$(field authMethod)" = "claude.ai" ] || return 1

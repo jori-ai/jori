@@ -526,3 +526,151 @@ test("JORI_TOUCH_MERGE_IMPOSSIBLE_KMH=0 reconciles the same-stay hop again", () 
     delete require.cache[require.resolve(modPath)];
   }
 });
+
+// ── A whole day of sailing is one stay aboard, not two stops and a voyage (2026-12-03) ──
+// The shape is a whole day at sea (UTC-5): the phone logged the ship's position as it sailed, about
+// 15 km/h, so the day came out as a stop at sea at 09:32 (named only by its area) and a stop at
+// 21:07 the user had named as the ship, with an 11-hour, 150 km "travel" line between them.
+// mergeSailingStays joins two stops when the travel timeline puts the user at sea across the whole
+// gap, the gap is an hour or more at a ship's pace, and the phone logged fixes there that the street
+// matcher found no ground under. The rest pins what it must leave alone.
+{
+
+
+  const rd = require(path.join(ROOT, "lib/resolve-day.js"));
+  const { mergeSailingStays, sailingAcross, SEA_METRO, GEOMETRY_MATCHED, GEOMETRY_STRAIGHT } = rd._internal;
+
+  const LL = (e, n) => { const p = fakeAt(e, n); return { lat: p.lat, lon: p.lon }; };
+  const U = (iso) => Date.parse(iso);
+  const hm = (ms) => new Date(ms - 5 * 3600_000).toISOString().slice(11, 16);
+  const stop = (id, from, to, place, extra = {}) => ({
+    id, start_ts_ms: U(from), end_ts_ms: U(to), start: hm(U(from)), end: hm(U(to)),
+    duration_min: Math.round((U(to) - U(from)) / 60000),
+    ...LL(0, 0), place, companions: [], photos: [], ...extra,
+  });
+  const leg = (from, to, fixes, routed_m, hole_m) => ({ type: "leg", start_ms: U(from), end_ms: U(to), fixes, routed_m, hole_m });
+  const dwell = (from, to) => ({ type: "dwell", start_ms: U(from), end_ms: U(to) });
+
+  // The voyage on the travel timeline (a stay whose place is SEA_METRO), several days long.
+  const SEA = [{ from_ms: U("2026-03-01T17:00:00Z"), to_ms: U("2026-03-05T23:00:00Z") }];
+  const seaDayPath = (gapLeg = leg("2026-03-03T14:47:00Z", "2026-03-04T02:07:00Z", 81, 0, 86641), source = GEOMETRY_MATCHED) => ({
+    stats: { geometry_source: source },
+    spine: [
+      leg("2026-03-03T05:11:00Z", "2026-03-03T14:32:00Z", 28, 0, 209377),
+      dwell("2026-03-03T14:32:00Z", "2026-03-03T14:47:00Z"),
+      gapLeg,
+      dwell("2026-03-04T02:07:00Z", "2026-03-04T02:25:00Z"),
+    ],
+  });
+  const AREA = { name: "Open water north of the islands", source: "neighborhood", confidence: 0.6 };
+  const SHIP = { name: "The Ship, at sea", source: "user_confirmed", confidence: 1 };
+  const morningAtSea = (extra = {}) => stop("s-1", "2026-03-03T14:32:00Z", "2026-03-03T14:47:00Z", AREA, { ...LL(0, 0), ...extra });
+  const eveningAboard = (extra = {}) => stop("s-2", "2026-03-04T02:07:00Z", "2026-03-04T02:25:00Z", SHIP,
+    { ...LL(0, 150000), companions: ["Paige"], ...extra });
+
+  test("SEA_METRO is the travel timeline's place for a stay at sea", () => {
+    assert.equal(SEA_METRO, "at_sea");
+  });
+
+  test("a whole day at sea is one stay aboard, under the name the user gave it, with no travel line", () => {
+    const { stops, merged } = mergeSailingStays([morningAtSea(), eveningAboard()], seaDayPath(), SEA);
+    assert.equal(stops.length, 1, "one stay");
+    const s = stops[0];
+    assert.equal(s.id, "s-1", "the earlier keeps its id");
+    assert.deepEqual(s.place, SHIP, "the name the user gave wins over the area guess");
+    assert.equal(s.start, "09:32");
+    assert.equal(s.end, "21:25");
+    assert.equal(s.aboard, true);
+    assert.deepEqual(s.companions, ["Paige"]);
+    assert.deepEqual(merged, [{ id: "s-1", name: "The Ship, at sea", was: ["09:32–09:47", "21:07–21:25"], absorbed: ["s-2"], now: "09:32–21:25" }]);
+    assert.deepEqual(rd.buildTravelLegs(stops, seaDayPath()), [], "a single stay has no travel line");
+  });
+
+  test("before the fix the same day had a long travel line between its two stops", () => {
+    const legs = rd.buildTravelLegs([morningAtSea(), eveningAboard()], seaDayPath());
+    assert.equal(legs.length, 1);
+    assert.ok(legs[0].duration_min > 600 && legs[0].distance_km > 140, "the 11-hour, 150 km line");
+  });
+
+  test("off the voyage (no stay at sea on the timeline), nothing is joined", () => {
+    assert.equal(mergeSailingStays([morningAtSea(), eveningAboard()], seaDayPath(), []).stops.length, 2);
+    const before = [{ from_ms: U("2026-03-01T17:00:00Z"), to_ms: U("2026-03-03T20:00:00Z") }];
+    assert.equal(mergeSailingStays([morningAtSea(), eveningAboard()], seaDayPath(), before).stops.length, 2,
+      "the timeline must cover the whole gap");
+  });
+
+  test("street ground under the gap is a ride ashore (a coach tour), not a sail", () => {
+    const coach = leg("2026-03-03T14:47:00Z", "2026-03-04T02:07:00Z", 81, 20000, 0);
+    assert.equal(mergeSailingStays([morningAtSea(), eveningAboard()], seaDayPath(coach), SEA).stops.length, 2);
+  });
+
+  test("with the street matcher down every leg lacks ground, so nothing is judged a sail", () => {
+    assert.equal(mergeSailingStays([morningAtSea(), eveningAboard()], seaDayPath(undefined, GEOMETRY_STRAIGHT), SEA).stops.length, 2);
+  });
+
+  test("a gap the phone logged nothing in is a position jump, handled elsewhere, not a sail", () => {
+    const silent = leg("2026-03-03T14:47:00Z", "2026-03-04T02:07:00Z", 0, 0, 86641);
+    assert.equal(mergeSailingStays([morningAtSea(), eveningAboard()], seaDayPath(silent), SEA).stops.length, 2);
+  });
+
+  test("under an hour between the stops is not a sail", () => {
+    const a = morningAtSea();
+    const b = stop("s-2", "2026-03-03T15:30:00Z", "2026-03-03T16:00:00Z", SHIP, { ...LL(0, 8000) });
+    const dp = { stats: { geometry_source: GEOMETRY_MATCHED }, spine: [leg("2026-03-03T14:47:00Z", "2026-03-03T15:30:00Z", 9, 0, 8000)] };
+    assert.equal(mergeSailingStays([a, b], dp, SEA).stops.length, 2);
+  });
+
+  test("faster than a ship (a flight) is not a sail", () => {
+    const far = eveningAboard({ ...LL(0, 900000) });   // 900 km in 11 h 20 min is about 79 km/h
+    assert.equal(mergeSailingStays([morningAtSea(), far], seaDayPath(), SEA).stops.length, 2);
+  });
+
+  test("two venues ashore with a boat trip between them stay apart", () => {
+    const beach = stop("s-1", "2026-03-03T14:32:00Z", "2026-03-03T14:47:00Z",
+      { name: "Harbor Beach", source: "user_confirmed", confidence: 1 }, { ...LL(0, 0) });
+    const grill = stop("s-2", "2026-03-04T02:07:00Z", "2026-03-04T02:25:00Z",
+      { name: "Reef Grill", source: "google_places", confidence: 0.8 }, { ...LL(0, 30000) });
+    assert.equal(mergeSailingStays([beach, grill], seaDayPath(), SEA).stops.length, 2, "a venue the geocoder found is not bare");
+    const both = stop("s-2", "2026-03-04T02:07:00Z", "2026-03-04T02:25:00Z",
+      { name: "Old Fort", source: "user_confirmed", confidence: 1 }, { ...LL(0, 30000) });
+    assert.equal(mergeSailingStays([beach, both], seaDayPath(), SEA).stops.length, 2, "two places the user named");
+  });
+
+  test("a stop with a calendar event or the user's own words is never absorbed", () => {
+    const withEvent = morningAtSea({ calendar_event: { summary: "Show", start: "2026-03-03T14:30:00Z", end: "2026-03-03T15:00:00Z" } });
+    assert.equal(mergeSailingStays([withEvent, eveningAboard()], seaDayPath(), SEA).stops.length, 2);
+    const withWords = morningAtSea({ his_words: ["we watched the dolphins"] });
+    assert.equal(mergeSailingStays([withWords, eveningAboard()], seaDayPath(), SEA).stops.length, 2);
+  });
+
+  test("two unnamed stops are not joined unless one carries a name the user gave", () => {
+    const bare = (id, from, to, n) => stop(id, from, to, null, { ...LL(0, n) });
+    assert.equal(mergeSailingStays([bare("s-1", "2026-03-03T14:32:00Z", "2026-03-03T14:47:00Z", 0),
+      bare("s-2", "2026-03-04T02:07:00Z", "2026-03-04T02:25:00Z", 150000)], seaDayPath(), SEA).stops.length, 2);
+  });
+
+  test("two stops of one name across a sail are one stay", () => {
+    const a = stop("s-1", "2026-03-03T14:32:00Z", "2026-03-03T14:47:00Z",
+      { name: "The Ship, at sea", source: "confirmed_stop", confidence: 1 }, { ...LL(0, 0) });
+    const { stops } = mergeSailingStays([a, eveningAboard()], seaDayPath(), SEA);
+    assert.equal(stops.length, 1);
+    assert.equal(stops[0].place.source, "user_confirmed", "the stronger source keeps the name");
+  });
+
+  test("JORI_SAILING_MERGE=0 turns it off", () => {
+    const prior = process.env.JORI_SAILING_MERGE;
+    process.env.JORI_SAILING_MERGE = "0";
+    try {
+      assert.equal(mergeSailingStays([morningAtSea(), eveningAboard()], seaDayPath(), SEA).stops.length, 2);
+    } finally {
+      if (prior == null) delete process.env.JORI_SAILING_MERGE; else process.env.JORI_SAILING_MERGE = prior;
+    }
+  });
+
+  test("sailingAcross reads the gap, not the legs outside it", () => {
+    // The night leg before the first stop has no street ground either; only the gap's own legs count.
+    const dp = seaDayPath(leg("2026-03-03T14:47:00Z", "2026-03-04T02:07:00Z", 81, 20000, 0));
+    assert.equal(sailingAcross(morningAtSea(), eveningAboard(), dp, SEA), false);
+    assert.equal(sailingAcross(morningAtSea(), eveningAboard(), seaDayPath(), SEA), true);
+  });
+}

@@ -19,7 +19,10 @@ while their router is down or when they show none of the expected devices,
 read at most every every_min, a refused password not retried until it
 changes); a maintenance window; a home's internet judged by its TTLock gateways
 (down only when every one is offline, not judged when TTLock can't be read,
-TTLock named as the likelier cause when the whole account is offline).
+TTLock named as the likelier cause when the whole account is offline); a
+home's internet outage as one email down and one back (devices that trip before
+the anchor held and folded in, devices that lag the return waited for, a home
+with no signal judged by all its devices, two homes in one sweep in one email).
 
 Run: python3 tests/home-devices.test.py
 """
@@ -225,13 +228,13 @@ class HomeDevicesTest(unittest.TestCase):
             self.sweep(mod)
         self.assertEqual(self.fake.emails, [])
         self.sweep(mod)
-        self.assertEqual(self.subjects(), ["Offline: Flat Cable internet"])
+        self.assertEqual(self.subjects(), ["Internet down at Flat"])
         body = self.fake.emails[0][self.fake.emails[0].index("--body") + 1]
         self.assertIn("TTLock: all 2 gateways offline", body)
         self.assertIn("Codes queue until it is back.", body)
         self.fake.gateways[102] = True
         self.sweep(mod)
-        self.assertEqual(self.subjects()[-1], "Back online: Flat Cable internet")
+        self.assertEqual(self.subjects()[-1], "Internet back at Flat (down 6m)")
 
     def test_ttlock_internet_unreadable_or_account_wide_outage(self):
         mod = self.load()
@@ -518,9 +521,143 @@ class HomeDevicesTest(unittest.TestCase):
         self.assertEqual(res["Test switch"], (None, "site unreachable, not judged"))
         for _ in range(3):
             self.sweep(mod)
-        self.assertEqual(self.subjects(), ["Offline: Cabin UNREACHABLE (Test anchor not answering)"])
+        self.assertEqual(self.subjects(), ["Internet down at Cabin"])
         body = self.fake.emails[0][self.fake.emails[0].index("--body") + 1]
         self.assertIn("Cause is one of: the cabin's internet or its gateway.", body)
+
+    # ── one email per home when its internet goes ──
+
+    def body(self, i=-1):
+        argv = self.fake.emails[i]
+        return argv[argv.index("--body") + 1]
+
+    def test_internet_outage_is_one_email_down_and_one_back(self):
+        mod = self.load()
+        self.fake.remote_up["198.51.100.5"] = False  # the cabin's anchor
+        self.fake.ring["CB Porch"]["conn"] = "offline"  # its camera goes with it
+        for _ in range(8):
+            self.sweep(mod)
+        self.assertEqual(self.subjects(), ["Internet down at Cabin"])
+        body = self.body()
+        self.assertIn("Cabin: down since", body)
+        self.assertIn("Test anchor: 198.51.100.5 no ping, no TCP", body)
+        self.assertIn("they won't each email", body)
+        self.assertEqual(self.state()["devices"]["Test camera"]["status"], "down")  # still tracked per device
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            mod.cmd_status(None, mod.roster_cfg())
+        self.assertIn("site Cabin: internet DOWN", out.getvalue())
+        # The line comes back; the camera reconnects a sweep later: one email, not one per device.
+        self.fake.remote_up["198.51.100.5"] = True
+        self.sweep(mod)
+        self.assertEqual(len(self.fake.emails), 1)  # waiting for the camera to settle
+        self.fake.ring["CB Porch"]["conn"] = "online"
+        self.sweep(mod)
+        self.assertEqual(self.subjects(), ["Internet down at Cabin", "Internet back at Cabin (down 16m)"])
+        self.assertIn("Every device there is back online.", self.body())
+        for _ in range(5):
+            self.sweep(mod)
+        self.assertEqual(len(self.fake.emails), 2)
+        self.assertNotIn("sites", self.state())
+        # The outage log still has a row per device.
+        rows = [json.loads(l) for l in open(os.path.join(self.install, "data", "home-devices-outages.jsonl"))]
+        self.assertEqual({r["device"] for r in rows}, {"Test anchor", "Test camera"})
+
+    def test_device_that_trips_before_the_anchor_is_folded_in(self):
+        mod = self.load()
+        self.fake.ring["CB Porch"]["conn"] = "offline"  # the camera's cloud notices first
+        self.sweep(mod)
+        self.fake.remote_up["198.51.100.5"] = False
+        for _ in range(6):
+            self.sweep(mod)
+        self.assertEqual(self.subjects(), ["Internet down at Cabin"])
+        self.assertNotIn("OFFLINE", self.body())  # the camera is not its own alert
+        self.assertCountEqual(self.state()["sites"]["cabin"]["folded"], ["Test camera", "Test anchor"])
+
+    def test_held_device_is_released_when_the_signal_recovers(self):
+        mod = self.load()
+        self.fake.ring["CB Porch"]["conn"] = "offline"
+        self.sweep(mod)
+        self.fake.remote_up["198.51.100.5"] = False
+        self.sweep(mod)
+        self.sweep(mod)  # camera DOWN now, anchor failing: held
+        self.assertEqual(self.fake.emails, [])
+        self.fake.remote_up["198.51.100.5"] = True  # just a blip on the line
+        self.sweep(mod)
+        self.assertEqual(self.subjects(), ["Offline: Cabin Test camera"])
+        self.assertNotIn("held", self.state())
+
+    def test_device_still_down_after_the_internet_returns(self):
+        mod = self.load()
+        self.fake.remote_up["198.51.100.5"] = False
+        self.fake.ring["CB Porch"]["conn"] = "offline"
+        for _ in range(4):
+            self.sweep(mod)
+        self.fake.remote_up["198.51.100.5"] = True
+        for _ in range(6):  # 12 minutes: past the settle window
+            self.sweep(mod)
+        self.assertEqual(self.subjects(), ["Internet down at Cabin", "Internet back at Cabin (down 8m)"])
+        self.assertIn("Still offline since the internet came back: Test camera", self.body())
+        self.fake.ring["CB Porch"]["conn"] = "online"
+        self.sweep(mod)
+        self.assertEqual(self.subjects()[-1], "Back online: Cabin Test camera")
+
+    def test_line_that_drops_again_while_settling_is_the_same_outage(self):
+        mod = self.load()
+        self.fake.remote_up["198.51.100.5"] = False
+        self.fake.ring["CB Porch"]["conn"] = "offline"
+        for _ in range(4):
+            self.sweep(mod)
+        self.fake.remote_up["198.51.100.5"] = True
+        self.sweep(mod)
+        self.fake.remote_up["198.51.100.5"] = False
+        for _ in range(4):
+            self.sweep(mod)
+        self.assertEqual(self.subjects(), ["Internet down at Cabin"])
+        self.fake.remote_up["198.51.100.5"] = True
+        self.fake.ring["CB Porch"]["conn"] = "online"
+        self.sweep(mod)
+        self.assertEqual(len(self.fake.emails), 2)
+        self.assertTrue(self.subjects()[-1].startswith("Internet back at Cabin"))
+
+    def test_two_homes_down_in_one_sweep_share_one_email(self):
+        mod = self.load()
+        self.fake.gateways = {101: False, 102: False, 201: False, 301: True}
+        for _ in range(3):
+            self.sweep(mod)
+        self.assertEqual(self.subjects(), ["Internet down at Flat, Barn"])
+        self.assertIn("Codes queue until it is back.", self.body())
+
+    def test_home_without_a_signal_goes_down_when_every_device_does(self):
+        roster = json.loads(json.dumps(ROSTER))
+        roster["sites"]["shed"] = {"label": "Shed", "kind": "remote"}
+        roster["devices"] += [
+            {"site": "shed", "name": "Shed switch", "check": "remote", "ip": "198.51.100.40", "ports": [80]},
+            {"site": "shed", "name": "Shed camera", "check": "remote", "ip": "198.51.100.41", "ports": [80]},
+        ]
+        self.write("config/home-devices.json", roster)
+        mod = self.load()
+        self.fake.remote_up["198.51.100.40"] = False
+        self.sweep(mod)
+        self.fake.remote_up["198.51.100.41"] = False
+        for _ in range(4):
+            self.sweep(mod)
+        self.assertEqual(self.subjects(), ["Internet down at Shed"])
+        self.fake.remote_up["198.51.100.40"] = self.fake.remote_up["198.51.100.41"] = True
+        self.sweep(mod)
+        self.assertTrue(self.subjects()[-1].startswith("Internet back at Shed"))
+        # One device alone is just that device.
+        self.fake.remote_up["198.51.100.40"] = False
+        for _ in range(3):
+            self.sweep(mod)
+        self.assertEqual(self.subjects()[-1], "Offline: Shed Shed switch")
+
+    def test_lamp_down_at_a_home_with_working_internet_emails_alone(self):
+        mod = self.load()
+        self.fake.lan["192.0.2.11"] = "none"
+        for _ in range(3):
+            self.sweep(mod)
+        self.assertEqual(self.subjects(), ["Offline: Home Test lamp"])
 
     def test_camera_offline_and_battery_pair(self):
         mod = self.load()

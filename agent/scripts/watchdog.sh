@@ -1488,11 +1488,15 @@ esac
 
 # The sign-in clock, read by § Max sign-in renewal heads-up further down.
 # The Max login's OAuth session runs out some weeks after each manual sign-in,
-# and only a new `claude /login` resets it. Nothing this host can read says
-# when: `claude auth status --json` has no expiry field, and the keychain item's
-# dates move on every token refresh, not on a sign-in. So the clock records the
-# last sign-in watchdog can infer: the close of an auth outage it paged, in
-# which the launchd check read signed out (an expired login does; a supervisor
+# and only a new `claude /login` resets it. `claude auth status --json` prints
+# the real end as `loginExpiresAt` (Claude Code 2.1.328; the keychain item's own
+# dates move on every token refresh, not on a sign-in, so they say nothing). The
+# launchd check records it in the probe file (lib/max-auth-probe.sh,
+# login_expires_at) and the heads-up below prefers it. This clock is the
+# fallback for a host whose CLI prints no expiry, or whose probe reading is not
+# fresh: a day count from the last sign-in watchdog can infer, namely the close
+# of an auth outage it paged, in which the launchd check read signed out (an
+# expired login does; a supervisor
 # auth error while the login still reads signed in is something else) and the
 # keychain self-heal above did not run (a keychain eviction reads signed out
 # too, and the heal, not a sign-in, ends it). One JSON line, machine structure only:
@@ -1830,12 +1834,24 @@ fi
 # expired and could not be refreshed"), and a lapse stops every scheduled Claude
 # run until someone runs `claude /login` at the host. § Max auth outage pages
 # only once it has happened, which can be overnight or while the user is away
-# from the host. So from MAX_AUTH_RENEW_NOTE_DAYS (22) days after the last
-# sign-in on the clock (§ Max auth outage), this sends ONE note suggesting a
-# sign-in at a convenient moment, then nothing more until the clock moves: the
-# next lapse's recovery restarts it, and a sign-in done by hand with no outage
-# (invisible from here) is covered by the next note, which comes no sooner than
-# 22 days after this one.
+# from the host. So this sends ONE note suggesting a sign-in at a convenient
+# moment, in one of two ways.
+#
+# LIVE (preferred): the launchd probe reading is fresh, ok and carries the real
+# end of the sign-in (MAX_AUTH_PROBE_LOGIN_EXPIRES, from `claude auth status`
+# `loginExpiresAt`). The note goes out once the end is within
+# MAX_AUTH_RENEW_LEAD_DAYS (7) days, and once per window: a note already sent
+# inside the current window (note_ts at or after end minus the lead) is not
+# repeated. A sign-in done by hand moves the end weeks out, so it stops the
+# nudges at once and a false "it's due" cannot be sent (the alert this defends
+# against: a "your sign-in is due" note sent after a hand sign-in; see the
+# live-expiry cases in tests/watchdog-auth-probe.test.mjs).
+#
+# FALLBACK (no live end): MAX_AUTH_RENEW_NOTE_DAYS (22) days after the last
+# sign-in on the clock (§ Max auth outage), then nothing more until the clock
+# moves: the next lapse's recovery restarts it, and a sign-in done by hand with
+# no outage (invisible to a day count) is covered by the next note, which comes
+# no sooner than 22 days after this one.
 #
 # Channel: system, with --push. It is about Jori's own sign-in, so it is a
 # system row (agent/CLAUDE.md § System Channel), and it asks the user to
@@ -1885,7 +1901,7 @@ max_auth_relogin_bootstrap() {
 # max_auth_renewal_heads_up <now_epoch> — sends the note when it is due, at
 # most once per call. Never fails the tick.
 max_auth_renewal_heads_up() {
-  local now="${1:-}" f relogin note src anchor days hour host msg push
+  local now="${1:-}" f relogin note src anchor days hour host msg push exp lead live=0 expday left
   [[ "$now" =~ ^[0-9]+$ ]] || now=$(date +%s)
   f=$(_max_auth_relogin_file)
   [ -n "$f" ] || return 0
@@ -1894,17 +1910,37 @@ max_auth_renewal_heads_up() {
   note=$(_max_auth_relogin_num note_ts "$f")
   [[ "$relogin" =~ ^[0-9]+$ ]] || return 0
   [[ "$note" =~ ^[0-9]+$ ]] || note=0
-  anchor="$relogin"
-  [ "$note" -gt "$anchor" ] && anchor="$note"
-  days="${MAX_AUTH_RENEW_NOTE_DAYS:-22}"
-  [[ "$days" =~ ^[0-9]+$ ]] || days=22
-  [ $(( now - anchor )) -ge $(( days * 86400 )) ] || return 0
+  # The real end of the sign-in, when this tick's launchd reading (read once in
+  # § Max auth outage above; read again here would reset the globals that
+  # section left) is fresh, ok and carries one that is still ahead of us.
+  exp="${MAX_AUTH_PROBE_LOGIN_EXPIRES:-0}"
+  if [ "${MAX_AUTH_PROBE_STATE:-}" = "ok" ] && [[ "$exp" =~ ^[0-9]+$ ]] && [ "$exp" -gt "$now" ]; then
+    live=1
+  fi
+  if [ "$live" = 1 ]; then
+    lead="${MAX_AUTH_RENEW_LEAD_DAYS:-7}"
+    [[ "$lead" =~ ^[0-9]+$ ]] || lead=7
+    # Not yet inside the window, or a note already went out inside this one.
+    [ $(( exp - now )) -le $(( lead * 86400 )) ] || return 0
+    [ "$note" -lt $(( exp - lead * 86400 )) ] || return 0
+  else
+    anchor="$relogin"
+    [ "$note" -gt "$anchor" ] && anchor="$note"
+    days="${MAX_AUTH_RENEW_NOTE_DAYS:-22}"
+    [[ "$days" =~ ^[0-9]+$ ]] || days=22
+    [ $(( now - anchor )) -ge $(( days * 86400 )) ] || return 0
+  fi
   hour=$(TZ="${JORI_TZ:-UTC}" date -r "$now" '+%H' 2>/dev/null)
   hour="${hour#0}"
   [[ "$hour" =~ ^[0-9]+$ ]] || return 0
   { [ "$hour" -ge 9 ] && [ "$hour" -lt 21 ]; } || return 0
   host="${JORI_HOST_LABEL:-the host}"
-  if [ "$note" -lt "$relogin" ]; then
+  if [ "$live" = 1 ]; then
+    expday=$(TZ="${JORI_TZ:-UTC}" date -r "$exp" '+%A, %B %-d' 2>/dev/null)
+    left=$(( (exp - now) / 86400 ))
+    if [ "$left" -lt 1 ]; then left="less than a day"; elif [ "$left" -eq 1 ]; then left="about a day"; else left="about $left days"; fi
+    msg="The Claude sign-in on $host is set to run out on ${expday:-the date it reports} ($left from now). I read that date from the live sign-in, so a renewal you do by hand moves it and I won't repeat this note for the new date. When it runs out, every scheduled Claude job stops until someone signs in again; running \`claude /login\` on $host before then skips that."
+  elif [ "$note" -lt "$relogin" ]; then
     msg="As far as I can tell, the Claude sign-in on $host hasn't been renewed in $(( (now - relogin) / 86400 )) days. It tends to run out about four weeks after a sign-in, and when it does, every scheduled Claude job stops until someone signs in again. If you run \`claude /login\` on $host sometime in the next few days, the clock starts over and you skip that outage."
   else
     # A sign-in after the last note is invisible here, and if one happened it

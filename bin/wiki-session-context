@@ -20,7 +20,8 @@
 //      (`pinned=1, pin_locked=0`) are rendered as a compact one-line menu
 //      (title + description + `wiki_read` pointer), NOT full bodies. The agent
 //      pulls the body on demand — cheap and accurate now that hybrid recall
-//      exists (wiki_search mode:"hybrid"). Menu size is O(titles), not O(bodies).
+//      exists (wiki_search mode:"hybrid"). Menu size is O(pages x a fixed line
+//      width): each description is cut to MENU_DESC_MAX characters.
 //   4. RECENT DAYS — last 3 `day_*` summaries (unchanged).
 //   5. MEMORY MAP — a constant-size "here's what's queryable" footer: active
 //      page counts by type + the recall affordances. This is what lets a 100×
@@ -43,6 +44,31 @@ const OWNER_NAME = require("../lib/instance.cjs").instanceValue("owner_name");
 const ASSISTANT = require("../lib/instance.cjs").assistantName(); // the assistant's configured name (lib/instance.cjs)
 
 const FULL_PINNED = process.env.WIKI_SESSION_FULL_PINNED === "1";
+
+// A menu line is a pointer, not the page. Its description is cut to this many
+// characters so the menu's size is bounded by the number of pinned pages times
+// a fixed width, not by how long each page's description happens to be (the
+// auditor pins by access frequency with no cap, and a burst of reading can pin
+// a dozen pages in one night; their descriptions are whole paragraphs). The
+// full description and body are one `wiki_read <id>` away. WIKI_MENU_DESC_MAX
+// changes the width; 0 turns the cut off.
+const MENU_DESC_MAX = (() => {
+  const raw = process.env.WIKI_MENU_DESC_MAX;
+  const n = Number(raw);
+  return raw !== undefined && raw !== "" && Number.isFinite(n) && n >= 0 ? Math.floor(n) : 120;
+})();
+
+function menuDescription(desc) {
+  const d = String(desc || "").split("\n").join(" ").trim();
+  if (!MENU_DESC_MAX || d.length <= MENU_DESC_MAX) return d;
+  // Cut at a word boundary when one falls in the last 40% of the width, else
+  // hard; never leave half of a surrogate pair behind.
+  const space = d.lastIndexOf(" ", MENU_DESC_MAX);
+  let end = space >= MENU_DESC_MAX * 0.6 ? space : MENU_DESC_MAX;
+  const last = d.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end -= 1;
+  return `${d.slice(0, end).trimEnd()}…`;
+}
 
 // Host identity is resolved fresh on every run (cheap, never cached) and
 // prepended to the bundle so each session immediately knows whether it's on
@@ -97,7 +123,7 @@ function cacheKey(coreRows, menuRows, recentRows, mapSig) {
   const recent = recentRows
     .map((row) => `${row.id}:${row.updated_at || ""}:${row.body_hash || ""}`)
     .join("|");
-  return `v[${SELF_HASH}]core[${core}]menu[${menu}]recent[${recent}]map[${mapSig}]`;
+  return `v[${SELF_HASH}]cap[${MENU_DESC_MAX}]core[${core}]menu[${menu}]recent[${recent}]map[${mapSig}]`;
 }
 
 // Full-body render of the identity core.
@@ -122,7 +148,7 @@ function buildMenu(rows) {
   if (!rows.length) return "";
   const lines = rows.map((row) => {
     const title = row.title || row.id;
-    const desc = row.description ? ` — ${row.description}` : "";
+    const desc = row.description ? ` — ${menuDescription(row.description)}` : "";
     return `- **${title}**${desc}  ·  \`wiki_read ${row.id}\``;
   });
   const preamble = [

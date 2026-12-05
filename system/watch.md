@@ -1,6 +1,6 @@
 # Watches — standing trigger → action instructions
 
-**Status:** live 2026-10-23 (MVP). Engine `lib/watches.mjs`, CLI `bin/watch`, tests `tests/watches.test.mjs`. **Policy (same day):** every request for something to happen later — conditional, trip-relative or a plain time — is a watch, from any agent or channel (`agent/CLAUDE.md` § Reminders & Future Actions); how well it works is tracked (§ Tracking) and reviewed weekly (`jobs/watch-review.md`).
+**Status:** live 2026-10-23 (MVP). Engine `lib/watches.mjs`, CLI `bin/watch`, tests `tests/watches.test.mjs`. **Policy (same day):** every request for something to happen later — conditional, trip-relative or a plain time — is a watch, from any agent or channel (`agent/CLAUDE.md` § Reminders & Future Actions); how well it works is tracked (§ Tracking) and reviewed weekly (`jobs/watch-review.md`). **"Do X when Y happens" waits on Y (2026-12-05):** a watch says what moment it waits on, and when that moment moves, is late, vanishes or has passed, the engine re-checks the plan with a model instead of keeping a stale guess (§ Waiting on Y).
 
 ## Why it exists
 
@@ -45,7 +45,9 @@ Before this, "remind me when X" had nowhere to live. A chat turn could write a w
 | `anchor` | a trip on the travel timeline matches `condition`; fire time = the trip's `leave` (takeoff of the inbound flight) or `arrive`, plus `offset_min`, optionally snapped to `local_time` in the user's timezone. No `offset_min` = as soon as the trip is on the timeline | "two days before I leave for Lisbon" — `field: leave, offset_min: -2880, local_time: 09:00` |
 | `at` | a fixed time | "on Dec 1 remind me…" |
 
-**Trips** come from `travel list --json` (`buildTrips`): every real stay (not `transit`, not an undecided `a|b` Schrodinger stay) with the flight leading into it. A trip already over is never considered. Anchored rules re-read the timeline every 10 min, so a moved flight moves the fire time; a once-matched trip keeps its verdict.
+Any kind may carry **`when`**: the moment it really waits on (Y), in the user's words ("when we pack to fly home: the evening before the flight"). On an `at` watch, `when` marks the time as a **stand-in** for Y, which the engine re-checks (§ Waiting on Y); an `at` watch without it is a plain clock reminder. **`expect_by`** (event or anchor) is when Y is expected at the latest; past it with nothing fired, the watch gets a look.
+
+**Trips** come from `travel list --json` (`buildTrips`): every real stay (not `transit`, not an undecided `a|b` Schrodinger stay) with the flight leading into it. A trip already over is never considered. Anchored rules re-read the timeline every 10 min, so a moved flight moves the fire time; a once-matched trip keeps its verdict. A trip's timing is **firm** when a booked flight leads into it (`via`); a stay with no flight is an estimate. The timeline re-creates a trip's record when it re-syncs, so a matched trip that leaves the timeline while a trip of the same place at about the same time (within 2 days of its fire time) is still on it was re-written, not cancelled: its match is set aside as `gone` without a model call (and restored if the record comes back); a recurring (`each`) watch lets any vanished occurrence go the same way. A trip record whose occurrence already fired under an earlier record (same place, fire times within 2 days) is set aside the same way, so a re-sync never fires a watch twice for one trip. An empty timeline read is never taken as evidence that a trip vanished.
 
 ## Event sources
 
@@ -63,10 +65,34 @@ New sources: spool an event with `spoolEvents()` (`{type, subject_key, summary, 
 - **Unclear → a hum question.** `hum-ask --id watch-<match id> --lane watch` (one per tick, only when hum's question slot is free and they're awake). The user's reply lands in `hum-responses.jsonl` through the normal `hum-answer` path; Jev site `watch-answer` reads it: yes → fire, no → rejected for good, unclear → stays asked (the open-questions lane re-asks).
 - Code owns only structure: type globs, trip geometry, fire times, whether the owner is asleep (the sleep signal).
 
+## Waiting on Y — when the moment moves, is late, or never comes
+
+The user, 2026-12-05: "do X when Y happens" means wait on Y and take the action; if Y is delayed or does not happen, think about how best to handle it from the current situation. No special-case rules for packing, flights or any other kind of moment: one generic mechanism.
+
+**Code notices that the plan and the situation disagree** (structure only):
+
+| reason | when |
+|---|---|
+| `situation_changed` | an `at` watch with `when`: the trips near its time (±7 days; by place and times, not record id) differ from when its time was set. Only within 45 days of the time, at most once per 3 h per watch. The first look records a baseline and asks nothing. |
+| `due_soon` | a stand-in time (an `at` watch with `when`, or an anchor on a trip with no booked flight) is due within 24 h and its plan was set before that window opened: one look. |
+| `trip_passed` | a "before the trip" anchor (negative offset) whose trip began less than 3 days ago without it firing (it used to be marked `missed` silently; older still is). An anchor at or after its moment (offset ≥ 0) is no longer dropped when the moment arrives; one more than 6 h late, or first seen after its time (a stay already under way when the watch or the trip record appeared), gets this look instead of firing blindly. Left as it is while a question about it is open or a `wait` runs. |
+| `trip_gone` | a one-time anchor watch's trip left the timeline with nothing like it left, absent from two reads at least 15 min apart, and its fire time is still ahead. |
+| `overdue` | `expect_by` passed and the watch never fired. |
+| `recheck` / `owner_answered` / `no_answer` / `requested` | a `wait` is up; the user answered a re-check question, or did not within 3 h; `watch recheck <id>`. |
+
+**A model decides how to handle it** (Rule #0b): it reads the user's own words (`request`), what the watch waits on, the action, the planned time and whether it is an estimate, the travel timeline around it (each trip marked flight booked or estimate), the calendar from the day before to 3 days after, the watch's page and its last re-checks, and answers one of: `keep` · `retime` (a new local time) · `act_now` · `ask` (one question through hum, the action held until the user answers) · `wait` (hold, look again at a time) · `skip` (let this occurrence go; the watch keeps waiting for the next) · `retire` (end the watch). It may add a one-line `note` that goes out with the reminder ("your flight leaves at 2:20 tomorrow afternoon"); a note belongs to the decision that wrote it, and a later re-check replaces or drops it. Rungs: tool-less Sonnet, then Opus when Sonnet's answer fails validation (`lib/model-ladder.mjs`); code validates the shape (a time in the future, under a year out; a question only when none was answered; a choice from the set). A moved anchor time follows its trip: if the flight moves again, the time moves by the same amount without another model call.
+
+**Limits and failure:** one re-check per tick, and none started once the tick has run 5 min (each holds its occurrence until its turn; a tick stays well inside its 15-min lock); one re-check per occurrence per reason; at most 2 questions per occurrence, and a question that could not go out for 3 h, or got no answer in 3 h, is decided without the user; a `wait` looks again no sooner than 30 min out and at most 5 times in a row. A re-check that fails leaves the plan as it was (it fires on its time) and is retried after 30 min, given up after 3 tries. Re-adding a watch (`watch add` with the same id) starts its plan fresh, dropping a time a re-check moved; a `watch add` or `watch recheck` made while a tick runs is not overwritten by it. `watch tick --dry-run` lists the re-checks it would run (`rechecks_pending`) without calling the model.
+
+**What the user sees:** the reminder at the right moment, sometimes with the model's one line on why it came then; a question only when the model can't tell whether or when Y will happen and a wrong guess matters. Every re-check is a `reconsidered` event and a line on the watch's page log (`re-checked (<why>): <what was decided>`), and `watch show` lists them.
+
+State: `watch_rules.review` (JSON per watch: per occurrence the baseline, the done flags, a moved time, a hold, an open question, the last 10 re-checks). New columns `when_text`, `expect_by`, `review` are added in place on first open.
+
 ## Firing
 
 - Only while the owner is **awake**, decided from sleep data and the phone's lock/unlock rows, never the clock (since 2026-11-21: `awakeNow()` → `lib/sleep-night.js` `holdForSleep`, the sleep plugin's live `asleep_now`). Awake means any hour; a match while they sleep is held and fires on the first tick after they are up; nothing is dropped for timing. With no usable signal (no recent phone lock/unlock rows, a stale or unreadable reading, sensing off) it falls back to **08:00–21:59 local** (`AWAKE`, `quiet-hours.json`). An installation that sets `fire_any_time: true` in `agent/local/config/watches.json` fires even while the owner sleeps (asking about an unclear match still waits until they are awake).
-- **notify** → `jori-send-curl --intent watch:<id> --evidence-as-of live` on chat; the precheck stays on. The message is the rule's `notify` text plus one line naming what set it off. A failed send is retried next tick (the match stays unfired).
+- A match is also held while its re-check waits its turn, while a re-check question is open, during a `wait`, or until a re-check's later time (§ Waiting on Y).
+- **notify** → `jori-send-curl --intent watch:<id> --evidence-as-of live` on chat; the precheck stays on. The message is the rule's `notify` text, a re-check's `note` when there is one, plus one line naming what set it off. A failed send is retried next tick (the match stays unfired).
 - **email** → `bin/email-send` to the owner (Jori's identity, straight into the inbox). `{"subject": "…"}` sets the subject; `{"subject_from": "event"}` uses the triggering event's summary, so the inbox line says what happened. The body is `email.body` (or `notify`) plus the event summary. A failed email with no other action sent is retried next tick, like a failed chat send.
 - **task** → `gog tasks add @default`.
 - **agent** → a `task` POST to ops-light (job-routing `watch-action`) that points at `jobs/watch-action.md` and carries the watch, its memory pages, the trigger and the instruction. Use it when the action needs judgment or tools beyond a reminder.
@@ -76,7 +102,13 @@ New sources: spool an event with `spoolEvents()` (`{type, subject_key, summary, 
 ## Writing a watch (chat agent, or by hand)
 
 1. Write or reuse the wiki page (the user's words, the why, links).
-2. Write a spec and run `watch add --file spec.json [--page-body body.md] --by <chat|ops|email|job> --request "<the user's exact words>"` (`--by`/`--request` are how the weekly review audits coverage):
+2. **Model the moment the user named, not a guess at its time.** "Do X when Y happens" waits on Y:
+   - Y is something that arrives (a letter, an email, a sensor reading) → `event`.
+   - Y is tied to a trip (packing for it, leaving, landing, the day before, the first morning there) → `anchor` on that trip, even when the flight isn't booked yet: the stay on the timeline is enough, and once the flight is booked the anchor follows it. Put the user's phrasing of the moment in `when` ("when we pack: the evening before the flight" → `field: leave, offset_min: -1440, local_time: "19:00"`).
+   - Y is a plain clock time ("Friday at 4") → `at` with no `when`.
+   - Y is anything else whose time you can only estimate → `at` at your best estimate, with `when` saying what Y really is. The engine treats that time as a stand-in and re-checks it against the timeline, bookings and calendar.
+   - Y might never come → add `expect_by` (event or anchor).
+3. Write a spec and run `watch add --file spec.json [--page-body body.md] --by <chat|ops|email|job> --request "<the user's exact words>"` (`--by`/`--request` are how the weekly review audits coverage):
 
 ```json
 {
@@ -84,6 +116,7 @@ New sources: spool an event with `spoolEvents()` (`{type, subject_key, summary, 
   "title": "Check the passport's expiry two days before leaving for Lisbon",
   "page_id": "watch_passport_check_before_lisbon",
   "trigger": { "kind": "anchor", "condition": "the user leaves for Lisbon (a trip to Lisbon / Porto)",
+               "when": "two days before we fly to Lisbon",
                "anchor": { "source": "travel", "field": "leave", "offset_min": -2880, "local_time": "09:00" } },
   "action": { "notify": "…", "task": { "title": "…", "notes": "…" } },
   "recurrence": "once",
@@ -93,15 +126,15 @@ New sources: spool an event with `spoolEvents()` (`{type, subject_key, summary, 
 
 `condition` is read by a model, so write it the way the user said it, specific enough to reject near-misses. `watch test <id> --type T --summary S` shows the verdict for a hypothetical candidate without storing anything; `watch trips` shows what anchor rules see.
 
-Manage: `watch list [--all]`, `watch show <id>` (every decision + firing; a watch that is no longer active also shows its last status change, who made it and why, and an unfired match on it reads `never fired (<status> first)`: `retire` and a once-watch's own firing both leave status `done`, so without that line a watch retired before its time looks like one whose firing went missing), `watch pause|resume|retire <id> [--reason] [--by]`, `watch confirm|reject <id> <subject_key>` (settle a match by hand).
+Manage: `watch list [--all]` (shows what each waits on, and a stand-in time a re-check moved), `watch recheck <id> [--subject <key>]` (have the engine look at its timing again on the next tick, e.g. when the user says the plans changed), `watch show <id>` (every decision + firing; a watch that is no longer active also shows its last status change, who made it and why, and an unfired match on it reads `never fired (<status> first)`: `retire` and a once-watch's own firing both leave status `done`, so without that line a watch retired before its time looks like one whose firing went missing), `watch pause|resume|retire <id> [--reason] [--by]`, `watch confirm|reject <id> <subject_key>` (settle a match by hand).
 
 ## Tracking — how well it works
 
 How well the engine works is tracked, so it can be improved:
 
-- **`watch_events`** (memory-index.db, append-only) records every step: `created`/`updated` (with `origin`), `decided` (verdict, `jev`/`legacy`, ms), `decide_failed`, `asked`, `ask_skipped`, `answered` (yes/no/unclear, minutes to answer), `fired` (actions, delivery `sent`/`suppressed` + the precheck's reason, chat `message_id`, Google `task_id`, minutes late vs `fire_at`), `fire_failed`, `status:*` (retired/paused/expired, by whom, why), `manual:confirmed|rejected`, `feedback` (the user's words), `missed` (a reminder the user says never came).
+- **`watch_events`** (memory-index.db, append-only) records every step: `created`/`updated` (with `origin`), `reconsidered` (reason, decision, new time, rung, the model's reason), `review_failed`, `review_asked`, `trip_gone` (a vanished trip set aside, `replaced` or not), `recheck_requested`, `decided` (verdict, `jev`/`legacy`, ms), `decide_failed`, `asked`, `ask_skipped`, `answered` (yes/no/unclear, minutes to answer), `fired` (actions, delivery `sent`/`suppressed` + the precheck's reason, chat `message_id`, Google `task_id`, minutes late vs `fire_at`), `fire_failed`, `status:*` (retired/paused/expired, by whom, why), `manual:confirmed|rejected`, `feedback` (the user's words), `missed` (a reminder the user says never came).
 - **The user's side** is captured by the chat agent: `watch feedback <id> "<the user's words>"` on any reaction to a reminder, `watch miss "<what>"` when one never came, `watch reject` when it fired on the wrong thing. Emoji reactions and task completion are read live from `jori_messages.reaction` and Google Tasks.
-- **`watch stats [--days N] [--json]`**: the scorecard. Engine liveness, coverage (`created_by`, active watches missing a `request` quote), decision mix, questions, firings (delivered vs suppressed, lateness, never delivered), reactions, tasks done, feedback, misses, corrections, per-watch next fire.
+- **`watch stats [--days N] [--json]`**: the scorecard. Engine liveness, coverage (`created_by`, active watches missing a `request` quote), decision mix, questions, firings (delivered vs suppressed, lateness, never delivered), re-checks (`rechecks`: by reason and decision, failed, asked, trips set aside), reactions, tasks done, feedback, misses, corrections, per-watch next fire.
 - **Liveness:** `watchdog.sh` pages the system channel when `last_tick` is over 30 min old while watches are armed (two runs, once a day).
 - **Weekly review** (`jobs/watch-review.md`, ops-light): a **coverage audit** reads every message the user sent that week for reminder-type requests and checks each became a watch (creating any missing one), plus a **quality review** of the scorecard. It ships up to 3 fixes through the self-improve tools, appends a trend line to `data/watch-review/history.jsonl`, and emails a short scorecard only when something happened.
 

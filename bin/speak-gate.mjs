@@ -76,6 +76,8 @@
 // Claude only, never Jev: money and health messages pass through here too.
 //
 // Stdin:  {message, intent?, sender? (role id), kind?: "proactive"|"reply"|"report",
+//          (kind "onbehalf": an email the assistant sends AS the user to a third party, with
+//          recipients?, request_text? (what the user asked for), thread_text? (the email answered))
 //          reply_to_text?, replied_to? ({role, text, at}: the message a threaded
 //          reply points at), channel?, supporting_data?, fixed_choices? (a card's
 //          option labels), as_of? (replay)}
@@ -98,6 +100,7 @@ import { resolvedAnswers } from "../lib/speak-gate-live.mjs";
 import { OWNER, ASSISTANT, TOOLS_DOC, IDENTITY_RULE, GOG, webAllowed as webAllowedFor, runAgent, lastJson, readLessons, checkRewrite, trimOriginal, isPureDeletion } from "../lib/speak-gate-agent.mjs";
 import { eventPeopleLine } from "../lib/meeting-event.mjs";
 import { financeScope, financeRecords, FINANCE_EVIDENCE_TITLE, PREMISE_RULE, applyPremiseRule } from "../lib/speak-gate-finance.mjs";
+import { partsLeft, secondReviewBlock, mergeSecond } from "../lib/speak-gate-second.mjs";
 
 const require = createRequire(import.meta.url);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -299,7 +302,8 @@ function repliedTo(input) {
 
 function evidenceText(input, ev, extra) {
   const reply = input.kind === "reply" || input.kind === "report";
-  return `${E("TAPPABLE CHOICES SENT WITH IT (fixed: a rewrite must still be a question these answer)", Array.isArray(input.fixed_choices) ? input.fixed_choices.join(" | ") : "")}${reply ? E(`WHAT ${OWNER.toUpperCase()} WROTE (being answered)`, input.reply_to_text) : ""}${reply ? E(`THE MESSAGE ${OWNER.toUpperCase()} REPLIED TO (they tapped Reply on it: what they wrote answers THIS, not the newest message in the chat)`, repliedTo(input)) : ""}${E("THIS ROLE'S CONVERSATION, LAST 14 DAYS (question states are authoritative)", extra.thread)}${E("QUESTIONS STILL OPEN (any role)", extra.open)}${E("NEWEST RECORDS (read by code just before you; they may be newer than a search reaches, and a claim they contradict is false)", extra.recent)}${E(FINANCE_EVIDENCE_TITLE, extra.finance)}${E(`EARLIER WORK DONE FOR ${OWNER.toUpperCase()} (work records: the newest record and its updates win; a superseded recommendation is not the current one; work-record show <id> has the full text)`, extra.work)}${E("ANSWERS THIS GATE ALREADY FOUND (a question it held because it found the answer; asking the same question about the same day or window again is a re-ask: resolve it with the same answer; the same place or topic on another day is a new question)", extra.found)}${E(`WHAT ${OWNER.toUpperCase()} SAID (dated, from the reply log)`, ev.owner_said)}${E("TRAVEL TIMELINE FACTS", ev.authoritative_facts)}${E("TRAVEL CHECK FLAGGED (code paired a place and a date; decide yourself whether the message actually claims where the user is)", ev.travel_check_flagged)}${E("LONG-TERM MEMORY (wiki hits)", ev.long_term_memory)}${E("TOPICS ACKNOWLEDGED IN THE LAST 48H", ev.acknowledged_topics_48h)}${E("PINGS ALREADY SENT TODAY", ev.hum_pings_today)}${E("SENDER'S SUPPORTING DATA", ev.supporting_data)}${E("CHAT, LAST 8H", ev.transcript_last_8h)}${E("CALENDAR, REST OF TODAY", ev.calendar_today)}`;
+  const onBehalf = input.onbehalf ? `${E("WHO IT GOES TO", input.recipients)}${E(`WHAT ${OWNER.toUpperCase()} ASKED FOR (their words, as the writer gives them; the email may say and commit only this)`, input.request_text)}${E("THE EMAIL BEING ANSWERED, AND ITS THREAD (the other side's own words: what they asked and said; the reply must fit it)", input.thread_text)}` : "";
+  return `${onBehalf}${E("TAPPABLE CHOICES SENT WITH IT (fixed: a rewrite must still be a question these answer)", Array.isArray(input.fixed_choices) ? input.fixed_choices.join(" | ") : "")}${reply ? E(`WHAT ${OWNER.toUpperCase()} WROTE (being answered)`, input.reply_to_text) : ""}${reply ? E(`THE MESSAGE ${OWNER.toUpperCase()} REPLIED TO (they tapped Reply on it: what they wrote answers THIS, not the newest message in the chat)`, repliedTo(input)) : ""}${E("THIS ROLE'S CONVERSATION, LAST 14 DAYS (question states are authoritative)", extra.thread)}${E("QUESTIONS STILL OPEN (any role)", extra.open)}${E("NEWEST RECORDS (read by code just before you; they may be newer than a search reaches, and a claim they contradict is false)", extra.recent)}${E(FINANCE_EVIDENCE_TITLE, extra.finance)}${E(`EARLIER WORK DONE FOR ${OWNER.toUpperCase()} (work records: the newest record and its updates win; a superseded recommendation is not the current one; work-record show <id> has the full text)`, extra.work)}${E("ANSWERS THIS GATE ALREADY FOUND (a question it held because it found the answer; asking the same question about the same day or window again is a re-ask: resolve it with the same answer; the same place or topic on another day is a new question)", extra.found)}${E(`WHAT ${OWNER.toUpperCase()} SAID (dated, from the reply log)`, ev.owner_said)}${E("TRAVEL TIMELINE FACTS", ev.authoritative_facts)}${E("TRAVEL CHECK FLAGGED (code paired a place and a date; decide yourself whether the message actually claims where the user is)", ev.travel_check_flagged)}${E("LONG-TERM MEMORY (wiki hits)", ev.long_term_memory)}${E("TOPICS ACKNOWLEDGED IN THE LAST 48H", ev.acknowledged_topics_48h)}${E("PINGS ALREADY SENT TODAY", ev.hum_pings_today)}${E("SENDER'S SUPPORTING DATA", ev.supporting_data)}${E("CHAT, LAST 8H", ev.transcript_last_8h)}${E("CALENDAR, REST OF TODAY", ev.calendar_today)}`;
 }
 
 function prompt(input, ev, extra) {
@@ -310,11 +314,19 @@ function prompt(input, ev, extra) {
   // The nightly audit's feedback (bin/speak-gate-audit.mjs): an Opus review of
   // this gate's past decisions, distilled into lessons.
   const lessons = readLessons().map((l) => `- ${l.text}`).join("\n");
-  const checks = input.kind === "report"
+  const checks = input.onbehalf
+    ? `This is an EMAIL ${ASSISTANT} is about to send AS ${OWNER}, in ${OWNER}'s own name, to a third party, because ${OWNER} asked for it. ${OWNER} does not see it before it goes. This is the final check, and what you find goes BACK TO THE WRITER (${ASSISTANT}) to fix before it is sent; nothing is rewritten for you. Three questions:
+1. TRUE — verify every factual claim against the sources (tools below), the ones that matter most first: dates, times, amounts, names, places, what was agreed earlier, who wrote what in the thread it answers, and anything it says about ${OWNER}, their family, their property, their calendar or their money. A claim the sources contradict, or that no source supports, is a finding. A line that rests on another email is true only if you opened that email.
+2. AUTHORITY — it says and commits only what ${OWNER} asked for: no promise, acceptance, price, date, refusal or deadline they did not give; nothing private (health, finances, account, card or case numbers, codes, passwords, where the household is or who is home); nothing about a third person they would not want said; the right recipients (the thread's other party, nobody added, nobody left off); nothing ${OWNER} told ${ASSISTANT} to hold.
+3. PHRASING — in ${OWNER}'s own voice (first person, as they would write it; their writing style is on file in the wiki, bin/wiki search "email voice"), clear and courteous, with no assistant-speak, no internal jargon, nothing that reads as a bot.
+Every part of the email is either verified or named in "unchecked" (a line, a claim): a second reviewer takes what you name, so list it rather than skip it in silence. An empty list means you checked it all.
+You never hold an email yourself and never rewrite it for the writer: the verdict is "send" (nothing to fix) or "rewrite" (the writer must fix something before it goes). For "rewrite", "message" lists every finding, one per line, as "<what it says> → <what it should say, or what is missing or unsupported>", with "<what it says>" copied exactly from the email.`
+    : input.kind === "report"
     ? `This is a REPORT EMAIL ${OWNER} set up (a scheduled brief, summary or report), shown as text. Two questions:
-1. TRUE — verify its factual claims against the sources (tools below), the ones that matter most first. A claim the sources contradict, or a hedge where the answer is findable, must be fixed.
+1. TRUE — verify its factual claims against the sources (tools below), the ones that matter most first. A claim the sources contradict, or a hedge where the answer is findable, must be fixed. A line that summarises another email (who wrote to whom, who is booked or asked, dates, amounts) is true only if you opened that email: a summary written from an excerpt can cast ${OWNER} in the wrong role, so check who is writing to whom.
 3. PHRASING — plain, clear, no internal jargon.
-A report is NEVER dropped or held: the verdict is "send" or "rewrite". For "rewrite", "message" is the corrected text of only the parts you would change, each as "<what it said> → <what it should say>", one per line.`
+Every part of the report is either verified or named in "unchecked" (a section, a line): a second reviewer takes what you name, so list it rather than skip it in silence. An empty list means you checked it all.
+A report is NEVER dropped or held: the verdict is "send" or "rewrite". For "rewrite", "message" is the corrected text of only the parts you would change, each as "<what it said> → <what it should say>", one per line, "<what it said>" copied exactly from the message so it can be found and replaced.`
     : reply
     ? `This is a REPLY to something ${OWNER} just wrote. Two questions:
 1. TRUE — verify every factual claim against the sources (tools below). A claim the sources contradict, or a hedge ("I can't tell whether…", "tell me if…") where the answer is findable, must be fixed — find the answer and put it in.${input.replied_to ? `
@@ -327,7 +339,10 @@ A reply is NEVER dropped, held or sent back: the verdict is "send" or "rewrite".
 3. PHRASING — one point. A question is ONE decision with short choices and a recommendation first. Short, plain, topic first; no internal jargon; no hedging.
 4. VALUE — would ${OWNER} be glad to get this now? New, actionable or genuinely interesting, timely. Routine status with nothing to do → "digest". Nothing new or ${ASSISTANT}'s own plumbing → "drop". ${OWNER}'s standing rules below override your sense of value.
 Default to "send" only when all four pass. Prefer "rewrite" to "drop" when the core is valuable but the wording or question is off.`;
-  return `You are the think-before-you-speak gate for ${OWNER}'s assistant (${ASSISTANT}). Every message to ${OWNER} passes you first. Sender: ${roleName(input.sender)}. Intent: ${input.intent || "unknown"}. Channel: ${input.channel || "chat"}. Now: ${input.as_of || new Date().toISOString()}.${input.as_of ? ` REPLAY: judge as of that instant, the moment it was about to be sent. Anything dated after it (a message, a wiki line, a row, an email) did not exist yet: ignore it. ${OWNER}'s later answer to THIS message never counts as "already answered".` : ""}
+  const who = input.onbehalf
+    ? `You are the final reviewer for ${OWNER}'s assistant (${ASSISTANT}). Every email ${ASSISTANT} sends in ${OWNER}'s name passes you first.`
+    : `You are the think-before-you-speak gate for ${OWNER}'s assistant (${ASSISTANT}). Every message to ${OWNER} passes you first.`;
+  return `${who} Sender: ${roleName(input.sender)}. Intent: ${input.intent || "unknown"}. Channel: ${input.channel || "chat"}. Now: ${input.as_of || new Date().toISOString()}.${input.as_of ? ` REPLAY: judge as of that instant, the moment it was about to be sent. Anything dated after it (a message, a wiki line, a row, an email) did not exist yet: ignore it. ${OWNER}'s later answer to THIS message never counts as "already answered".` : ""}
 
 ${checks}
 
@@ -337,6 +352,7 @@ ${PREMISE_RULE}
 
 A REWRITE NEVER CLAIMS MORE than the original and the sources you checked show. Repair by removing, softening, shortening or reordering what is there. A message that says a change was approved, applied or committed must not become "live", "running" or "working" unless a source you checked shows it running. Add a fact the original did not state (a time, a name, a status, that something did or did not happen) only when you found it in a source you checked, and put it in checks with where you found it. When a correction would need a fact you did not find, say less instead: cut the wrong part rather than replace it with a guess. Not finding something does not show it is not there: never write that something is missing, unanswered or not on record unless a source you read says so. A separate check reads your rewrite against the original, the evidence below and your checks; when the rewrite says anything none of them shows, the rewrite is withdrawn, and if you found the original wrong, only the wrong part is cut from it when that can be done cleanly (a proactive message whose whole point is wrong is held); otherwise the original is sent as written.
 
+${input.focus && input.focus.length ? secondReviewBlock(input.focus, input.first_pass) : ""}
 RESEARCH FIRST. Use the tools to verify the claims and look for answers before you decide; check several sources, not one. Budget: a few minutes. You cannot change anything, and must not try.
 
 ${TOOLS_DOC}
@@ -345,13 +361,13 @@ THE MESSAGE:
 """${input.message}"""
 ${evidenceText(input, ev, extra)}
 When done, end your answer with ONE LINE of compact JSON (nothing after it):
-{"verdict":"${reply ? "send|rewrite" : "send|rewrite|resolve|digest|drop"}","message":"<the rewritten text, only for rewrite>","research_plan":"<only for resolve: the answer you found and its source, or what is left to do>","checks":{"true":"ok|<problem>","${reply ? "phrasing" : "self_resolve"}":"ok|<problem>"${reply ? "" : ',"phrasing":"ok|<problem>","value":"ok|<problem>"'}},"premise":"n/a|backed|unbacked|contradicted","premise_note":"<only when unbacked or contradicted: what the record shows or lacks>","sources":["<each source you checked, short>"],"reason":"<≤200 chars>"}`;
+{"verdict":"${reply ? "send|rewrite" : "send|rewrite|resolve|digest|drop"}","message":"<the rewritten text, only for rewrite>","research_plan":"<only for resolve: the answer you found and its source, or what is left to do>","checks":{"true":"ok|<problem>","${reply ? "phrasing" : "self_resolve"}":"ok|<problem>"${reply ? "" : ',"phrasing":"ok|<problem>","value":"ok|<problem>"'}},"premise":"n/a|backed|unbacked|contradicted","premise_note":"<only when unbacked or contradicted: what the record shows or lacks>","sources":["<each source you checked, short>"],"unchecked":["<each part of the message you did not verify; [] when you checked it all>"],"reason":"<≤200 chars>"}`;
 }
 
-async function judge(input, ev, extra) {
+async function judge(input, ev, extra, timeoutS = null) {
   const reply = input.kind === "reply" || input.kind === "report";
-  const timeoutMs = 1000 * Number(process.env.SPEAK_GATE_TIMEOUT_S || (reply ? 120 : 300));
-  const { text, err } = await runAgent(prompt(input, ev, extra), { model: MODELS.sonnet, effort: reply ? "low" : "medium", timeoutMs, web: webAllowed(input) });
+  const timeoutMs = 1000 * Number(timeoutS || process.env.SPEAK_GATE_TIMEOUT_S || (reply ? 120 : 300));
+  const { text, err } = await runAgent(prompt(input, ev, extra), { model: MODELS.sonnet, effort: reply && !input.onbehalf ? "low" : "medium", timeoutMs, web: webAllowed(input) });
   if (!text) throw new Error(`judge_unavailable:${err?.killed ? "timeout" : (err?.code || "empty")}`);
   if (text.startsWith("Not logged in")) throw new Error("judge_unavailable:not_logged_in");
   const p = lastJson(text);
@@ -464,31 +480,65 @@ async function vetRewrite(input, r, records, t0) {
   };
 }
 
+// ─── The second review of an email ─────────────────────────────────────────
+//
+// The judge lists the parts of an email it did not verify (`unchecked`). A
+// second judge pass verifies exactly those, against their sources, and its
+// findings are merged into the first's (lib/speak-gate-second.mjs). Emails only
+// (channel "email"), once. It starts only when the first pass left time for it
+// and is capped so the rewrite check after it still has its own time: the live
+// sender kills the gate at its budget + 90 s. Any failure keeps the first pass's
+// result and records why. Off: SPEAK_GATE_NO_SECOND_REVIEW=1.
+const SECOND_START_LIMIT_MS = 70000;
+const SECOND_END_LIMIT_MS = 150000;
+const SECOND_MAX_S = 90;
+
+async function secondReview(input, ev, extra, r, t0) {
+  const left = partsLeft(r);
+  if (input.channel !== "email" || process.env.SPEAK_GATE_NO_SECOND_REVIEW === "1") return r;
+  if (!left.length) return r.checks && typeof r.checks === "object" && !Array.isArray(r.checks) ? { ...r, checks: { ...r.checks, unchecked: [] } } : r;
+  const elapsed = Date.now() - t0;
+  if (elapsed > SECOND_START_LIMIT_MS) return mergeSecond(r, null, left, { error: `no time left (${Math.round(elapsed / 1000)} s used)` });
+  const timeoutS = Math.min(SECOND_MAX_S, Math.floor((SECOND_END_LIMIT_MS - elapsed) / 1000));
+  try {
+    const second = applyPremiseRule(input, await judge({ ...input, focus: left, first_pass: r }, ev, extra, timeoutS));
+    return applyPremiseRule(input, mergeSecond(r, second, left));
+  } catch (e) {
+    return mergeSecond(r, null, left, { error: String(e.message || e).slice(0, 160) });
+  }
+}
+
 // ─── Main ───────────────────────────────────────────────────────────────────
 
 let input;
 try { input = JSON.parse(readFileSync(0, "utf8")); } catch { out({ verdict: "send", reason: "gate_invalid_input" }, {}); }
 if (!input || !String(input.message || "").trim()) out({ verdict: "send", reason: "gate_empty_input" }, {});
-input.kind = ["reply", "report"].includes(input.kind) ? input.kind : "proactive";
-const ctx = { intent: input.intent || null, sender: input.sender || null, kind: input.kind, as_of: input.as_of || null, message: String(input.message).slice(0, 400), ...(input.replay_id ? { replay_id: input.replay_id } : {}) };
+// An email sent AS the user ("onbehalf") is judged like a report (truth and wording, never held
+// by the gate) with its own questions; the writer gets the findings back (lib/onbehalf-review.mjs).
+input.onbehalf = input.kind === "onbehalf";
+input.kind = ["reply", "report"].includes(input.kind) ? input.kind : input.onbehalf ? "report" : "proactive";
+const ctx = { intent: input.intent || null, sender: input.sender || null, kind: input.onbehalf ? "onbehalf" : input.kind, as_of: input.as_of || null, message: String(input.message).slice(0, 400), ...(input.replay_id ? { replay_id: input.replay_id } : {}) };
 const t0 = Date.now();
 try {
   const pre = precheckEvidence(input);
-  if (pre && pre.decision && pre.decision !== "evidence") {
+  if (pre && pre.decision && pre.decision !== "evidence" && !input.onbehalf) {
     // A deterministic stage decided (settled subject, stale premise). A reply
     // is never dropped: its suppress becomes a send.
     const v = pre.decision === "suppress" ? (input.kind !== "proactive" ? "send" : "drop") : pre.decision === "modify" ? "rewrite" : "send";
     out({ verdict: v, ...(v === "rewrite" ? { message: pre.message } : {}), reason: `deterministic: ${pre.reason || ""}`.slice(0, 200), ms: Date.now() - t0 }, ctx);
   }
   const ev = (pre && pre.evidence) || {};
-  if (pre && pre.message) input.message = pre.message;
+  if (pre && pre.message && !input.onbehalf) input.message = pre.message;
   const te = Date.now();
   const [thread, open, found, recent, finance] = await Promise.all([roleThread(input.sender, input.as_of), openQuestions(input.as_of), foundAnswers(input.as_of), recentRecords(input.as_of),
     financeScope(input) ? financeRecords({ asOf: input.as_of }) : ""]);
   const extra = { thread, open, found, recent, finance, work: workRecords(input.message) };
   const evidence_ms = Date.now() - te;
   let r = applyPremiseRule(input, await judge(input, ev, extra));
-  if (r.verdict === "rewrite") r = await vetRewrite(input, r, evidenceText(input, ev, extra), t0);
+  r = await secondReview(input, ev, extra, r, t0);
+  // The findings of an email sent as the user go to its writer, who checks them (it has the
+  // tools and the request); nothing here is applied, so there is no rewrite to vet.
+  if (r.verdict === "rewrite" && !input.onbehalf) r = await vetRewrite(input, r, evidenceText(input, ev, extra), t0);
   out({ ...r, ms: Date.now() - t0, evidence_ms }, ctx);
 } catch (e) {
   out({ verdict: "send", reason: `gate_error:${String(e.message || e).slice(0, 160)}`, ms: Date.now() - t0 }, ctx);

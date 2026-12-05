@@ -270,3 +270,80 @@ test("a completion Jori's own job pushed to the list is told apart from the user
   assert.equal(test({ id: "g5", notes: pt.MARKER(a.id), completed: "not a date" }), false);   // unreadable: not hidden
   assert.equal(pt.joriCompletionTest({})({ id: "g6", notes: pt.MARKER(a.id), completed: at }), false); // empty ledger
 });
+
+// ── outside updates (a tracker the project keeps elsewhere) ──────────────────
+
+test("an outside update is recorded once per ref and queues the project for a refresh", () => {
+  const l = fresh();
+  const a = pt.addUpdate(l, { project: "project_x", source: "Quotes board", subject: "Acme Builders", text: "Waiting on reply → Site visit, follow-up 2026-12-08", ref: "board:acme:1", at: "2026-12-03T14:00:00Z", by: "board:stage" }, { now: NOW });
+  assert.equal(a.duplicate, false);
+  assert.match(a.update.id, /^pu-[0-9a-f]{6}$/);
+  const again = pt.addUpdate(l, { project: "project_x", text: "the same change, recorded again by a sweep", ref: "board:acme:1" }, { now: NOW + 1000 });
+  assert.equal(again.duplicate, true);
+  assert.equal(again.update.id, a.update.id);
+  pt.addUpdate(l, { project: "project_x", text: "Quote in: 8 weeks", ref: "board:acme:2", at: "2026-12-04T10:00:00Z" }, { now: NOW + 2000 });
+  assert.equal(l.updates.length, 2);
+  assert.equal(l.meta.refresh.project_x.updates, 2);
+  const q = pt.refreshQueue(l);
+  assert.equal(q.length, 1);
+  assert.equal(q[0].project, "project_x");
+  assert.deepEqual(q[0].updates.map((u) => u.text), ["Waiting on reply → Site visit, follow-up 2026-12-08", "Quote in: 8 weeks"]);
+  assert.throws(() => pt.addUpdate(l, { project: "project_x", text: "  " }), /--text/);
+  assert.throws(() => pt.addUpdate(l, { text: "no project" }), /--project/);
+});
+
+test("pending updates render under ## Just in after ## Tasks, newest first; folding takes them off the page and the queue", () => {
+  const l = fresh();
+  pt.addTask(l, { project: "project_x", title: "Line up three contractors", owner: "user", due: "2026-12-05", why: "(gap)" }, { now: NOW });
+  pt.addUpdate(l, { project: "project_x", source: "Quotes board", subject: "Acme Builders", text: "added at Site visit", ref: "r1", at: "2026-12-02T15:00:00Z" }, { now: NOW });
+  pt.addUpdate(l, { project: "project_x", source: "Quotes board", subject: "Zeta Group", text: "Quote in → Passed", ref: "r2", at: "2026-12-03T15:00:00Z" }, { now: NOW });
+  pt.addUpdate(l, { project: "project_y", text: "another project's change", ref: "r3" }, { now: NOW });
+  const section = "## Goal\nCombine the units.\n\n## What you might need\n- A contractor (gap)\n\n## Just in\n- stale copy a model wrote\n\n## Coming up\n- 2026-12-08 · Walkthroughs";
+  const out = pt.injectCode(section, l, "project_x", { now: NOW });
+  const heads = out.split("\n").filter((x) => x.startsWith("## "));
+  assert.deepEqual(heads, ["## Goal", "## What you might need", "## Tasks", "## Just in", "## Coming up"]);
+  const just = out.split("## Just in\n")[1].split("\n\n")[0].split("\n");
+  assert.equal(just.length, 2);
+  assert.match(just[0], /Quotes board · Zeta Group: Quote in → Passed$/);
+  assert.match(just[1], /Acme Builders: added at Site visit$/);
+  assert.ok(!out.includes("stale copy"));
+  assert.ok(!out.includes("another project"));
+
+  assert.equal(pt.foldUpdates(l, "project_x", { now: NOW + DAY, by: "projects" }), 2);
+  assert.equal(pt.pendingUpdates(l, "project_x").length, 0);
+  assert.equal(l.meta.refresh.project_x, undefined);
+  assert.equal(pt.refreshQueue(l).length, 1); // project_y still waits
+  const after = pt.injectCode(out, l, "project_x", { now: NOW + DAY });
+  assert.ok(!after.includes("## Just in"));
+  assert.ok(after.includes("## Tasks"));
+  // Folded updates are kept for a month, then pruned at the next fold.
+  pt.foldUpdates(l, "project_y", { now: NOW + 40 * DAY });
+  assert.equal(l.updates.length, 1);
+  assert.equal(l.updates[0].project, "project_y");
+});
+
+test("## Just in caps the lines it shows and the bundle carries the refresh queue", () => {
+  const l = fresh();
+  for (let i = 0; i < 15; i++) pt.addUpdate(l, { project: "project_x", text: `change ${i}`, ref: `r${i}`, at: new Date(NOW + i * 60000).toISOString() }, { now: NOW });
+  const md = pt.renderUpdatesSection(l, "project_x");
+  const lines = md.split("\n");
+  assert.equal(lines[0], "## Just in");
+  assert.equal(lines.length, 1 + 12 + 1);
+  assert.match(lines[1], /change 14$/);
+  assert.equal(lines[13], "- … and 3 earlier");
+  const view = pt.bundleView(l, [{ id: "project_x", name: "X", project_status: "active" }], { now: NOW });
+  assert.equal(view.refresh.length, 1);
+  assert.equal(view.refresh[0].updates.length, 15);
+  // No pending updates: no section, and a section without one is unchanged.
+  assert.equal(pt.renderUpdatesSection(fresh(), "project_x"), null);
+  assert.equal(pt.injectUpdates("## Goal\nx\n\n## What you might need\n- y", null), "## Goal\nx\n\n## What you might need\n- y");
+});
+
+test("fold --through leaves an update recorded after the bundle pending and queued", () => {
+  const l = fresh();
+  pt.addUpdate(l, { project: "project_x", text: "seen tonight", ref: "a" }, { now: NOW });
+  pt.addUpdate(l, { project: "project_x", text: "came in after the bundle", ref: "b" }, { now: NOW + 3600e3 });
+  assert.equal(pt.foldUpdates(l, "project_x", { now: NOW + 7200e3, through: new Date(NOW + 60e3).toISOString() }), 1);
+  assert.deepEqual(pt.pendingUpdates(l, "project_x").map((u) => u.text), ["came in after the bundle"]);
+  assert.equal(l.meta.refresh.project_x.updates, 1);
+});
