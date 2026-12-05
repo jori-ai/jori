@@ -1,7 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  city-events — ON-DEMAND launchd user agent (no schedule of its own).
+  city-events — launchd user agent, daily at 07:40 (StartCalendarInterval).
+  It carries its own schedule because a crontab write can hang on macOS
+  (a privacy prompt); a cron kick through trigger-city-events.sh as well is
+  harmless: a second kick while it runs is a no-op.
   Off unless agent/local/config/city-events.json exists.
 
   The schedule stays in cron: agent/scripts/trigger-city-events.sh kicks
@@ -39,6 +42,13 @@
     </dict>
     <key>WorkingDirectory</key>
     <string>__JORI_TOOLS__</string>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>7</integer>
+        <key>Minute</key>
+        <integer>40</integer>
+    </dict>
     <key>RunAtLoad</key>
     <false/>
     <key>KeepAlive</key>

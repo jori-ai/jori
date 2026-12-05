@@ -118,8 +118,8 @@ async function main() {
       if (!metro || (!name && !groups)) die("usage: city-events seed <metro> --from-report <name> | --groups g1,g2");
       const rc = name ? (reportConfig().reports[name] || die(`no venue report "${name}"`, 1)) : { name: `groups ${groups}`, groups: groups.split(",") };
       const files = readPrivateFiles(venueConfig().sources_file, "venue-events sources_file");
-      const n = seedFromReport(metro, { ...rc, name }, { sourcesFiles: files, city: { name: flag("name") || undefined } });
-      return console.log(`seeded ${n} sources for ${metro} from ${rc.name}`);
+      const n = seedFromReport(metro, { ...rc, name: rc.name || name }, { sourcesFiles: files, city: { name: flag("name") || undefined } });
+      return console.log(`seeded ${n} sources for ${metro} from ${rc.name || name}`);
     }
     case "retire": {
       return console.log(`deleted ${DB.retireEvents(today)} events more than ${DB.RETIRE_AFTER_DAYS} days past`);
