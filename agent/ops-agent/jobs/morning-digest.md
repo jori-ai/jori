@@ -20,6 +20,7 @@ Packet + compose: code gathers and renders; the model picks the news and events 
 ## 1. The packet (code — `morning-digest-run --packet-only` prints it)
 
 - **Timezone:** `resolveTz()` from `lib/clock-jobs.js` (phone-confirmed tz, else the travel plan). **City:** the metro from `travel where now` (a metro key rendered as its city name; the `label` can be a street address).
+- **Between places (2026-12-05).** When the timeline says the user is `transit` or `elsewhere` (a travel day, from leaving for the airport to landing), neither is a city, so the city is the place being left (the `from` of the timeline's `<from>→<to>` label, `briefMetro` in `lib/morning-digest.mjs`); with no usable place the city-specific parts (local news) are left out. The brief once searched local news for "Transit". On such a day Events says "You're travelling today, so I left out local events." instead of listing the place being left's evening shows.
 - **Calendar:** `gog calendar events` over a 3-day window, each event's INSTANT converted into the user's tz in code, then filtered to today's local date. The model never reads raw `dateTime` digits — the 2026-08-13 bug (a late-evening pickup shown at the wrong hour because the calendar's account default was still another city's zone) cannot recur. Unreadable → "Calendar unavailable this morning."
 - **Tasks:** `gog tasks list @default --json`, bucketed in code into overdue / due today / due tomorrow.
 - **Overnight email:** the emails themselves, not the triage log — `gog gmail messages search "after:<local midnight> -from:me -from:<Jori's own address>" --include-body` (up to 100). `overnightRows()` in `lib/morning-digest.mjs` drops Jori's own mail (its reports are not news to the user), converts each arrival time into their tz, flattens the body to a ~1,200-character plain-text excerpt (`mailText()`: HTML via `gmail-read.mjs` `htmlToText`, links and invisible padding removed) and attaches a `hint` from Jori's earlier filing (urgent = `p1`; worth a look = starred without `p1`, which is how triage marks a P2, there being no `p2` label; was urgent, since handled = `p1-resolved`; routine = `p3`; plus Gmail category). Message ids never reach the model. Gmail unreadable → `null`, and the section says so.
@@ -53,6 +54,6 @@ jori-notify "Morning brief for <Day, Mon D> is in your inbox"
 
 `--evidence-as-of live` is safe only because the string quotes nothing outside this run (2026-09-26: undeclared, the truthfulness gate coin-flipped on the identical sentence and silently dropped three pointers).
 
-Run by hand: `~/Dev/jori/bin/morning-digest-run --dry-run` (writes the HTML to `$TMPDIR`, sends nothing). Log: `logs/morning-digest.log`.
+Run by hand: `~/Dev/jori/bin/morning-digest-run --dry-run` (writes the HTML to `$TMPDIR`, sends nothing). Any other flag prints the usage and exits without sending (`--help` once sent a live brief, 2026-12-05); no flag means build and send. Log: `logs/morning-digest.log`.
 
 Never put `jori doctor` output in this email (ops-agent CLAUDE.md § Never paste `jori doctor` into user-facing emails).

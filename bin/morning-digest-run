@@ -41,7 +41,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { sendHtmlEmail, labelDigest, pointerAndPush, REPO } from "../lib/digest-deliver.mjs";
-import { ymdIn, shift, calendarToday, bucketTasks, overnightRows, render, longDay, agentSenders, newsSections } from "../lib/morning-digest.mjs";
+import { ymdIn, shift, calendarToday, bucketTasks, overnightRows, render, longDay, agentSenders, newsSections, briefMetro, isTravelling } from "../lib/morning-digest.mjs";
 import { loadStore, eventsInMetroOn, EVENT_METROS } from "../lib/venue-events/store.mjs";
 
 const require = createRequire(import.meta.url);
@@ -49,8 +49,14 @@ const { instance, localConfig } = require("../lib/instance.cjs");
 const { MODELS } = require("../lib/models.cjs");
 const CFG = localConfig("morning-digest", { default_metro: null, metro_names: {}, events_hint: "", overnight_hint: "" });
 const ACCOUNT = instance().owner_email;
-const DRY = process.argv.includes("--dry-run");
-const PACKET_ONLY = process.argv.includes("--packet-only");
+// An unknown flag must never mean "run for real": `--help` once sent a live brief (2026-12-05).
+const FLAGS = process.argv.slice(2);
+if (FLAGS.some((f) => !["--dry-run", "--packet-only"].includes(f))) {
+  console.error("usage: morning-digest-run [--dry-run] [--packet-only]\n  no flag: build and SEND the brief. --dry-run: build it, write the HTML to $TMPDIR, send nothing. --packet-only: print the data it would use.");
+  process.exit(FLAGS.includes("--help") || FLAGS.includes("-h") ? 0 : 2);
+}
+const DRY = FLAGS.includes("--dry-run");
+const PACKET_ONLY = FLAGS.includes("--packet-only");
 const BIN = (n) => path.join(REPO, "bin", n);
 const GOG = process.env.GOG_BIN || "/opt/homebrew/bin/gog";
 const log = (m) => console.error(`${new Date().toISOString()} [morning-digest] ${m}`);
@@ -89,14 +95,14 @@ function buildPacket() {
   const { tz } = resolveTz();
   const today = ymdIn(tz);
   const where = runJson(process.execPath, [BIN("travel"), "where", "now", "--json"], { timeout: 30000 }) || {};
-  const metro = where.metro || CFG.default_metro || "";
+  const metro = briefMetro(where, CFG.default_metro || "");
   // The metro slug is the city ("san_diego" → "San Diego") unless metro_names
   // says otherwise; `label` can be a street address.
   const city = (CFG.metro_names || {})[metro] || metro.split("_").filter(Boolean).map((w) => w[0].toUpperCase() + w.slice(1)).join(" ") || "your area";
 
   const cal = runJson(GOG, ["calendar", "events", "--account", ACCOUNT, "--from", shift(today, -1), "--to", shift(today, 1), "--max", "250", "--json", "--results-only"]);
   const tasks = runJson(GOG, ["tasks", "list", "@default", "--account", ACCOUNT, "--json", "--results-only"]);
-  const news = runJson(process.execPath, [BIN("news-headlines"), "--city", city], { timeout: 120000 });
+  const news = runJson(process.execPath, [BIN("news-headlines"), ...(metro ? ["--city", city] : [])], { timeout: 120000 });
   const weather = run(process.execPath, [BIN("apple-weather"), "--findme"], { timeout: 60000 });
   const midnightUtc = new Date(`${today}T00:00:00${offsetOf(tz, today)}`).toISOString();
 
@@ -111,7 +117,10 @@ function buildPacket() {
     news: newsIdx,
     news_errors: news?.errors || [],
     weather: weather ? weather.trim().slice(0, 1200) : null,
-    events: eventsToday(today, metro),
+    // A travel day (between places): the metro is the place being left, so its evening listings
+    // are not for the user.
+    travelling: isTravelling(where),
+    events: isTravelling(where) ? [] : eventsToday(today, metro),
     events_tracked: EVENT_METROS.includes(metro),
   };
 }
