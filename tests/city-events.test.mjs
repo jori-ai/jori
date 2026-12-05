@@ -1,7 +1,8 @@
 // city-events.test.mjs — location-aware event discovery (lib/city-events/*):
 // stays from the timeline, lead time, the city database (dedup, reported,
 // 90-day retirement, failing sources retired), research dedup, collection and
-// the per-stay report. All metros and venues are synthetic; no network, no model.
+// the per-stay report, which leaves out what a model places in another city.
+// All metros and venues are synthetic; no network, no model.
 // Run: node --test tests/city-events.test.mjs
 
 import fs from "node:fs";
@@ -135,7 +136,11 @@ test("collect: reads the region feed, every page and one web search into the dat
 test("report: only the stay's unsent events, marked sent afterwards; nothing twice", async () => {
   const stay = { metro: "far_city", arrive: "2026-12-23", depart: "2027-01-14" };
   let sent = null, seen = null;
-  const judge = async (o) => { seen = JSON.parse(o.prompt.split("Candidates:\n")[1]); return { picks: seen.map((c) => ({ id: c.id, section: c.allowed[0], why: "Good." })) }; };
+  const judge = async (o) => {
+    if (o.schema?.properties?.elsewhere) return { elsewhere: [] };
+    seen = JSON.parse(o.prompt.split("Candidates:\n")[1]);
+    return { picks: seen.map((c) => ({ id: c.id, section: c.allowed[0], why: "Good." })) };
+  };
   const deps = { judge, availability: async () => new Map(), send: { email: (m) => { sent = m; }, label: async () => {}, pointer: () => {} } };
   const res = await R.reportStay(stay, { today: TODAY, log: () => {}, deps });
   assert.equal(res.sent, true);
@@ -145,6 +150,53 @@ test("report: only the stay's unsent events, marked sent afterwards; nothing twi
   const again = await R.reportStay(stay, { today: TODAY, log: () => {}, deps });
   assert.equal(again.picks, 0);
   assert.equal(again.reason, "no unsent events for the stay");
+});
+
+test("another city: what the model is sure is elsewhere is left out; an id it was not given climbs to the next rung; no answer keeps all", async () => {
+  const rows = [
+    { key: "k1", title: "Harbour Jazz", venue: "Pier Hall", area: "Old Town", url: "https://example.com/1" },
+    { key: "k2", title: "Free Concert", venue: null, area: "District of Other City", url: "https://example.com/2" },
+  ];
+  const asked = [];
+  const run = async (o) => {
+    asked.push(o.model);
+    assert.ok(o.system.includes("A district, neighbourhood or suburb of Far City is Far City"));
+    const ids = o.prompt.split("\n").slice(1).map((l) => JSON.parse(l).id);
+    assert.deepEqual(ids, ["e1", "e2"]);
+    // The cheap rung cites an id it was not given; the next rung answers.
+    return asked.length === 1 ? { elsewhere: [{ id: "e9", city: "?" }] } : { elsewhere: [{ id: "e2", city: "Other City" }] };
+  };
+  const away = await R.elsewhereEvents(rows, { cityName: "Far City", run, log: () => {} });
+  assert.equal(asked.length, 2);
+  assert.deepEqual([...away], [["k2", "Other City"]]);
+  const none = await R.elsewhereEvents(rows, { cityName: "Far City", run: async () => { throw new Error("no model"); }, log: () => {} });
+  assert.equal(none.size, 0, "fail open: kept");
+});
+
+test("report: an event in another city is not picked and stays unsent; the rest go out", async () => {
+  const stay = { metro: "city_b", arrive: "2026-12-10", depart: "2026-12-20" };
+  DB.upsertCity("city_b", { name: "City B" });
+  DB.upsertEvents("city_b", [
+    { key: "b1", title: "City B Strings", date: "2026-12-12", venue: "Hall B", url: "https://example.com/b1" },
+    { key: "b2", title: "Neighbour Town Festival", date: "2026-12-13", venue: "", area: "Neighbour Town", url: "https://example.com/b2" },
+  ]);
+  let seen = null, sent = null;
+  const judge = async (o) => {
+    if (o.schema?.properties?.elsewhere) {
+      const items = o.prompt.split("\n").slice(1).map((l) => JSON.parse(l));
+      return { elsewhere: items.filter((x) => x.area === "Neighbour Town").map((x) => ({ id: x.id, city: "Neighbour Town" })) };
+    }
+    seen = JSON.parse(o.prompt.split("Candidates:\n")[1]);
+    return { picks: seen.map((c) => ({ id: c.id, section: c.allowed[0], why: "Good." })) };
+  };
+  const logs = [];
+  const deps = { judge, availability: async () => new Map(), send: { email: (m) => { sent = m; }, label: async () => {}, pointer: () => {} } };
+  const res = await R.reportStay(stay, { today: TODAY, log: (l) => logs.push(l), deps });
+  assert.equal(res.sent, true);
+  assert.deepEqual(seen.map((c) => c.title), ["City B Strings"]);
+  assert.ok(!sent.html.includes("Neighbour Town"));
+  assert.ok(logs.some((l) => l.includes("left out 1 event(s) in another city: Neighbour Town Festival (Neighbour Town)")));
+  assert.equal(DB.eventsBetween("city_b", "2026-12-10", "2026-12-20").find((e) => e.key === "b2").reported_at, null, "not marked sent");
 });
 
 test("tick: researches a new city, collects and reports an active stay; leaves the delegated one alone", async () => {

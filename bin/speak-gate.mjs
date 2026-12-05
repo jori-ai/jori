@@ -71,7 +71,10 @@
 // result once more, and the trimmed text is sent. Only when the model says the
 // wrong part is the WHOLE message is a proactive message held ("digest");
 // every other failure sends the original as written, and a reply is never
-// held. A report email is never trimmed: its fix is only shown in the app.
+// held. A report email is never trimmed: its rewrite is a list of corrections
+// that bin/email-send applies to the built email (lib/report-fixes.mjs), so the
+// check reads the report with them applied, never the correction lines, and a
+// removal, which cannot add a claim, needs no check at all (vetReport).
 //
 // Claude only, never Jev: money and health messages pass through here too.
 //
@@ -84,7 +87,8 @@
 // Stdout: {verdict, message?, research_plan?, reason, checks, sources, ms, evidence_ms?,
 //          rewrite_added_claim?, rewrite_claims?, original_trimmed?}; a checked rewrite carries
 //          checks.rewrite_check {added_claim, added, contradicted, tier | error, ms, withdrawn?,
-//          trimmed?, removed?, trim_tier?, trim_ms?, trim_skipped?, trim_failed?}
+//          trimmed?, removed?, trim_tier?, trim_ms?, trim_skipped?, trim_failed?, (a report)
+//          removals_only?, kept_removals?}
 // Fail-open: an error emits {verdict:"send", reason:"gate_error:…"}.
 // Env: SPEAK_GATE_LOG (default data/speak-gate-log.jsonl), SPEAK_GATE_NO_LOG=1,
 //      SPEAK_GATE_TIMEOUT_S (proactive 300, reply 120), SPEAK_GATE_SENT_LOG (default
@@ -101,6 +105,7 @@ import { OWNER, ASSISTANT, TOOLS_DOC, IDENTITY_RULE, GOG, webAllowed as webAllow
 import { eventPeopleLine } from "../lib/meeting-event.mjs";
 import { financeScope, financeRecords, FINANCE_EVIDENCE_TITLE, PREMISE_RULE, applyPremiseRule } from "../lib/speak-gate-finance.mjs";
 import { partsLeft, secondReviewBlock, mergeSecond } from "../lib/speak-gate-second.mjs";
+import { parseFixes, placeFixes, applyReportFixes, fixLine } from "../lib/report-fixes.mjs";
 
 const require = createRequire(import.meta.url);
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -326,7 +331,10 @@ You never hold an email yourself and never rewrite it for the writer: the verdic
 1. TRUE — verify its factual claims against the sources (tools below), the ones that matter most first. A claim the sources contradict, or a hedge where the answer is findable, must be fixed. A line that summarises another email (who wrote to whom, who is booked or asked, dates, amounts) is true only if you opened that email: a summary written from an excerpt can cast ${OWNER} in the wrong role, so check who is writing to whom.
 3. PHRASING — plain, clear, no internal jargon.
 Every part of the report is either verified or named in "unchecked" (a section, a line): a second reviewer takes what you name, so list it rather than skip it in silence. An empty list means you checked it all.
-A report is NEVER dropped or held: the verdict is "send" or "rewrite". For "rewrite", "message" is the corrected text of only the parts you would change, each as "<what it said> → <what it should say>", one per line, "<what it said>" copied exactly from the message so it can be found and replaced.`
+A report is NEVER dropped or held: the verdict is "send" or "rewrite". For "rewrite", "message" holds only the changes, one per line, each "<what it said> → <what it should say>", with "<what it said>" copied exactly from the message (one line of it, or part of one line) so code can find it in the report and change it there:
+- To correct something, write the corrected words after the arrow: they replace the copied words exactly as written.
+- To take something out (an item that does not belong, a wrong line), copy it and write NOTHING after the arrow: "<what it said> →". To take out a whole item (an event, an entry), copy its first line, its title: the whole item goes, with every line under it, and a section left empty goes with its heading.
+- After the arrow goes only the report's own new words, never an instruction, a label or a reason ("(remove)", "delete this", "because …"): why a change is needed goes in checks.true.`
     : reply
     ? `This is a REPLY to something ${OWNER} just wrote. Two questions:
 1. TRUE — verify every factual claim against the sources (tools below). A claim the sources contradict, or a hedge ("I can't tell whether…", "tell me if…") where the answer is findable, must be fixed — find the answer and put it in.${input.replied_to ? `
@@ -361,7 +369,7 @@ THE MESSAGE:
 """${input.message}"""
 ${evidenceText(input, ev, extra)}
 When done, end your answer with ONE LINE of compact JSON (nothing after it):
-{"verdict":"${reply ? "send|rewrite" : "send|rewrite|resolve|digest|drop"}","message":"<the rewritten text, only for rewrite>","research_plan":"<only for resolve: the answer you found and its source, or what is left to do>","checks":{"true":"ok|<problem>","${reply ? "phrasing" : "self_resolve"}":"ok|<problem>"${reply ? "" : ',"phrasing":"ok|<problem>","value":"ok|<problem>"'}},"premise":"n/a|backed|unbacked|contradicted","premise_note":"<only when unbacked or contradicted: what the record shows or lacks>","sources":["<each source you checked, short>"],"unchecked":["<each part of the message you did not verify; [] when you checked it all>"],"reason":"<≤200 chars>"}`;
+{"verdict":"${reply ? "send|rewrite" : "send|rewrite|resolve|digest|drop"}","message":"${input.kind === "report" ? "<the change lines, only for rewrite>" : "<the rewritten text, only for rewrite>"}","research_plan":"<only for resolve: the answer you found and its source, or what is left to do>","checks":{"true":"ok|<problem>","${reply ? "phrasing" : "self_resolve"}":"ok|<problem>"${reply ? "" : ',"phrasing":"ok|<problem>","value":"ok|<problem>"'}},"premise":"n/a|backed|unbacked|contradicted","premise_note":"<only when unbacked or contradicted: what the record shows or lacks>","sources":["<each source you checked, short>"],"unchecked":["<each part of the message you did not verify; [] when you checked it all>"],"reason":"<≤200 chars>"}`;
 }
 
 async function judge(input, ev, extra, timeoutS = null) {
@@ -389,12 +397,14 @@ async function judge(input, ev, extra, timeoutS = null) {
 // (lib/speak-gate-live.mjs runGate), so every model step here stops 10 s
 // before that.
 //
+// A report email's rewrite is a list of corrections and is vetted by
+// vetReport below, never trimmed.
+//
 // What goes out instead of a withdrawn rewrite depends on what the judge found:
 //   - the check could not run, the judge found nothing wrong with the original
-//     (checks.true "ok": the rewrite was about wording or value), the check
+//     (checks.true "ok": the rewrite was about wording or value), or the check
 //     found the records contradicting the judge's own text (its note is not to
-//     be trusted then), or the message is a report email (its fix is only shown
-//     in the app): the ORIGINAL as written, the fail-open path;
+//     be trusted then): the ORIGINAL as written, the fail-open path;
 //   - any other truth note: trimOriginal has a model read it, and when it says
 //     the original states something false, cut out only that part. A cut that
 //     isPureDeletion rejects climbs to the next rung, and the check reads an
@@ -425,6 +435,7 @@ async function vetRewrite(input, r, records, t0) {
   const reply = input.kind === "reply" || input.kind === "report";
   const budgetS = Number(process.env.SPEAK_GATE_TIMEOUT_S || (reply ? 120 : 300));
   const deadline = t0 + (budgetS + 80) * 1000;
+  if (input.kind === "report") return vetReport(input, r, records, deadline);
   const findings = { reason: r.reason, checks: r.checks, sources: r.sources };
   const c = await checkRewrite({ original: input.message, rewrite: r.message, records, findings, deadline });
   const base = r.checks && typeof r.checks === "object" && !Array.isArray(r.checks) ? r.checks : { judge: r.checks ?? null };
@@ -445,7 +456,7 @@ async function vetRewrite(input, r, records, t0) {
   });
 
   const finding = originalFinding(r);
-  if (!c.ran || !finding || input.kind === "report") return asWritten();
+  if (!c.ran || !finding) return asWritten();
   const notTrimmed = (extra) => ({ ...asWritten(extra), original_trimmed: false });
   if (c.contradicted.length) return notTrimmed({ trim_skipped: "the records contradicted the judge's own text" });
 
@@ -477,6 +488,74 @@ async function vetRewrite(input, r, records, t0) {
     checks: { ...base, rewrite_check: { ...withdrawn, trimmed: true, removed: t.removed, ...trimInfo } },
     ...common,
     original_trimmed: true,
+  };
+}
+
+// ─── A report's corrections ────────────────────────────────────────────────
+//
+// A report's rewrite is a list of corrections, "<what it said> → <what it
+// should say>", one per line, that bin/email-send applies to the built email
+// (lib/report-fixes.mjs); "<what it said> →" with nothing after the arrow takes
+// that part out. So the check reads what the corrections DO, the report's text
+// with them applied against the report as it was, never the correction lines:
+// on 2026-12-05 a removal written "→ (remove; <why>)" had its own reason read
+// as a claim the rewrite added, the whole correction was withdrawn, and the
+// wrong item went out under a "not corrected" flag.
+//   - Every correction is a removal, and code proves the result is a pure
+//     deletion of the text (isPureDeletion): nothing can have been added, so no
+//     check runs and the corrections are delivered.
+//   - Otherwise the check reads the corrected text (with any correction that
+//     cannot be placed shown as the note it will become). It passes → delivered.
+//   - It finds a claim nothing shows, or cannot run → the replacements and notes
+//     are withdrawn (the existing rule). The removals, still a pure deletion,
+//     are delivered on their own, and each withdrawn replacement becomes a note
+//     that its line may be wrong. When the records contradict the judge's own
+//     text, or there is no removal to keep, the report goes as written and
+//     email-send heads it with the reviewer's finding (withdrawnFinding/
+//     flagReport, the last fallback; it shows no flag when records contradict).
+
+async function vetReport(input, r, records, deadline) {
+  const base = r.checks && typeof r.checks === "object" && !Array.isArray(r.checks) ? r.checks : { judge: r.checks ?? null };
+  const { fixes, notes } = parseFixes(r.message);
+  const removals = fixes.filter((f) => !f.should);
+  const changes = fixes.filter((f) => f.should);
+  // The removals alone, on the text the judge read: a pure deletion of it, or none placed.
+  const cut = placeFixes(input.message, removals);
+  const cleanCut = !cut.applied.length || isPureDeletion(input.message, cut.body);
+  const passed = (check) => ({ ...r, checks: { ...base, rewrite_check: check }, rewrite_added_claim: false, rewrite_claims: [] });
+  if (!changes.length && !notes.length && cleanCut) {
+    return passed({ added_claim: false, added: [], contradicted: [], removals_only: true, ms: 0 });
+  }
+  const corrected = applyReportFixes(input.message, r.message).body;
+  const findings = { reason: r.reason, checks: r.checks, sources: r.sources };
+  const c = await checkRewrite({ original: input.message, rewrite: corrected, records, findings, deadline });
+  const claims = c.ran ? [...c.added, ...c.contradicted.map((x) => `contradicted: ${x}`)] : [];
+  const check = c.ran
+    ? { added_claim: claims.length > 0, added: c.added, contradicted: c.contradicted, tier: c.tier, ms: c.ms }
+    : { added_claim: null, error: c.error, ms: c.ms };
+  if (c.ran && !claims.length) return passed(check);
+  const why = !c.ran ? `the rewrite check could not run: ${c.error}`
+    : [c.added.length ? `nothing shows ${c.added.join("; ")}` : "", c.contradicted.length ? `the records contradict ${c.contradicted.join("; ")}` : ""].filter(Boolean).join("; and ");
+  const common = { sources: r.sources, rewrite_added_claim: check.added_claim, rewrite_claims: claims };
+  const withdrawnLines = [...changes.map(fixLine), ...notes].join("\n");
+  // Records that contradict the judge's own text make its findings, removals
+  // included, not to be trusted (as in vetRewrite): then nothing is kept.
+  if (removals.length && cleanCut && !(c.ran && c.contradicted.length)) {
+    // Each line whose correction is withdrawn is still named, as a note that it may be wrong.
+    const flagged = changes.filter((f) => !f.said.includes("→")).map((f) => `“${f.said}” may be wrong: the final check flagged it and could not confirm a correction.`);
+    return {
+      verdict: "rewrite",
+      message: [...removals.map(fixLine), ...flagged].join("\n"),
+      reason: `Corrections withdrawn (${why}); what the gate took out is still taken out. Gate: ${r.reason || ""}`.slice(0, 300),
+      checks: { ...base, rewrite_check: { ...check, withdrawn: withdrawnLines.slice(0, 2000), kept_removals: removals.length } },
+      ...common,
+    };
+  }
+  return {
+    verdict: "send",
+    reason: `Rewrite withdrawn, sent as written (${why}). Gate: ${r.reason || ""}`.slice(0, 300),
+    checks: { ...base, rewrite_check: { ...check, withdrawn: String(r.message).slice(0, 2000) } },
+    ...common,
   };
 }
 

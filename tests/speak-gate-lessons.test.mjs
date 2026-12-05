@@ -8,8 +8,12 @@
 // a pure deletion checks clean; a proactive message is held only when the
 // model says the wrong part is the whole message; every other case (a plain ok
 // note, records contradicting the judge, no clean cut, a check that cannot
-// run, a reply, a report) sends the original as written. The judge, the check's model, gog and the sent-mail log are
-// stand-ins; the database is unreachable (empty keys).
+// run, a reply) sends the original as written. A report email's rewrite is a
+// list of corrections: removals alone go with no check (nothing can be added),
+// otherwise the check reads the corrected report, never the correction lines,
+// and a withdrawn replacement leaves the removals in place. The judge, the
+// check's model, gog and the sent-mail log are stand-ins; the database is
+// unreachable (empty keys).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, readFileSync, chmodSync, existsSync } from "node:fs";
@@ -19,6 +23,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { IDENTITY_RULE, rewriteCheckPrompt, trimPrompt, parseTrim, isPureDeletion, trimOriginal } from "../lib/speak-gate-agent.mjs";
+import { renderReport } from "../lib/venue-events/report.mjs";
+import { htmlToText, applyReportFixes } from "../lib/report-fixes.mjs";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const dir = mkdtempSync(path.join(os.tmpdir(), "sg-lessons-"));
@@ -325,11 +331,111 @@ test("a truth note that only confirms the original (not a plain ok) is read by t
   assert.equal(check.prompts().length, 2, "check, then the trim's reading of the note; no second check");
 });
 
-test("a report email is never trimmed: its fix is only shown in the app, so it is sent as written", () => {
+test("a report email is never trimmed: a correction the check withdraws, with nothing to take out, goes as written (email-send flags it)", () => {
   const check = routed(JSON.stringify({ original_wrong: true, trimmed: TRIMMED, removed: [] }), [FLAG_FIRST]);
   const { out } = judgeRewrite(TWO_REWRITE, check, {}, { message: TWO, kind: "report" });
   assert.equal(out.verdict, "send");
+  assert.ok(out.checks.rewrite_check.withdrawn, "the withdrawn correction is recorded, for email-send's flag");
   assert.ok(!check.prompts().some((p) => p.includes("DELETE ONLY")), "no trim was asked for");
+});
+
+// ─── A report's corrections (vetReport) ────────────────────────────────────
+//
+// A city report: a concert in the stay's city and a free concert whose listing
+// area is in another city (the shape of the 2026-12-05 email, whose own lines
+// an installation replays in a -local test).
+
+const ev = (o) => ({ time: "20:00", area: null, price_text: null, price_min: null, ...o });
+const CITY_REPORT = renderReport("Far City: events during your stay, Dec 30 – Jan 8", [
+  { heading: "Coming up in Far City", items: [ev({ title: "Riverside Winter Recital", date: "2027-01-06", venue: "Riverside Concert Hall, Symphony Hall, Far City",
+    price_text: "from ¥880", url: "https://example.com/riverside/recital", pick: { why: "A recital in the main hall." } })] },
+  { heading: "Free events and festivals", items: [ev({ title: "音樂愛好者聚會 - 免費音樂會 - Music Lovers Meetup - Free Concert", date: "2027-01-02", time: "13:00",
+    area: "港灣區", price_text: "Free", url: "https://tickets.example.com/e/music-lovers-meetup-free-concert-1234", doubleCheck: true,
+    pick: { why: "A free concert in a winter music festival, language-independent and no ticket cost, though the listing's area is Harbourside, so check the location." } })] }],
+  { intro: "You're in Far City Dec 30 – Jan 8. These are picked from its venues and event guides; each event is listed once." });
+const CITY_TEXT = htmlToText(CITY_REPORT);
+const REMOVALS = [
+  "Free events and festivals →",
+  "音樂愛好者聚會 - 免費音樂會 - Music Lovers Meetup - Free Concert →",
+  "Sat, Jan 2, 1:00 PM · 港灣區 · Free · Book (https://tickets.example.com/e/music-lovers-meetup-free-concert-1234) · check availability →",
+  "A free concert in a winter music festival, language-independent and no ticket cost, though the listing's area is Harbourside, so check the location. →",
+].join("\n");
+const FOUND = "Free Jan 2 concert is in Harbourside (Other City), not Far City, where the user is Jan 2 per travel timeline; removed. Far City stay dates and weekdays match.";
+const reportJudge = (message, trueNote = FOUND) => JSON.stringify({ verdict: "rewrite", message, checks: { true: trueNote, phrasing: "ok" }, sources: ["travel timeline facts"], unchecked: [], reason: "The Jan 2 free concert is in Other City, not Far City." });
+const PRICE = CITY_TEXT.split("\n").find((l) => l.includes("¥880"));
+const NEW_PRICE = `${PRICE} → ${PRICE.replace("from ¥880", "from ¥780")}`;
+const rewriteSeen = (p) => p.split('REWRITE:\n"""')[1].split('"""')[0];
+
+test("report: the judge is told that a removal is nothing after the arrow, and never a reason", () => {
+  const { judge } = judgeRewrite(JSON.stringify({ verdict: "send", checks: {}, sources: [], reason: "fine" }), "{}", {}, { message: CITY_TEXT, kind: "report" });
+  const p = judge.prompt();
+  assert.ok(p.includes("write NOTHING after the arrow"));
+  assert.ok(p.includes("copy its first line, its title: the whole item goes"));
+  assert.ok(p.includes("never an instruction, a label or a reason"));
+});
+
+test("report: removals alone are delivered with no check (nothing can have been added), and the email goes out clean", () => {
+  const check = routed("{}", [], JSON.stringify({ added: ["anything at all"], contradicted: [] }));
+  const { out } = judgeRewrite(reportJudge(REMOVALS), check, {}, { message: CITY_TEXT, kind: "report" });
+  assert.equal(out.verdict, "rewrite");
+  assert.equal(out.message, REMOVALS);
+  assert.equal(out.checks.rewrite_check.removals_only, true);
+  assert.equal(out.rewrite_added_claim, false);
+  assert.equal(check.prompts().length, 0, "the check never ran");
+  const sent = applyReportFixes(CITY_REPORT, out.message, { html: true });
+  assert.deepEqual(sent.noted, []);
+  assert.equal(sent.removed, 1);
+  const text = htmlToText(sent.body);
+  assert.ok(!text.includes("Music Lovers") && !text.includes("Free events and festivals") && text.includes("Riverside Winter Recital"));
+  assert.ok(!sent.body.includes("Flagged by the final check") && !sent.body.includes("Corrections from the final check"));
+});
+
+test("report: a reason written after the arrow is a claim the correction adds, so it is withdrawn (the 2026-12-05 email)", () => {
+  const old = REMOVALS.split("\n").map((l, i) => `${l} ${i === 3 ? "(remove; Harbourside is in Other City, not Far City)" : "(remove)"}`).join("\n");
+  const check = routed("{}", [["(remove; Harbourside", JSON.stringify({ added: ["Harbourside is in Other City, not Far City"], contradicted: [] })]]);
+  const { out } = judgeRewrite(reportJudge(old), check, {}, { message: CITY_TEXT, kind: "report" });
+  assert.equal(out.verdict, "send");
+  assert.ok(out.reason.startsWith("Rewrite withdrawn, sent as written"), out.reason);
+  assert.ok(out.checks.rewrite_check.withdrawn.includes("(remove)"));
+  const seen = rewriteSeen(check.prompts()[0]);
+  assert.ok(seen.includes("(remove; Harbourside") && !seen.includes("→"), "the check read the report as corrected, not the correction lines");
+});
+
+test("report: a corrected figure the check passes is delivered, and the check read the corrected report", () => {
+  const check = routed("{}");
+  const { out } = judgeRewrite(reportJudge(NEW_PRICE, "The recital's price is from ¥780 on its booking page (the venue's listing), not ¥880."), check, {}, { message: CITY_TEXT, kind: "report" });
+  assert.equal(out.verdict, "rewrite");
+  assert.equal(out.message, NEW_PRICE);
+  assert.equal(out.checks.rewrite_check.added_claim, false);
+  const seen = rewriteSeen(check.prompts()[0]);
+  assert.ok(seen.includes("from ¥780") && !seen.includes("¥880") && !seen.includes("→"));
+  const sent = applyReportFixes(CITY_REPORT, out.message, { html: true });
+  assert.deepEqual(sent.noted, []);
+  assert.ok(sent.body.includes("from ¥780") && !sent.body.includes("¥880"));
+});
+
+test("report: removals with a replacement the check flags: the removals still go, and the flagged line is named as a note", () => {
+  const check = routed("{}", [["from ¥780", JSON.stringify({ added: ["from ¥780"], contradicted: [] })]]);
+  const { out } = judgeRewrite(reportJudge(`${REMOVALS}\n${NEW_PRICE}`), check, {}, { message: CITY_TEXT, kind: "report" });
+  assert.equal(out.verdict, "rewrite");
+  assert.ok(out.message.startsWith(REMOVALS));
+  assert.ok(!out.message.includes("¥780"));
+  assert.ok(out.message.includes("may be wrong: the final check flagged it"));
+  assert.equal(out.checks.rewrite_check.kept_removals, 4);
+  assert.ok(out.checks.rewrite_check.withdrawn.includes("¥780"));
+  assert.ok(out.reason.startsWith("Corrections withdrawn"), out.reason);
+  const sent = applyReportFixes(CITY_REPORT, out.message, { html: true });
+  assert.equal(sent.removed, 1);
+  assert.equal(sent.noted.length, 1);
+  assert.ok(sent.body.includes("from ¥880") && !htmlToText(sent.body).includes("Music Lovers"));
+});
+
+test("report: when the records contradict the judge's own text, nothing of its correction is kept, removals included", () => {
+  const check = routed("{}", [["from ¥780", JSON.stringify({ added: [], contradicted: ["the recital is from ¥880 (its listing)"] })]]);
+  const { out } = judgeRewrite(reportJudge(`${REMOVALS}\n${NEW_PRICE}`), check, {}, { message: CITY_TEXT, kind: "report" });
+  assert.equal(out.verdict, "send");
+  assert.ok(out.reason.startsWith("Rewrite withdrawn, sent as written"), out.reason);
+  assert.equal(out.checks.rewrite_check.contradicted.length, 1);
 });
 
 test("isPureDeletion: tokens removed, none added, changed or moved; edge punctuation may only be dropped; case may differ", () => {

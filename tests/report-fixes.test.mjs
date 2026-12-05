@@ -1,13 +1,19 @@
 // lib/report-fixes.mjs and lib/speak-gate-second.mjs — the final check's
-// corrections reach the report that is sent, and a part the reviewer did not
-// verify is taken by a second pass. All names are made up.
+// corrections reach the report that is sent (a removal takes a marked item out
+// whole, a correction lands inside its item, only what cannot be placed becomes
+// a note), and a part the reviewer did not verify is taken by a second pass.
+// All names are made up.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { applyReportFixes, parseFixes, withdrawnFinding, flagReport } from "../lib/report-fixes.mjs";
+import { fileURLToPath } from "node:url";
+import { applyReportFixes, parseFixes, withdrawnFinding, flagReport, htmlToText, reportItem, SECTION_OPEN, SECTION_CLOSE } from "../lib/report-fixes.mjs";
 import { partsLeft, mergeSecond, secondReviewBlock } from "../lib/speak-gate-second.mjs";
+import { renderReport } from "../lib/venue-events/report.mjs";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const HTML = `<html><body><h2>Brief</h2><p>Dana, your host, says the stay ends Friday.</p><ul><li>Pay the Smith &amp; Sons invoice</li><li>Renew the pass</li></ul></body></html>`;
 
@@ -58,6 +64,130 @@ test("plain text: swapped in place, unplaced fixes lead the text", () => {
 
 test("no fixes leaves the body byte for byte", () => {
   assert.equal(applyReportFixes(HTML, "", { html: true }).body, HTML);
+});
+
+test("nothing after the arrow is a removal: the span is taken out, in text and in HTML, with no note", () => {
+  assert.deepEqual(parseFixes("Renew the pass at the front desk →").fixes, [{ said: "Renew the pass at the front desk", should: "" }]);
+  const t = applyReportFixes("Hello.\nRenew the pass at the front desk.\nBye.", "Renew the pass at the front desk →", { html: false });
+  assert.equal(t.body, "Hello.\n.\nBye.");
+  assert.equal(t.noted.length, 0);
+  const h = applyReportFixes(HTML, "Pay the Smith & Sons invoice →", { html: true });
+  assert.ok(h.body.includes("<li></li><li>Renew the pass</li>"));
+  assert.equal(h.noted.length, 0);
+});
+
+// ─── a built report: marked items and sections ────────────────────────────
+
+// A city report as renderReport builds it: two concerts in the stay's city and
+// a free concert whose listing area is in another city (the shape of the
+// 2026-12-05 email; an installation replays that email's own lines in a
+// -local test).
+const ev = (o) => ({ time: "20:00", area: null, price_text: null, price_min: null, ...o });
+const SYMPHONY = ev({ title: "Far City Symphony — New Year Concert With A Guest Conductor", date: "2027-01-01", venue: "Riverside Concert Hall, Symphony Hall, Far City",
+  url: "https://example.com/riverside/new-year", pick: { why: "A New Year concert by the city's own orchestra." } });
+const RECITAL = ev({ title: "Riverside Winter Recital", date: "2027-01-06", venue: "Riverside Concert Hall, Symphony Hall, Far City", price_text: "from US$115",
+  url: "https://example.com/riverside/recital", pick: { why: "A recital in the main hall." } });
+const ELSEWHERE = ev({ title: "音樂愛好者聚會 - 免費音樂會 - Music Lovers Meetup - Free Concert", date: "2027-01-02", time: "13:00", area: "港灣區", price_text: "Free",
+  url: "https://tickets.example.com/e/music-lovers-meetup-free-concert-1234", doubleCheck: true,
+  pick: { why: "A free concert in a winter music festival, language-independent and no ticket cost, though the listing's area is Harbourside, so check the location." } });
+const CITY_REPORT = renderReport("Far City: events during your stay, Dec 30 – Jan 8", [
+  { heading: "This week", items: [] }, { heading: "Coming up in Far City", items: [SYMPHONY, RECITAL] },
+  { heading: "Later in your stay", items: [] }, { heading: "Free events and festivals", items: [ELSEWHERE] }],
+  { intro: "You're in Far City Dec 30 – Jan 8. These are picked from its venues and event guides; each event is listed once." });
+// What the reviewer read (email-send's text of the HTML), and the lines it copied.
+const CITY_TEXT = htmlToText(CITY_REPORT);
+const line = (part) => CITY_TEXT.split("\n").find((l) => l.includes(part));
+// The reviewer's removals: the emptied heading, then each line of the item.
+const ELSEWHERE_REMOVALS = [
+  "Free events and festivals →",
+  "音樂愛好者聚會 - 免費音樂會 - Music Lovers Meetup - Free Concert →",
+  "Sat, Jan 2, 1:00 PM · 港灣區 · Free · Book (https://tickets.example.com/e/music-lovers-meetup-free-concert-1234) · check availability →",
+  "A free concert in a winter music festival, language-independent and no ticket cost, though the listing's area is Harbourside, so check the location. →",
+].join("\n");
+
+test("htmlToText is email-send's own conversion, the text the reviewer copies from", () => {
+  const src = readFileSync(path.join(ROOT, "bin", "email-send"), "utf8");
+  const a = src.indexOf("function htmlToText(html) {");
+  const b = src.indexOf("\n}\n", a);
+  assert.ok(a >= 0 && b > a, "email-send still has its htmlToText");
+  const theirs = new Function(`${src.slice(a, b + 2)}; return htmlToText;`)();
+  const sample = `${CITY_REPORT}<table><tr><td>a &amp; b</td><td>2</td></tr></table><ul><li>x</li></ul><!-- c --><p>&quot;q&quot;&nbsp;&#39;s&#39;</p>`;
+  assert.equal(htmlToText(sample), theirs(sample));
+});
+
+test("the city report: the reviewer's lines are the report's own text", () => {
+  for (const l of ELSEWHERE_REMOVALS.split("\n")) assert.ok(CITY_TEXT.includes(l.slice(0, -2)), l);
+});
+
+test("removing an item's title takes the whole item out, an emptied section goes with its heading, and no note is added", () => {
+  const r = applyReportFixes(CITY_REPORT, ELSEWHERE_REMOVALS, { html: true });
+  assert.equal(r.applied.length, 4);
+  assert.deepEqual(r.noted, []);
+  assert.equal(r.removed, 1);
+  const text = htmlToText(r.body);
+  for (const gone of ["Music Lovers Meetup", "港灣區", "tickets.example.com", "winter music festival", "Free events and festivals"]) assert.ok(!text.includes(gone), gone);
+  for (const kept of ["Coming up in Far City", SYMPHONY.title, RECITAL.title, "from US$115", "A recital in the main hall."]) assert.ok(text.includes(kept), kept);
+  assert.ok(!r.body.includes("Corrections from the final check") && !r.body.includes("Flagged by the final check"));
+  assert.ok(!r.body.includes("<h2 style=\"font-size:15px;margin:22px 0 4px 0;border-bottom:1px solid #ddd;padding-bottom:3px\"></h2>"), "no empty heading left");
+});
+
+test("the title alone is enough: the item's other lines go with it", () => {
+  const r = applyReportFixes(CITY_REPORT, `${ELSEWHERE.title} →`, { html: true });
+  assert.equal(r.removed, 1);
+  assert.deepEqual(r.noted, []);
+  assert.ok(!htmlToText(r.body).includes("winter music festival"));
+});
+
+test("a wrong figure in a line with a link is corrected inside its item, by its changed words", () => {
+  const was = line("US$115");
+  const r = applyReportFixes(CITY_REPORT, `${was} → ${was.replace("from US$115", "from US$95")}`, { html: true });
+  assert.equal(r.applied.length, 1);
+  assert.deepEqual(r.noted, []);
+  assert.ok(r.body.includes("from US$95") && !r.body.includes("US$115"));
+  assert.ok(r.body.includes('href="https://example.com/riverside/recital"'), "the link is untouched");
+});
+
+test("removing one line of an item keeps the item", () => {
+  const r = applyReportFixes(CITY_REPORT, "A recital in the main hall. →", { html: true });
+  assert.equal(r.removed, 0);
+  assert.deepEqual(r.noted, []);
+  const text = htmlToText(r.body);
+  assert.ok(text.includes(RECITAL.title) && !text.includes("A recital in the main hall."));
+});
+
+test("a fix that cannot be placed still heads the email", () => {
+  // Both items share the venue line's words: the span is in two items, so it is not placed.
+  const r = applyReportFixes(CITY_REPORT, "Riverside Concert Hall, Symphony Hall, Far City → Riverside Concert Hall, Far City\nNo such line in this report → x", { html: true });
+  assert.equal(r.applied.length, 0);
+  assert.equal(r.noted.length, 2);
+  assert.ok(r.body.startsWith('<div style="border:1px solid') && r.body.includes("Corrections from the final check before this was sent"), "the note leads the email");
+  assert.equal(r.body.split("PM · Riverside Concert Hall, Symphony Hall, Far City ·").length - 1, 2, "both venue lines untouched");
+});
+
+test("a line the removed item shares word for word with a kept item stays in the kept item", () => {
+  // The judge copies every line of the item it removes; one of them is also another item's line.
+  const shared = ev({ title: "Harbour New Year Gala Concert", date: "2027-01-03", venue: "Pier Hall, Far City", url: "https://example.com/pier/gala",
+    pick: { why: "A New Year concert by a fine orchestra." } });
+  const kept = ev({ title: "Old Town Strings Evening", date: "2027-01-04", venue: "Old Town Hall, Far City", url: "https://example.com/oldtown/strings",
+    pick: { why: "A New Year concert by a fine orchestra." } });
+  const html = renderReport("Far City", [{ heading: "Coming up", items: [shared, kept] }]);
+  const r = applyReportFixes(html, "Harbour New Year Gala Concert →\nA New Year concert by a fine orchestra. →", { html: true });
+  assert.equal(r.removed, 1);
+  assert.deepEqual(r.noted, []);
+  const text = htmlToText(r.body);
+  assert.ok(!text.includes("Harbour New Year Gala Concert"));
+  assert.ok(text.includes("Old Town Strings Evening\n") && text.includes("A New Year concert by a fine orchestra."), "the kept item keeps its line");
+  // A correction of words both items had was ambiguous before the cut: a note, never the kept copy.
+  const c = applyReportFixes(html, "Harbour New Year Gala Concert →\nA New Year concert by a fine orchestra. → A New Year concert by a great orchestra.", { html: true });
+  assert.equal(c.noted.length, 1);
+  assert.ok(htmlToText(c.body).includes("Old Town Strings Evening") && !c.body.includes("<p style=\"font-size:13px;color:#444;margin:0 0 4px 0\">A New Year concert by a great orchestra.</p>"));
+});
+
+test("a marked block outside a report: items and sections from reportItem and the section marks", () => {
+  const body = `<body><h1>Digest</h1>${SECTION_OPEN}<h2>Shows of the week</h2>${reportItem("<p><b>The Long Rehearsal Play</b><br>Fri · Main Stage</p>")}${reportItem("<p><b>Another Evening Show</b><br>Sat · Main Stage</p>")}${SECTION_CLOSE}</body>`;
+  const r = applyReportFixes(body, "The Long Rehearsal Play →", { html: true });
+  assert.equal(r.removed, 1);
+  assert.ok(r.body.includes("Shows of the week") && r.body.includes("Another Evening Show") && !r.body.includes("Rehearsal"));
 });
 
 // ─── a withdrawn correction still reaches the reader ─────────────────────
