@@ -84,6 +84,8 @@ Granularity: one page per thing the user would name as one effort. A product wit
 $P task list --project <id> --all          # this project's tasks
 ```
 
+**Loose items are not this job's:** ledger entries whose `type` is `promise`, `plan-step` or `waiting` (often with no project) belong to the agenda and promise audit. Leave them alone: never close, drop, adopt, re-date or follow up on them here.
+
 **Before anything else, check the ledger's tasks for page-safe titles:** any open task whose title (and no `page_title`) carries a health detail, or an amount while `money_on_pages` is off, gets one now with `$P task update <pt-id> --page-title "…"`.
 
 **Every live project, every night** (`active` and `upcoming`), from the bundle:

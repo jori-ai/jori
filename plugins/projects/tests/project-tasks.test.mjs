@@ -347,3 +347,57 @@ test("fold --through leaves an update recorded after the bundle pending and queu
   assert.deepEqual(pt.pendingUpdates(l, "project_x").map((u) => u.text), ["came in after the bundle"]);
   assert.equal(l.meta.refresh.project_x.updates, 1);
 });
+
+test("promises, plan steps and waiting items need no project; no date means tomorrow", () => {
+  const l = fresh();
+  const p = pt.addTask(l, { type: "promise", title: "Check the fare again", source: { channel: "chat", message_id: "m1", quote: "I'll check the fare again tomorrow" } }, { now: NOW });
+  assert.equal(p.type, "promise");
+  assert.equal(p.project, null);
+  assert.equal(p.owner, "jori");
+  assert.equal(p.jori.mode, "autonomous");
+  assert.equal(p.due, "2026-11-11");
+  assert.deepEqual(p.source, { channel: "chat", message_id: "m1", quote: "I'll check the fare again tomorrow" });
+  const w = pt.addTask(l, { type: "waiting", title: "Contractor's quote", who: "Dan", due: "2026-11-12" }, { now: NOW });
+  assert.equal(w.owner, "other");
+  const parent = pt.addTask(l, { project: "project_trip", title: "Plan the trip", owner: "user", due: "2026-11-20" }, { now: NOW });
+  const s = pt.addTask(l, { type: "plan-step", parent: parent.id, title: "Shortlist hotels", owner: "jori" }, { now: NOW });
+  assert.equal(s.parent, parent.id);
+  assert.throws(() => pt.addTask(l, { type: "plan-step", parent: "pt-nope", title: "x" }, { now: NOW }), /no parent/);
+  assert.throws(() => pt.addTask(l, { type: "task", title: "No project", owner: "user", due: "2026-11-12" }), /--project/);
+  assert.throws(() => pt.addTask(l, { type: "idea", title: "x" }), /--type/);
+  assert.throws(() => pt.addTask(l, { type: "promise", title: "Check the fare again" }, { now: NOW }), /already open/);
+  // An old task without a type reads as a project task.
+  assert.equal(pt.isLoose({ project: "p" }), false);
+  assert.equal(pt.isLoose(p), true);
+});
+
+test("done checks are validated; a bad one is refused", () => {
+  const l = fresh();
+  const t = pt.addTask(l, { type: "promise", title: "Send the doc", done_check: '{"kind":"email-sent","to":"me"}' }, { now: NOW });
+  assert.equal(t.done_check.kind, "email-sent");
+  assert.throws(() => pt.addTask(l, { type: "promise", title: "Other", done_check: '{"kind":"vibes"}' }, { now: NOW }), /done-check/);
+  assert.throws(() => pt.addTask(l, { type: "promise", title: "Third", done_check: "not json" }, { now: NOW }), /JSON/);
+});
+
+test("the nightly job, slip follow-ups and project-work leave loose items alone until switched on", () => {
+  const l = fresh();
+  const promise = pt.addTask(l, { type: "promise", title: "Look into the visa", due: "2026-11-09" }, { now: NOW - 3 * DAY });
+  const step = pt.addTask(l, { type: "plan-step", title: "Call the clinic", owner: "user", due: "2026-11-01" }, { now: NOW - 20 * DAY });
+  const real = pt.addTask(l, { project: "project_x", title: "Draft the brief", owner: "jori", due: "2026-11-12" }, { now: NOW });
+  const queue = pt.workQueue(l, { now: NOW }).map((t) => t.id);
+  assert.deepEqual(queue, [real.id]);
+  assert.ok(pt.workQueue(l, { now: NOW, includeLoose: true }).some((t) => t.id === promise.id));
+  assert.equal(pt.slipped(l, { now: NOW }).some((t) => t.id === step.id), false);
+  const view = pt.bundleView(l, [], { now: NOW });
+  assert.deepEqual(view.tasks.map((t) => t.id), [real.id]);
+});
+
+test("a user-owned plan step goes on their list without a Project line", () => {
+  const l = fresh();
+  const s = pt.addTask(l, { type: "plan-step", title: "Renew the passport", owner: "user", due: "2026-11-15" }, { now: NOW });
+  const g = fakeList();
+  pt.syncGoogle(l, g, { now: NOW });
+  const row = [...g.items.values()][0];
+  assert.ok(row.notes.includes(`[jori:${s.id}]`));
+  assert.equal(/Project:/.test(row.notes), false);
+});

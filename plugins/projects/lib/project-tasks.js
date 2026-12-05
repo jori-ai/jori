@@ -18,6 +18,14 @@
 //                   follow-up a week each.
 //   Jori's work     workQueue() and workBudget(): which tasks Jori may work on
 //                   tonight, and how much of the week's allowance that lane spent.
+//   Loose items    Task types with no project of their own (`type`, 2026-12-05):
+//                   `promise` (something Jori said it would do later, in a chat or an
+//                   email), `plan-step` (one step of a multi-step request made in
+//                   chat, under a `parent` task) and `waiting` (something another
+//                   person owes the user: owner "other", `who`). They live in the same ledger so
+//                   "what does Jori owe the user" has one answer (`jori agenda`), but
+//                   the nightly projects job, its slip follow-ups and project-work
+//                   leave them alone (isLoose) until they are switched on.
 //   Outside updates addUpdate() … foldUpdates(): a change in a tracker the project
 //                   keeps elsewhere, recorded in `updates`, shown on the page under
 //                   `## Just in` and queued (`meta.refresh`) for the nightly turn.
@@ -39,6 +47,13 @@ const OWNERS = ["user", "jori", "other"];
 const JORI_MODES = ["no", "autonomous", "needs_ok"];
 const SIZES = ["small", "medium", "large"];
 const WORK_KINDS = ["code", "pr", "doc", "note", "research"];
+// Task types. `task` is a project task (the default, every task before
+// 2026-12-05). `promise` (Jori said it would), `plan-step` (a step of a chat
+// request) and `waiting` (someone else owes the user something: owner "other",
+// with --who) may have no project (isLoose).
+const TYPES = ["task", "promise", "plan-step", "waiting"];
+// What code can check before a task is called done (optional; never required).
+const DONE_CHECKS = ["email-sent", "calendar-event", "pr-merged", "watch-fired", "file-exists"];
 const MARKER = (id) => `[jori:${id}]`;
 const DAY_MS = 864e5;
 
@@ -126,33 +141,75 @@ function withLock(fn, file = ledgerPath(), { waitMs = 30000 } = {}) {
 
 // ── task operations (pure: they change the ledger object they are given) ─────
 
+// A promise or a plan step: not a project task. The nightly projects job, the
+// slip follow-ups and project-work skip these until they are switched on.
+function isLoose(t) {
+  return !!t && (t.type || "task") !== "task";
+}
+
+function tomorrow(now = Date.now()) {
+  return today(now + DAY_MS);
+}
+
+function cleanSource(s) {
+  if (!s || typeof s !== "object") return null;
+  const out = {
+    channel: s.channel ? String(s.channel).slice(0, 40) : null,
+    message_id: s.message_id ? String(s.message_id).slice(0, 120) : null,
+    quote: s.quote ? String(s.quote).trim().slice(0, 500) : null,
+  };
+  return out.channel || out.message_id || out.quote ? out : null;
+}
+
+function cleanDoneCheck(c) {
+  if (c == null || c === "") return null;
+  let v = c;
+  if (typeof v === "string") {
+    try { v = JSON.parse(v); } catch { throw new Error("--done-check must be JSON: {\"kind\": \"…\", …}"); }
+  }
+  if (!v || typeof v !== "object" || !DONE_CHECKS.includes(v.kind)) throw new Error(`--done-check kind must be ${DONE_CHECKS.join("|")}`);
+  return v;
+}
+
 function stamp(t, by, now) {
   t.updated_at = new Date(now).toISOString();
   t.updated_by = by || "projects";
 }
 
 function addTask(ledger, f, { now = Date.now() } = {}) {
-  const owner = f.owner || "user";
+  const type = f.type || "task";
+  if (!TYPES.includes(type)) throw new Error(`--type must be ${TYPES.join("|")}`);
+  // A promise is Jori's by nature; anything else defaults to the user's.
+  const owner = f.owner || (type === "promise" ? "jori" : type === "waiting" ? "other" : "user");
   if (!OWNERS.includes(owner)) throw new Error(`owner must be ${OWNERS.join("|")}`);
-  if (!f.project) throw new Error("--project is required");
+  if (!f.project && type === "task") throw new Error("--project is required");
   if (!f.title || !String(f.title).trim()) throw new Error("--title is required");
+  if (f.parent && !ledger.tasks[f.parent]) throw new Error(`no parent task ${f.parent}`);
   // Every task has a date (the user's rule): when the user does it, when Jori
-  // delivers it, when the other person is expected to.
-  if (!isDay(f.due)) throw new Error("--due YYYY-MM-DD is required: every task has a date");
+  // delivers it, when the other person is expected to. A promise or plan step
+  // said with no time gets the next day, so it can't sit undated.
+  const due = f.due || (type !== "task" ? tomorrow(now) : undefined);
+  if (!isDay(due)) throw new Error("--due YYYY-MM-DD is required: every task has a date");
   if (owner === "other" && !f.who) throw new Error("a task for someone else needs --who");
   const mode = f.jori || (owner === "jori" ? "autonomous" : "no");
   if (!JORI_MODES.includes(mode)) throw new Error(`--jori must be ${JORI_MODES.join("|")}`);
   if (f.size && !SIZES.includes(f.size)) throw new Error(`--size must be ${SIZES.join("|")}`);
   if (owner === "jori" && mode === "no") throw new Error("a task Jori owns needs --jori autonomous or needs_ok");
   // The same title open on the same project is the same task.
-  const dupe = Object.values(ledger.tasks).find((t) => t.project === f.project && t.status === "open"
+  const project = f.project || null;
+  const dupe = Object.values(ledger.tasks).find((t) => (t.project || null) === project && t.status === "open"
+    && (t.type || "task") === type
     && t.title.trim().toLowerCase() === String(f.title).trim().toLowerCase());
   if (dupe) throw new Error(`already open as ${dupe.id}; use task update`);
+  const doneCheck = cleanDoneCheck(f.done_check);
   const id = newId(ledger.tasks);
   const iso = new Date(now).toISOString();
   ledger.tasks[id] = {
-    id, project: f.project, title: String(f.title).trim(), owner,
-    who: f.who || null, due: f.due || null, status: "open",
+    id, type, project, title: String(f.title).trim(), owner,
+    who: f.who || null, due, status: "open",
+    // Where it came from (the message that made it), the parent of a plan
+    // step, and the optional code check run before it is called done.
+    source: cleanSource(f.source), parent: f.parent || null, done_check: doneCheck,
     why: f.why ? String(f.why).trim() : null,
     // How the task reads on the wiki page when its own title (the user's words on
     // their list) carries something a page must not: an amount, a health detail.
@@ -201,6 +258,7 @@ function updateTask(ledger, id, f, { now = Date.now() } = {}) {
     t.jori.size = f.size;
   }
   if (f.plan != null) t.jori.plan = f.plan;
+  if (f.done_check !== undefined) t.done_check = cleanDoneCheck(f.done_check);
   stamp(t, f.by, now);
   return t;
 }
@@ -235,6 +293,7 @@ function reopenTask(ledger, id, { by, due, now = Date.now() } = {}) {
 function slipped(ledger, { now = Date.now(), nudgeEveryDays = 7 } = {}) {
   const d = today(now);
   return Object.values(ledger.tasks).filter((t) => t.status === "open" && t.owner === "user" && t.due && t.due < d
+    && !isLoose(t)
     && (!t.last_nudged_at || daysBetween(t.last_nudged_at.slice(0, 10), d) >= nudgeEveryDays))
     .map((t) => ({ id: t.id, project: t.project, title: t.title, due: t.due, days_late: daysBetween(t.due, d),
       times_slipped: t.slips.length + 1, last_nudged_at: t.last_nudged_at, why: t.why }));
@@ -261,9 +320,10 @@ function deepReviewList(projects, ledger, { n = 5, now = Date.now() } = {}) {
 
 // Tasks Jori may work on now: open, Jori's to do (or the user said yes), not
 // already handed over for review, and not tried twice without success.
-function workQueue(ledger, { now = Date.now(), maxAttempts = 2 } = {}) {
+function workQueue(ledger, { now = Date.now(), maxAttempts = 2, includeLoose = false } = {}) {
   const d = today(now);
   return Object.values(ledger.tasks).filter((t) => t.status === "open"
+    && (includeLoose || !isLoose(t))
     && (t.jori.mode === "autonomous" || (t.jori.mode === "needs_ok" && t.jori.approved_at))
     && !["review", "working"].includes(t.jori.state)
     && t.jori.attempts < maxAttempts
@@ -524,7 +584,7 @@ function injectCode(section, ledger, projectId, { now = Date.now() } = {}) {
 function gtaskNotes(t, projectName) {
   const parts = [];
   if (t.why) parts.push(t.why);
-  parts.push(`Project: ${projectName || t.project}`);
+  if (projectName || t.project) parts.push(`Project: ${projectName || t.project}`);
   parts.push(MARKER(t.id));
   return parts.join("\n\n");
 }
@@ -704,8 +764,9 @@ function gogTasksAdapter(gogJson) {
 // What the nightly bundle carries about the ledger.
 function bundleView(ledger, projects, { now = Date.now(), cfg = {} } = {}) {
   const d = today(now);
-  const tasks = Object.values(ledger.tasks).filter((t) => t.status === "open"
-    || (t.closed_at && daysBetween(t.closed_at.slice(0, 10), d) <= 14))
+  // Promises and plan steps are not the nightly projects job's (isLoose).
+  const tasks = Object.values(ledger.tasks).filter((t) => !isLoose(t) && (t.status === "open"
+    || (t.closed_at && daysBetween(t.closed_at.slice(0, 10), d) <= 14)))
     .map((t) => ({ id: t.id, project: t.project, title: t.title, page_title: t.page_title || null, owner: t.owner, who: t.who, due: t.due, status: t.status,
       why: t.why, closed_at: t.closed_at, closed_by: t.closed_by, close_note: t.close_note, slips: t.slips.length,
       jori: { mode: t.jori.mode, size: t.jori.size, state: t.jori.state, approved: !!t.jori.approved_at, attempts: t.jori.attempts, result: t.jori.result },
@@ -720,7 +781,7 @@ function bundleView(ledger, projects, { now = Date.now(), cfg = {} } = {}) {
 }
 
 module.exports = {
-  OWNERS, JORI_MODES, SIZES, WORK_KINDS, MARKER,
+  OWNERS, JORI_MODES, SIZES, WORK_KINDS, TYPES, DONE_CHECKS, MARKER, isLoose,
   ledgerPath, load, save, withLock, emptyLedger, today, isDay,
   addTask, updateTask, closeTask, reopenTask, getTask,
   slipped, markNudged, deepReviewList,
