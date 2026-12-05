@@ -748,3 +748,12 @@ it("step-down: status shows each job's plan", () => {
   assert.equal(s.json.jobs["review"].plan, "hold");
   assert.equal(s.json.jobs["audit"].plan, "cheaper:haiku");
 });
+
+it("step-down: a job fork-models.json puts on Sonnet is priced from Sonnet, so it has nothing cheaper above the floor", () => {
+  const fx = fixture({ points: HOT, config: SD });
+  fs.writeFileSync(path.join(fx.local, "config", "fork-models.json"), JSON.stringify({ jobs: { "improvement-plan": { model: "sonnet" } } }));
+  const r = run(fx, ["check", "improvement-plan", "--json"]);
+  assert.equal(r.rc, 3);
+  assert.match(r.json.reason, /no cheaper model below sonnet/);
+  assert.equal(run(fx, ["status", "--json"]).json.jobs["improvement-plan"].plan, "hold");
+});
