@@ -141,6 +141,13 @@ async function main() {
       W.db().prepare("UPDATE watch_matches SET verdict = ?, decided_by = ?, updated_at = ? WHERE id = ?")
         .run(cmd === "confirm" ? "confirmed" : "rejected", require("../lib/instance.cjs").instance().owner_id, new Date().toISOString(), m.id);
       W.logEvent(`manual:${cmd}ed`, { rule_id: id, match_id: m.id, subject_key: key, was: m.verdict, was_fired: Boolean(m.fired_at) });
+      // The user overruled the matcher: a case for the behaviour suite (W5a).
+      if ((cmd === "reject" && (m.verdict === "match" || m.fired_at)) || (cmd === "confirm" && m.verdict && m.verdict !== "match" && !m.fired_at)) {
+        (await import("../lib/eval-cases.mjs")).appendCase({
+          area: "watch", source: `watch ${cmd}`, input: `${id}:${key}`, jori_did: `${m.fired_at ? "fired" : m.verdict || "no verdict"}: ${m.summary || key}`,
+          right: cmd === "reject" ? "not a match" : "a match", grader: "code",
+        });
+      }
       if (cmd === "confirm") {
         // An event match re-enters the next tick through the retry list.
         const st = W.readJson(W.PATHS.state, { retry: [] });
@@ -192,6 +199,7 @@ async function main() {
       const note = pos(1);
       if (!note) die("miss needs \"<what was missed>\"");
       W.recordMiss(note, { ruleId: flag("id") || null });
+      (await import("../lib/eval-cases.mjs")).appendCase({ area: "watch", source: "watch miss", input: flag("id") || null, jori_did: "no reminder came", right: note, grader: "model" });
       out("miss recorded");
       break;
     }

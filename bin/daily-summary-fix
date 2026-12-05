@@ -660,6 +660,14 @@ if (cmd === "request") {
   const from = has("--from-review") ? "review" : evening ? "evening" : null;
   s.requests.push({ at: now(), reason: opt("--reason") || (opt("--answer") ? "his answer" : evening ? "evening pass: settle or ask about the day while it is fresh" : "unspecified"), ...(from ? { from } : {}) });
   if (answerText) s.answers.push({ at: now(), text: answerText, ...(messageId ? { message_id: messageId } : {}) });
+  // The user corrected the day: a behaviour case (harness W5a). Review and evening passes are Jori's own, not corrections.
+  if (!from && (answerText || opt("--reason"))) {
+    (await import("../lib/eval-cases.mjs")).appendCase({
+      area: "daily-summary", source: "daily-summary-fix request", input: date,
+      jori_did: `the ${date} summary as built`, right: answerText || opt("--reason"), grader: "model",
+      meta: messageId ? { message_id: messageId } : null,
+    });
+  }
   s.status = "queued";
   save(s);
   if (!has("--no-kick")) kick(date);
