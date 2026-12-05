@@ -11,7 +11,7 @@
 //   city-events add-source <metro> <guide|venue> <url> --name "..." [--area ...] [--follow "..."]
 //   city-events retire-source <id> [--why "..."]   |   city-events restore-source <id>
 //   city-events events <metro> [--from d] [--to d] [--unsent]
-//   city-events seed <metro> --from-report <venue-report name>  import a hand-built directory
+//   city-events seed <metro> --from-report <venue-report name> | --groups g1,g2   import a hand-built directory (venue-events sources)
 //   city-events retire                        delete events more than 90 days past
 //
 // Model calls (discover, collect, report) run on the Max subscription, so the
@@ -29,7 +29,7 @@ const argv = process.argv.slice(2);
 const cmd = argv[0];
 const flag = (n) => { const i = argv.indexOf(`--${n}`); return i >= 0 ? argv[i + 1] ?? null : null; };
 const has = (n) => argv.includes(`--${n}`);
-const VALUE_FLAGS = new Set(["--label", "--only", "--html", "--name", "--area", "--follow", "--from", "--to", "--from-report", "--why"]);
+const VALUE_FLAGS = new Set(["--label", "--only", "--html", "--name", "--area", "--follow", "--from", "--to", "--from-report", "--why", "--groups"]);
 const positional = argv.filter((a, j) => !a.startsWith("--") && !(j > 0 && VALUE_FLAGS.has(argv[j - 1])));
 const pos = (i) => positional[i];
 const stamp = () => new Date().toISOString();
@@ -114,12 +114,12 @@ async function main() {
       return;
     }
     case "seed": {
-      const metro = pos(1); const name = flag("from-report");
-      if (!metro || !name) die("usage: city-events seed <metro> --from-report <name>");
-      const rc = reportConfig().reports[name] || die(`no venue report "${name}"`, 1);
+      const metro = pos(1); const name = flag("from-report"); const groups = flag("groups");
+      if (!metro || (!name && !groups)) die("usage: city-events seed <metro> --from-report <name> | --groups g1,g2");
+      const rc = name ? (reportConfig().reports[name] || die(`no venue report "${name}"`, 1)) : { name: `groups ${groups}`, groups: groups.split(",") };
       const files = readPrivateFiles(venueConfig().sources_file, "venue-events sources_file");
       const n = seedFromReport(metro, { ...rc, name }, { sourcesFiles: files, city: { name: flag("name") || undefined } });
-      return console.log(`seeded ${n} sources for ${metro} from ${name}`);
+      return console.log(`seeded ${n} sources for ${metro} from ${rc.name}`);
     }
     case "retire": {
       return console.log(`deleted ${DB.retireEvents(today)} events more than ${DB.RETIRE_AFTER_DAYS} days past`);
