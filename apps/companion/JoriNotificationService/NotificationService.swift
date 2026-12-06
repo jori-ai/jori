@@ -63,6 +63,15 @@ class NotificationService: UNNotificationServiceExtension {
             Self.cancelPickupAlarms(channel: channel)
         }
 
+        // A chat message: count it as unread for its conversation now, so the
+        // app's list shows it the moment it opens (AnnounceCache § Unread
+        // while closed). Pushes without a conversation are left to the
+        // server count.
+        if let mid = userInfo["message_id"] as? String,
+           let conv = userInfo["conversation_id"] as? String, !conv.isEmpty {
+            AnnounceCache.recordUnread(messageId: mid, conversationId: conv)
+        }
+
         // Urgent pings (apns-push --urgent) carry an `urgent` flag. Promote them
         // to time-sensitive so they pierce Driving/Reduce-Interruptions Focus.
         let urgent = userInfo["urgent"]

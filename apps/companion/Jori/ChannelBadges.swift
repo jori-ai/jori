@@ -35,6 +35,7 @@ import PhotosUI
 import ImageIO
 import Supabase
 import Realtime
+import CryptoKit
 
 // MARK: - Models
 
@@ -142,6 +143,99 @@ struct TeamSnapshot: Codable {
     }
 }
 
+// MARK: - Role photos
+
+/// Role photos on disk and in memory, keyed by their URL, so a face is on
+/// screen in the app's first frame instead of its initials while
+/// AsyncImage downloads it again (the owner, 2026-12-06: "the photos for the
+/// channel personas should be cached ... they should load immediately when
+/// the app opens"). A photo's URL never changes (setPhoto uploads a new file
+/// with a random suffix), so a cached file never goes stale: it is dropped
+/// only once no role uses its URL. Kept in Application Support, not Caches,
+/// so the system does not purge it and bring the initials back.
+@MainActor
+final class AvatarCache: ObservableObject {
+    static let shared = AvatarCache()
+
+    @Published private(set) var images: [String: CGImage] = [:]
+    private var inFlight = Set<String>()
+
+    private static var directory: URL {
+        let base = (try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                 appropriateFor: nil, create: true))
+            ?? FileManager.default.temporaryDirectory
+        let dir = base.appendingPathComponent("\(Install.storagePrefix)_avatars", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private static func file(for url: String) -> URL {
+        let hash = SHA256.hash(data: Data(url.utf8)).map { String(format: "%02x", $0) }.joined()
+        return directory.appendingPathComponent("\(hash).jpg")
+    }
+
+    /// Decoded now, not on first draw, so the first frame does not stall on it.
+    private static func decode(_ data: Data) -> CGImage? {
+        guard let src = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        return CGImageSourceCreateImageAtIndex(src, 0, [kCGImageSourceShouldCacheImmediately: true] as CFDictionary)
+    }
+
+    func image(for url: String) -> CGImage? { images[url] }
+
+    /// Read the photos already on disk into memory, synchronously: called
+    /// from TeamStore.init, before the first frame. A handful of 512 px JPEGs.
+    func preload(_ urls: [String]) {
+        var next = images
+        for u in urls where next[u] == nil {
+            if let data = try? Data(contentsOf: Self.file(for: u)), let img = Self.decode(data) { next[u] = img }
+        }
+        if next.count != images.count { images = next }
+    }
+
+    /// Download what is not on disk yet (a new photo, or a first launch).
+    func fetch(_ url: String) async {
+        guard images[url] == nil, !inFlight.contains(url), let remote = URL(string: url) else { return }
+        preload([url])
+        guard images[url] == nil else { return }
+        inFlight.insert(url)
+        defer { inFlight.remove(url) }
+        do {
+            let (data, response) = try await URLSession.shared.data(from: remote)
+            if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) { return }
+            store(data, for: url)
+        } catch {
+            print("[Team] photo download failed: \(error)")
+        }
+    }
+
+    func fetchAll(_ urls: [String]) async {
+        for u in urls { await fetch(u) }
+    }
+
+    /// Keep these bytes as the photo at `url` (a download, or the user's own pick).
+    func store(_ data: Data, for url: String) {
+        guard let img = Self.decode(data) else { return }
+        try? data.write(to: Self.file(for: url), options: .atomic)
+        images[url] = img
+    }
+
+    /// Drop the files of photos no role uses any more.
+    func prune(keeping urls: Set<String>) {
+        let keep = Set(urls.map { Self.file(for: $0).lastPathComponent })
+        let dir = Self.directory
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? [] where !keep.contains(name) {
+            try? FileManager.default.removeItem(at: dir.appendingPathComponent(name))
+        }
+        images = images.filter { urls.contains($0.key) }
+    }
+
+    /// Unpairing: another Jori's faces must not show (Pairing.forgetBackendData).
+    func deleteAll() {
+        images = [:]
+        try? FileManager.default.removeItem(at: Self.directory)
+    }
+}
+
 // MARK: - Store
 
 @MainActor
@@ -169,6 +263,52 @@ final class TeamStore: ObservableObject {
             pendingImprovements = s.pendingImprovements
             openQuestionMessages = s.openQuestionMessages
         }
+        // Faces and counts on the first frame: the photos already on disk,
+        // and the messages pushed in since the counts above were saved.
+        AvatarCache.shared.preload(avatarURLs)
+        addPendingUnread()
+    }
+
+    private var avatarURLs: [String] { (team + available).compactMap(\.avatarURL) }
+
+    /// Add the chat messages that arrived by push while the app was closed
+    /// (AnnounceCache § Unread while closed) to the saved counts. The next
+    /// server count replaces these numbers.
+    private func addPendingUnread() {
+        let pending = AnnounceCache.pendingUnread()
+        guard !pending.isEmpty else { return }
+        var next = summaries
+        for (conv, rows) in Dictionary(grouping: pending, by: \.conversationId) {
+            var s = next[conv] ?? ConversationSummary()
+            let n = Set(rows.map(\.messageId)).count
+            s.unread += n
+            next[conv] = s
+            pendingAdded[conv] = n
+        }
+        summaries = next
+    }
+
+    /// What addPendingUnread added, by conversation. Left out of the saved
+    /// counts, so a launch before the server answers does not add it twice.
+    private var pendingAdded: [String: Int] = [:]
+
+    private func snapshot() -> TeamSnapshot {
+        var saved = summaries
+        for (conv, n) in pendingAdded {
+            if var s = saved[conv] { s.unread = max(0, s.unread - n); saved[conv] = s }
+        }
+        return TeamSnapshot(team: team, available: available, conversations: conversations,
+                            summaries: saved, pendingImprovements: pendingImprovements,
+                            openQuestionMessages: openQuestionMessages)
+    }
+
+    /// Write the list to disk now, not a beat later: called on the way to the
+    /// background, where the app can be suspended before a delayed save runs
+    /// and the next launch would show older counts.
+    func saveNow() {
+        saveTask?.cancel()
+        saveTask = nil
+        snapshot().save()
     }
 
     private var saveTask: Task<Void, Never>?
@@ -180,10 +320,8 @@ final class TeamStore: ObservableObject {
         saveTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(1))
             guard !Task.isCancelled, let self else { return }
-            let snapshot = TeamSnapshot(team: team, available: available, conversations: conversations,
-                                        summaries: summaries, pendingImprovements: pendingImprovements,
-                                        openQuestionMessages: openQuestionMessages)
-            await Task.detached(priority: .utility) { snapshot.save() }.value
+            let snap = self.snapshot()
+            await Task.detached(priority: .utility) { snap.save() }.value
         }
     }
 
@@ -364,9 +502,11 @@ final class TeamStore: ObservableObject {
     // MARK: Refresh
 
     func refresh() async {
-        await loadTeam()
-        await loadConversations()
-        await loadSummaries()
+        // Side by side: the counts need not wait for the team and the list.
+        async let teamLoad: Void = loadTeam()
+        async let conversationsLoad: Void = loadConversations()
+        async let summariesLoad: Void = loadSummaries()
+        _ = await (teamLoad, conversationsLoad, summariesLoad)
         if let n = try? await SelfImproveApproval.pendingApprovalCount(), n != pendingImprovements {
             pendingImprovements = n
         }
@@ -388,6 +528,9 @@ final class TeamStore: ObservableObject {
             let off = rows.filter { !$0.enabled && !joining.contains($0.id) }
             if on != team { team = on }
             if off != available { available = off }
+            let urls = (on + off).compactMap(\.avatarURL)
+            AvatarCache.shared.prune(keeping: Set(urls))
+            Task { await AvatarCache.shared.fetchAll(urls) }
         } catch {
             print("[Team] team load failed: \(error)")
         }
@@ -430,6 +573,8 @@ final class TeamStore: ObservableObject {
     func markRead(_ conversationId: String) async {
         guard !conversationId.isEmpty else { return }
         if var s = summaries[conversationId], s.unread != 0 { s.unread = 0; summaries[conversationId] = s }
+        AnnounceCache.clearPendingUnread(conversation: conversationId)
+        pendingAdded[conversationId] = nil
         do {
             try await SupabaseManager.ensureAuthenticated()
             try await SupabaseManager.shared
@@ -448,6 +593,8 @@ final class TeamStore: ObservableObject {
     /// three queries rather than three per conversation.
     func loadSummaries() async {
         var next = summaries
+        // Everything pushed before this moment is in the count below.
+        let countedAt = Date()
         do {
             try await SupabaseManager.ensureAuthenticated()
             let client = SupabaseManager.shared
@@ -505,6 +652,8 @@ final class TeamStore: ObservableObject {
                 s.unread = unreadBy[key] ?? 0
                 next[key] = s
             }
+            AnnounceCache.clearPendingUnread(before: countedAt)
+            pendingAdded = [:]
 
             // Open questions: questions and choice cards inside the open window
             // (ChatViewModel.questionStaleAfter, the same cutoff the thread uses)
@@ -739,6 +888,7 @@ final class TeamStore: ObservableObject {
             try await client.storage.from(Install.attachmentsBucket)
                 .upload(path, data: jpeg, options: .init(contentType: "image/jpeg"))
             let url = try client.storage.from(Install.attachmentsBucket).getPublicURL(path: path).absoluteString
+            AvatarCache.shared.store(jpeg, for: url)
             await writeAvatar(id, url)
         } catch {
             print("[Team] photo upload failed: \(error)")
@@ -848,6 +998,9 @@ struct ChannelBadgeBubble: View {
 struct TeamAvatar: View {
     let members: [TeamMember]
     var size: CGFloat = 40
+    /// The photos on disk (AvatarCache): drawn from memory, so a face shows
+    /// on the first frame.
+    @ObservedObject var avatars = AvatarCache.shared
 
     var body: some View {
         if members.count > 1 {
@@ -893,9 +1046,14 @@ struct TeamAvatar: View {
     private func face(_ m: TeamMember, size: CGFloat) -> some View {
         initials(m, size: size)
             .overlay {
-                if let s = m.avatarURL, let url = URL(string: s) {
-                    AsyncImage(url: url) { phase in
-                        if let image = phase.image { image.resizable().scaledToFill() } else { Color.clear }
+                if let s = m.avatarURL {
+                    Group {
+                        if let image = avatars.image(for: s) {
+                            Image(decorative: image, scale: 1).resizable().scaledToFill()
+                        } else {
+                            // Not downloaded yet: initials until it is.
+                            Color.clear.task(id: s) { await avatars.fetch(s) }
+                        }
                     }
                     .frame(width: size, height: size)
                     .clipShape(Circle())
