@@ -577,7 +577,7 @@ async function main() {
       ? (((invoiceRuns || [])[0]?.report?.rows) || []).find((x) => x.due_date === r.cycle_due) : null;
     if (cycleInvoice) {
       if (cycleInvoice.status === "paid" && cycleInvoice.paid_on) Object.assign(r, { status: "received", received_on: cycleInvoice.paid_on, via_invoice: cycleInvoice.number });
-      else Object.assign(r, { status: cycleInvoice.status === "late" ? "late" : "not yet due", received_on: null });
+      else Object.assign(r, { status: cycleInvoice.status === "late" ? "late" : (r.cycle_due === today ? "due today" : "not yet due"), received_on: null });
     } else if (invoiceTracked.has(e.id) && r.cycle_due && r.status !== "received") {
       const paid = (((invoiceRuns || [])[0]?.report?.rows) || []).filter((x) => x.status === "paid" && x.paid_on && x.paid_on >= dayAdd(r.cycle_due, -35) && x.paid_on <= today).sort((a, b) => String(a.paid_on).localeCompare(String(b.paid_on))).pop();
       if (paid) Object.assign(r, { status: "received", received_on: paid.paid_on, via_invoice: paid.number });
