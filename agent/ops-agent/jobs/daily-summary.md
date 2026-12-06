@@ -420,7 +420,7 @@ Loop blocks are subject to the same Step 4.5 consistency rules: every stop in th
 </div>
 
 <p class="travel"><em>[mode] [duration] ([distance]) to next.</em></p>
-[builder-owned (2026-12-06): where a journey sits in the gap, instead of the travel line above. A flight, train or ferry ride (kind flight|train|ferry|transit, `major: true` in the manifest) is a MAJOR event: a bordered card, <div class="journey journey-major"> with a bold header "9:43am · Skyline Air 72 · AAA to BBB", "Arrives 12:34pm · 2h 51m" under it and its calendar events inside. A drive or ride stays <p class="journey"><b>Drive</b> · AAA to BBB · 7:31am to 8:18am · 47 min · at least 27.5 km</p>, then the calendar events it carries as small italic "on your calendar" lines]
+[builder-owned (2026-12-06): where a journey sits in the gap, instead of the travel line above. EVERY journey (a flight, train or ferry ride, and a drive or ride of more than half an hour; `major: true` in the manifest) is an event on the spine drawn like a stop, with no coloured card and no thin grey line: <div class="visit journey"> holding a bold 16px header "9:43am · Skyline Air 72 · AAA to BBB" (an <h4 class="journey-head">, the stop header's look but not an <h3>, so the reviewer does not count it as a stop), "Arrives 12:34pm · 2h 51m" under it (a drive or ride adds its distance: "Arrives 8:18am · 47 min · at least 27.5 km"), then the calendar events it carries as small italic "on your calendar" lines]
 
 … repeat per stop or walk-loop …
 
