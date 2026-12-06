@@ -1679,12 +1679,17 @@ struct ContentView: View {
                     await viewModel.loadMessages()
                     viewModel.startCatchUpTimer()
                     // Opening a conversation reads it: mark it read, then refresh
-                    // so its badge clears instead of waiting out the poll.
-                    await badges.markRead(viewModel.currentConversation)
+                    // so its badge clears instead of waiting out the poll. Only
+                    // one that is on screen: an iPhone opening on the list has
+                    // read nothing, and marking the last conversation read
+                    // there wiped its count at launch (2026-12-06).
+                    let current = viewModel.currentConversation
+                    if view.isShowing(current) { await badges.markRead(current) }
                     await badges.refresh()
                 }
                 .task {
-                    badges.activeConversation = viewModel.currentConversation
+                    let current = viewModel.currentConversation
+                    badges.activeConversation = view.isShowing(current) ? current : ""
                     badges.start()
                 }
                 // One source for the counts: the list's own query. The thread
@@ -1771,6 +1776,8 @@ struct ContentView: View {
                     } else {
                         viewModel.stopCatchUpTimer()
                         if newPhase == .background { viewModel.pickupWatchBackground() }
+                        // The counts on disk are what the next launch shows first.
+                        badges.saveNow()
                         #if os(macOS)
                         // The window is frequently open-but-unfocused on the host
                         // rather than actually closed — keep polling for a pending

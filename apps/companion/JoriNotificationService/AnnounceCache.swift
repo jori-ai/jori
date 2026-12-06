@@ -77,6 +77,81 @@ enum AnnounceCache {
         }
     }
 
+    // MARK: - Unread while closed
+    //
+    // Each chat push names its message and conversation. The extension notes
+    // them here, so the app can show the new unread counts on its first frame
+    // instead of waiting for the server (the owner, 2026-12-06: "the number of
+    // unread messages in each channel should also show as soon as the app
+    // opens"). The app adds these to the counts it saved on disk
+    // (TeamSnapshot), drops the ones its next server count already includes,
+    // and drops a conversation's on marking it read.
+
+    struct PendingUnread: Codable, Equatable {
+        let messageId: String
+        let conversationId: String
+        let date: Date
+    }
+
+    private static let unreadAccount = "pending-unread"
+    static let maxPendingUnread = 500
+
+    private static func unreadQuery() -> [String: Any] {
+        var q = query()
+        q[kSecAttrAccount as String] = unreadAccount
+        return q
+    }
+
+    static func pendingUnread() -> [PendingUnread] {
+        var q = unreadQuery()
+        q[kSecReturnData as String] = true
+        q[kSecMatchLimit as String] = kSecMatchLimitOne
+        var out: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
+              let data = out as? Data,
+              let list = try? JSONDecoder().decode([PendingUnread].self, from: data) else { return [] }
+        return list
+    }
+
+    private static func writePendingUnread(_ list: [PendingUnread]) {
+        if list.isEmpty { SecItemDelete(unreadQuery() as CFDictionary); return }
+        guard let data = try? JSONEncoder().encode(list) else { return }
+        let status = SecItemUpdate(unreadQuery() as CFDictionary, [kSecValueData as String: data] as CFDictionary)
+        if status == errSecItemNotFound {
+            var add = unreadQuery()
+            add[kSecValueData as String] = data
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+            _ = SecItemAdd(add as CFDictionary, nil)
+        }
+    }
+
+    /// A chat message arrived by push (NotificationService).
+    static func recordUnread(messageId: String, conversationId: String) {
+        var list = pendingUnread().filter { $0.messageId != messageId }
+        list.append(PendingUnread(messageId: messageId, conversationId: conversationId, date: Date()))
+        if list.count > maxPendingUnread { list.removeFirst(list.count - maxPendingUnread) }
+        writePendingUnread(list)
+    }
+
+    /// The server's count, taken at `date`, already includes everything that
+    /// arrived before it.
+    static func clearPendingUnread(before date: Date) {
+        let list = pendingUnread()
+        let kept = list.filter { $0.date >= date }
+        if kept != list { writePendingUnread(kept) }
+    }
+
+    /// A conversation the user opened is read.
+    static func clearPendingUnread(conversation: String) {
+        let list = pendingUnread()
+        let kept = list.filter { $0.conversationId != conversation }
+        if kept != list { writePendingUnread(kept) }
+    }
+
+    static func clearAllPendingUnread() {
+        SecItemDelete(unreadQuery() as CFDictionary)
+    }
+
     // MARK: - Trace (diagnostics)
     //
     // What each process did with a message, so a silent announcement can be
