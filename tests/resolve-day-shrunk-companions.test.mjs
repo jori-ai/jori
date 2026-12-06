@@ -25,7 +25,7 @@ const LLG = (e, n) => { const p = fakeAt(e, n); return { lat: p.lat, lng: p.lon 
 
 const require = createRequire(import.meta.url);
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
-const { pruneShrunkCompanions, pieceCompanions, annotateCompanionJoins, settleJoinsOnFindMy, loadCompanionReadings } = require(path.join(ROOT, "lib/resolve-day.js"))._internal;
+const { pruneShrunkCompanions, pieceCompanions, annotateCompanionJoins, settleJoinsOnFindMy, dateCarriedGuestsOnFindMy, loadCompanionReadings } = require(path.join(ROOT, "lib/resolve-day.js"))._internal;
 const { stopHeaderHtml } = require(path.join(ROOT, "lib/daily-summary-render.js"))._internal;
 
 const iso = (s) => Date.parse(s);
@@ -294,5 +294,78 @@ test("the readings come from the day files, and a missing or broken file changes
     fs.writeFileSync(path.join(dir, "readings-2026-10-23.json"), "{ not json");
     assert.deepEqual(loadCompanionReadings([stop], dir), [{ person: "Olin", t: iso("2026-10-24T00:20:00Z"), verdict: "together" }]);
     assert.deepEqual(loadCompanionReadings([STAY()], dir), [], "no stop with a join, no files read");
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---------------------------------------------------------------------------
+// A guest who came along from the stop before and then stepped out for hours. The carry
+// rule gives a person on the stop just before no "from" time; but one Find My shows apart
+// soon after arriving and back hours later was "with" the whole stay in the header
+// (dateCarriedGuestsOnFindMy).
+// ---------------------------------------------------------------------------
+const carried = () => {
+  const before = BEFORE();                      // s-8, 09:00-12:40, Olin
+  const stop = LATER();                         // s-9, 12:45-20:00, Olin
+  annotateCompanionJoins([before, stop], CARRY_ROWS());
+  assert.equal("companion_joins" in stop, false, "the carry rule left no time");
+  return stop;
+};
+const away = (...rest) => [rd("Olin", "12:30"), rd("Olin", "12:55", "apart"), rd("Olin", "14:00", "apart"), rd("Olin", "15:00", "apart"), ...rest];
+
+test("a carried guest Find My shows out soon after arriving and back hours later is dated by their return", () => {
+  const stop = carried();
+  const added = dateCarriedGuestsOnFindMy([stop], away(rd("Olin", "16:00"), rd("Olin", "16:10")));
+  assert.deepEqual(stop.companion_joins, { Olin: "16:00" });
+  assert.deepEqual(added, [{ id: "s-9", name: "Olin", was: null, now: "16:00", findmy_at: "16:00", carried: true }]);
+});
+
+test("a carried guest who stayed, was back within two hours, left late, or has one lone reading back keeps the carry", () => {
+  const stayed = carried();
+  assert.deepEqual(dateCarriedGuestsOnFindMy([stayed], [rd("Olin", "12:50"), rd("Olin", "13:10"), rd("Olin", "15:00"), rd("Olin", "16:00")]), []);
+  assert.equal("companion_joins" in stayed, false, "together throughout is coming along");
+  const soon = carried();
+  assert.deepEqual(dateCarriedGuestsOnFindMy([soon], [rd("Olin", "12:55", "apart"), rd("Olin", "13:20"), rd("Olin", "13:30")]), []);
+  assert.equal("companion_joins" in soon, false, "back inside two hours of the stay's start");
+  const late = carried();
+  assert.deepEqual(dateCarriedGuestsOnFindMy([late], [rd("Olin", "12:50"), rd("Olin", "13:10"), rd("Olin", "14:00", "apart"), rd("Olin", "17:00"), rd("Olin", "17:10")]), []);
+  assert.equal("companion_joins" in late, false, "stepping out later in the stay is not what this pass dates");
+  const lone = carried();
+  assert.deepEqual(dateCarriedGuestsOnFindMy([lone], away(rd("Olin", "16:00"))), []);
+  assert.equal("companion_joins" in lone, false, "one reading with nothing near it is not evidence");
+});
+
+test("a guest Find My does not follow, readings of someone else, and a name the user's words placed change nothing", () => {
+  const none = carried();
+  assert.deepEqual(dateCarriedGuestsOnFindMy([none], []), []);
+  assert.deepEqual(dateCarriedGuestsOnFindMy([none], [{ person: "Paige", t: iso("2026-10-24T12:55:00Z"), verdict: "apart" }, { person: "Paige", t: iso("2026-10-24T16:00:00Z"), verdict: "together" }, { person: "Paige", t: iso("2026-10-24T16:10:00Z"), verdict: "together" }]), []);
+  assert.equal("companion_joins" in none, false);
+  const before = BEFORE();
+  const told = LATER();
+  annotateCompanionJoins([before, told], CARRY_ROWS(), [{ id: "s-9", companions: ["Olin"] }]);
+  assert.deepEqual(dateCarriedGuestsOnFindMy([told], away(rd("Olin", "16:00"), rd("Olin", "16:10"))), []);
+  assert.equal("companion_joins" in told, false, "the user's words put them there");
+});
+
+test("the switches turn the carried-guest pass off, and a stop with no carried guest is never touched", () => {
+  const off = carried();
+  process.env.JORI_CARRY_FINDMY = "0";
+  try { assert.deepEqual(dateCarriedGuestsOnFindMy([off], away(rd("Olin", "16:00"), rd("Olin", "16:10"))), []); } finally { delete process.env.JORI_CARRY_FINDMY; }
+  assert.equal("companion_joins" in off, false);
+  const fresh = LATER();
+  assert.deepEqual(dateCarriedGuestsOnFindMy([fresh], away(rd("Olin", "16:00"), rd("Olin", "16:10"))), [], "never run through the carry rule");
+});
+
+test("the readings are loaded for a stop with a carried guest, though it has no join yet", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "readings-"));
+  try {
+    const stop = carried();
+    fs.writeFileSync(path.join(dir, "readings-2026-10-24.json"), JSON.stringify([
+      { person: "Olin", t: "2026-10-24T12:55:00+00:00", verdict: "apart" },
+      { person: "Olin", t: "2026-10-24T16:00:00+00:00", verdict: "together" },
+      { person: "Olin", t: "2026-10-24T16:10:00+00:00", verdict: "together" },
+    ]));
+    const readings = loadCompanionReadings([stop], dir);
+    assert.equal(readings.length, 3);
+    assert.deepEqual(dateCarriedGuestsOnFindMy([stop], readings).map((a) => a.now), ["16:00"]);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
