@@ -43,6 +43,8 @@ If the call fails, the brief still goes out: overnight says it couldn't write up
 
 Fixed template: CALENDAR, TASKS, OVERNIGHT EMAIL, NEWS (World / <region> / Business / Local), WEATHER, EVENTS & FESTIVALS (og-cards for event URLs only — never news URLs). No HUM section. No emojis.
 
+**The brief's items are marked for the final check (2026-12-06).** `render` wraps the EVENTS section (`SECTION_OPEN` / `SECTION_CLOSE`), each event with its card, and each overnight line in `reportItem` (`lib/report-fixes.mjs`, invisible HTML comments), so a correction the final check writes for one of them lands in that line, and a removal takes the whole event out, instead of heading the email as a note. A line in an unmarked part is placed by its own block; only a fix that cannot be placed exactly still becomes the note (`system/speak-gate.md` § A line is placed even when its builder marked nothing).
+
 Subject `Morning Brief - <Day, Mon D>`, sent with `email-send`; then label `personal` + star + mark read, never `p1`. **The Gmail lookup is bounded** (12 tries × 10s) — the old `until … done` loop had no cap and could hold the turn until the supervisor killed it. A miss is logged and the email simply stays unlabeled.
 
 Pointer — a **fixed** string, never anything from the brief (2026-06-24: free-form pointers leaked yesterday's events into today's):

@@ -190,6 +190,63 @@ test("a marked block outside a report: items and sections from reportItem and th
   assert.ok(r.body.includes("Shows of the week") && r.body.includes("Another Evening Show") && !r.body.includes("Rehearsal"));
 });
 
+// ─── a report whose builder marks nothing (the 2026-12-06 morning brief) ───
+
+// The morning brief's own shape: a bold title, then the rest of the line, then a link on its own line.
+const BRIEF_LINE = (title, rest) => `<div style="font-size:14px;margin:10px 0 2px 0"><b>${title}</b> — ${rest}</div>\r\n<a href="https://example.com/${title.length}">https://example.com/${title.length}</a>`;
+const UNMARKED_BRIEF = `<div style="max-width:640px">\r\n<h2>WEATHER (Springfield)</h2>\r\n<p>Today: 62°F high / 41°F low, MostlyCloudy<br>Now: 42°F, Cloudy<br><br>Rain today: 9pm–12am (rain, peak 76%)</p>\r\n<h2>EVENTS &amp; FESTIVALS</h2>\r\n${BRIEF_LINE("The Hall Choir", "Springfield Hall, 19:30. The Hall Choir's winter concert, 19:30, fits the week.")}\r\n${BRIEF_LINE("The Pier Brothers", "Pier Theatre, 18:00. The Pier Brothers' holiday comedy show at Pier Theatre, 7:00 PM.")}\r\n</div>`;
+
+test("a correction that crosses the bold title of an unmarked line is placed in that line, with no note", () => {
+  // The judge copied the whole line (title, rest) and the line is not one run of text in the HTML.
+  const fixes = [
+    "The Pier Brothers — Pier Theatre, 18:00. The Pier Brothers' holiday comedy show at Pier Theatre, 7:00 PM. → The Pier Brothers — Pier Theatre. The Pier Brothers' holiday comedy show at Pier Theatre.",
+    "Today: 62°F high / 41°F low, MostlyCloudy →",
+    "Rain today: 9pm–12am (rain, peak 76%) → Rain tonight, starting around 11pm (peak 76%)",
+  ].join("\n");
+  const r = applyReportFixes(UNMARKED_BRIEF, fixes, { html: true });
+  assert.equal(r.applied.length, 3);
+  assert.deepEqual(r.noted, []);
+  assert.ok(!r.body.includes("Corrections from the final check"));
+  assert.ok(r.body.includes("<b>The Pier Brothers</b> — Pier Theatre. The Pier Brothers' holiday comedy show at Pier Theatre.</div>"));
+  assert.ok(!r.body.includes("18:00") && !r.body.includes("7:00 PM"));
+  assert.ok(r.body.includes("Rain tonight, starting around 11pm (peak 76%)") && !r.body.includes("62°F"));
+  assert.ok(r.body.includes("The Hall Choir's winter concert, 19:30"), "the other line is untouched");
+  assert.ok(r.body.includes('href="https://example.com/17"'), "the link is untouched");
+});
+
+test("a line that is in two blocks of an unmarked report is still not placed", () => {
+  const body = `<body><div><b>Hall Choir</b> — Springfield Hall, 19:30. A winter concert, 19:30.</div><div><b>Hall Choir</b> — Springfield Hall, 19:30. A winter concert, 19:30.</div></body>`;
+  const r = applyReportFixes(body, "Hall Choir — Springfield Hall, 19:30. A winter concert, 19:30. → Hall Choir — Springfield Hall. A winter concert.", { html: true });
+  assert.equal(r.applied.length, 0);
+  assert.equal(r.noted.length, 1);
+  assert.equal(r.body.split("<div><b>Hall Choir</b> — Springfield Hall, 19:30. A winter concert, 19:30.</div>").length - 1, 2, "both lines untouched");
+});
+
+test("a line that crosses two blocks is not placed, and its words are not guessed at", () => {
+  const body = `<body><div><b>Hall Choir</b></div><div>Springfield Hall, 19:30. A winter concert, 19:30.</div></body>`;
+  const r = applyReportFixes(body, "Hall Choir Springfield Hall, 19:30. A winter concert, 19:30. → Hall Choir Springfield Hall. A winter concert.", { html: true });
+  assert.equal(r.applied.length, 0);
+  assert.equal(r.noted.length, 1);
+});
+
+test("a marked report: a line outside its marked items is placed by its block", () => {
+  const body = `<body><p><b>Heads up</b> — the pass renews Friday, 9:00 AM. Bring the card.</p>${SECTION_OPEN}<h2>Shows</h2>${reportItem("<p><b>The Long Play</b><br>Fri · Main Stage</p>")}${SECTION_CLOSE}</body>`;
+  const r = applyReportFixes(body, "Heads up — the pass renews Friday, 9:00 AM. Bring the card. → Heads up — the pass renews Monday, 9:00 AM. Bring the card.", { html: true });
+  assert.equal(r.applied.length, 1);
+  assert.deepEqual(r.noted, []);
+  assert.ok(r.body.includes("<b>Heads up</b> — the pass renews Monday, 9:00 AM. Bring the card."));
+  assert.ok(r.body.includes("The Long Play"));
+});
+
+test("the block scan survives comments, scripts, unclosed and nested tags", () => {
+  const body = `<body><!-- <div>not a block</div> --><script>var s = "<div>nope</div>";</script><div><div><b>Outer</b> — Inner line one, 8:00 PM.</div> loose words after<p>never closed</div><div>Done — the final check line, 6:00 PM. Last words.</div></body>`;
+  const r = applyReportFixes(body, "Done — the final check line, 6:00 PM. Last words. → Done — the final check line. Last words.", { html: true });
+  assert.equal(r.applied.length, 1);
+  assert.deepEqual(r.noted, []);
+  assert.ok(r.body.includes("<div>Done — the final check line. Last words.</div>"));
+  assert.ok(r.body.includes("var s = \"<div>nope</div>\";"), "the script is untouched");
+});
+
 // ─── a withdrawn correction still reaches the reader ─────────────────────
 
 const withdrawn = (extra = {}, trueNote = "Overnight line cast the user as the guest; the email shows the user's household is the host.") =>
