@@ -1988,6 +1988,10 @@ def compute_segment_features(seg: List[Sample]) -> Dict[str, Any]:
     return {
         "p50_speed_kmh": round(percentile(speeds, 50), 2),
         "p95_speed_kmh": round(percentile(speeds, 95), 2),
+        # The same percentile with the pairs no vehicle on the ground reaches (a GPS glitch
+        # throws a fix kilometres away for one reading: 125,200 km/h on a 24 km drive)
+        # left out; classify_mode reads it when the leg is too short to have been a flight.
+        "p95_ground_kmh": round(percentile([v for v in speeds if v <= GROUND_SPEED_MAX_KMH], 95), 2),
         "straightness": round(straightness, 3),
         "bearing_changes_per_km": round(bcr, 2),
         "total_dist_km": round(total_km, 3),
@@ -2002,6 +2006,9 @@ def compute_segment_features(seg: List[Sample]) -> Dict[str, Any]:
 # Mode classification (rule ladder)
 # ============================================================================
 
+GROUND_SPEED_MAX_KMH = 200.0   # no ground vehicle's speed between two fixes exceeds this
+FLIGHT_MIN_KM = 50.0           # a leg shorter than this was not flown
+
 def classify_mode(feat: Dict[str, Any], centroid_lat: float, centroid_lon: float
                   ) -> Tuple[str, float]:
     """Returns (mode, confidence)."""
@@ -2015,8 +2022,17 @@ def classify_mode(feat: Dict[str, Any], centroid_lat: float, centroid_lon: float
     if total < STATIONARY_NOISE_KM:
         return "stationary_noise", 0.7
 
-    if p95 > 200:
-        return "flew", 0.95
+    if p95 > GROUND_SPEED_MAX_KMH:
+        # Only a leg whose ends lie FLIGHT_MIN_KM or more apart was flown. A shorter one with a
+        # pair faster than any ground vehicle is a GPS glitch (a 24 km drive and a 14 km ride home
+        # were both tagged "flew" at 0.95): its pace is read without the glitch.
+        if feat.get("geodesic_dist_km", total) >= FLIGHT_MIN_KM:
+            return "flew", 0.95
+        p95 = feat.get("p95_ground_kmh", p95)
+        if p95 > GROUND_SPEED_MAX_KMH:
+            p95 = GROUND_SPEED_MAX_KMH
+        if activity == "driving" and p95 > 25:
+            return "drove", 0.8
     if p95 > 80 and straight > 0.85:
         return "train", _conf_band(p95, 80, 200, 0.7, 0.95)
     if p95 > 25:
