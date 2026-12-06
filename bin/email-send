@@ -285,7 +285,11 @@ async function send(a) {
     try {
       const sg = await import("../lib/speak-gate-live.mjs");
       const html = a.html || looksLikeHtml(a.body);
-      const kind = a.inReplyTo ? "reply" : (html || toList.length > 1) ? "report" : "proactive";
+      // An HTML body is a built report even inside a thread: judged as a report
+      // its corrections are swapped in where found and the HTML survives. As a
+      // "reply" a rewrite verdict replaced the whole body with the gate's plain
+      // text (2026-12-06: Saturday's day summary, sent twice as a wall of text).
+      const kind = (html || toList.length > 1) ? "report" : a.inReplyTo ? "reply" : "proactive";
       let sender = null;
       try {
         const job = a.signAs || process.env.JORI_SIGN_AS || process.env.JORI_JOB;
