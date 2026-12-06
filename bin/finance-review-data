@@ -569,7 +569,16 @@ async function main() {
     const e = r.stream;
     // A stream the invoice reconciliation covers takes its status from the
     // invoices: the latest one paid within this cycle means it arrived.
-    if (invoiceTracked.has(e.id) && r.cycle_due && r.status !== "received") {
+    // The invoice for THIS cycle's due date decides, not the bank window: a
+    // payment a few days before the due date can settle the PREVIOUS invoice
+    // (2026-12-06: Dec 1's $12,000 paid invoice 231165, yet the stream called
+    // Dec 6's retainer "received Dec 1" while 231166 was still open).
+    const cycleInvoice = invoiceTracked.has(e.id) && r.cycle_due
+      ? (((invoiceRuns || [])[0]?.report?.rows) || []).find((x) => x.due_date === r.cycle_due) : null;
+    if (cycleInvoice) {
+      if (cycleInvoice.status === "paid" && cycleInvoice.paid_on) Object.assign(r, { status: "received", received_on: cycleInvoice.paid_on, via_invoice: cycleInvoice.number });
+      else Object.assign(r, { status: cycleInvoice.status === "late" ? "late" : "not yet due", received_on: null });
+    } else if (invoiceTracked.has(e.id) && r.cycle_due && r.status !== "received") {
       const paid = (((invoiceRuns || [])[0]?.report?.rows) || []).filter((x) => x.status === "paid" && x.paid_on && x.paid_on >= dayAdd(r.cycle_due, -35) && x.paid_on <= today).sort((a, b) => String(a.paid_on).localeCompare(String(b.paid_on))).pop();
       if (paid) Object.assign(r, { status: "received", received_on: paid.paid_on, via_invoice: paid.number });
     }
@@ -740,7 +749,8 @@ async function main() {
   // bill that arrives in pieces (Google Cloud: one charge per billing account)
   // or on two cards is one bill. Comparing single charges called a $5 piece
   // "the time before" (2026-11-08).
-  const changedRaw = items.filter((x) => x.d.changedOn && x.d.changedOn > wkStart && x.d.priorCents && x.d.lastCents !== x.d.priorCents);
+  const priceIgnore = new Set(FR.recurring_price_ignore || []); // one-off payees the tracker mistook for recurring (finance-review.json)
+  const changedRaw = items.filter((x) => !priceIgnore.has(x.name) && x.d.changedOn && x.d.changedOn > wkStart && x.d.priorCents && x.d.lastCents !== x.d.priorCents);
   const changed = [];
   for (const name of [...new Set(changedRaw.map((x) => x.name))]) {
     const xs = changedRaw.filter((x) => x.name === name);
