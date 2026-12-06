@@ -364,6 +364,22 @@ test("a repeat no-gateway page names the last gateway; no other kind, and no fir
   assert.ok(!say([alertOf()], { history, lastGateway }).includes("last seen"), "only a no-gateway page names it");
 });
 
+test("a repeat page hands the speak gate the record behind its repeat line; a first page and a recovery hand it nothing", () => {
+  const noGw = alertOf({ kind: "no_gateway", text: "no gateway connected, so codes can't be sent to it" });
+  const lastGateway = { "ttlock:1": { name: "Next-door GW", at: iso(DAY) } };
+  const history = { "ttlock:1|reach": [iso(2 * DAY), iso(5 * DAY)] };
+  const m = lh.compose({ alerts: [noGw], recoveries: [], propertyNames: { P1: "Oak House" }, history, lastGateway, nowMs: NOW });
+  assert.deepEqual(m.facts.repeats, [{ lock: "Oak House · Back door", page_number: 3, since: iso(5 * DAY), last_gateway: "Next-door GW" }]);
+  assert.ok(JSON.stringify(m.facts).length < 800, "the gate shows the judge only the first 800 characters");
+  assert.match(m.facts.source_of_record, /lock-health-state\.json/);
+  assert.match(m.text, /3rd page for this lock since Oct 30 \(last seen paired with Next-door GW\)$/);
+  const other = lh.compose({ alerts: [alertOf()], recoveries: [], propertyNames: { P1: "Oak House" }, history, lastGateway, nowMs: NOW });
+  assert.equal(other.facts.repeats[0].last_gateway, undefined, "only a no-gateway page names a gateway");
+  assert.equal(lh.compose({ alerts: [alertOf()], recoveries: [], nowMs: NOW }).facts, null, "a first page has no repeat line to back");
+  const rec = [{ lock: "schlage:front", kind: "offline", name: "Front", property: "P2", text: "offline (its cloud can't reach it)" }];
+  assert.equal(lh.compose({ alerts: [], recoveries: rec, history, lastGateway, nowMs: NOW }).facts, null);
+});
+
 test("recovery lines do not change when history is passed", () => {
   const recoveries = [{ lock: "schlage:front", kind: "offline", name: "Front", property: "P2", text: "offline (its cloud can't reach it)" }];
   const history = { "schlage:front|offline": [iso(DAY)], "ttlock:1|reach": [iso(DAY)] };

@@ -165,6 +165,9 @@ ANNOUNCE_PUSH=false
 OBSERVED_ERROR=""
 # The Gmail messageId a P1 email pointer is about — see the P1 push fold below.
 P1_MESSAGE=""
+# Facts the sender composed the message from, a flat JSON object, handed to the
+# live speak gate as the sender's supporting data (--gate-facts-json below).
+GATE_FACTS_JSON=""
 # Sender/agent label threaded to outbound-precheck so the reasoner knows
 # which caller it's gating. Defaults to "ops" since the
 # overwhelming majority of programmatic callers are ops-agent harvesters,
@@ -240,6 +243,13 @@ while [[ $# -gt 0 ]]; do
     # P1 push fold below send one push per email / per thread burst.
     --p1-message)     P1_MESSAGE="$2"; shift 2 ;;
     --coherence-checked) COHERENCE_CHECKED=true; shift ;;
+    # The facts the message was composed from, as a JSON object, for the live
+    # speak gate (the "sender's supporting data" block of its evidence). A
+    # sender that builds a line from its own record (a repeat count read from
+    # its state file) names the record and the values here; without it the gate
+    # searches the chat log, cannot see them and cuts the line as unverified.
+    # Evidence for the judge, never part of the message and never shown.
+    --gate-facts-json) GATE_FACTS_JSON="$2"; shift 2 ;;
     *) POSITIONAL+=("$1"); shift ;;
   esac
 done
@@ -251,7 +261,7 @@ set -- "${POSITIONAL[@]}"
 for arg in "$@"; do
   if [[ "$arg" == --* ]]; then
     echo "FATAL: unknown flag: $arg" >&2
-    echo "jori-send-curl accepts: --no-push, --push, --announce, --keep-in-tab, --push-body, --media, --choices-json, --metadata-json, --capture-id, --suppress-hook, --skip-precheck, --intent, --evidence-as-of, --observed-error, --hum-context, --agent, --channel, --question, --location-question, --event-city, --event-date, --event-artist, --p1-message, --coherence-checked" >&2
+    echo "jori-send-curl accepts: --no-push, --push, --announce, --keep-in-tab, --push-body, --media, --choices-json, --metadata-json, --capture-id, --suppress-hook, --skip-precheck, --intent, --evidence-as-of, --observed-error, --hum-context, --agent, --channel, --question, --location-question, --event-city, --event-date, --event-artist, --p1-message, --coherence-checked, --gate-facts-json" >&2
     echo "Message body goes via \$1 (inline) or stdin (pipe). For long/multi-line: cat file.txt | jori-send-curl ..." >&2
     exit 2
   fi
@@ -1308,7 +1318,7 @@ trap '' TERM
 if [ "$TEST_RUN" = false ] && [ -f "$SPEAK_GATE_LIVE" ]; then
   GATE_KIND=proactive
   [ "$AGENT" = "chat" ] && GATE_KIND=reply
-  GATE_INPUT=$(GM="$MESSAGE" GS="${SENDER_ROLE:-}" GI="${INTENT:-}" GC="$CHANNEL" GK="$GATE_KIND" GCH="${CHOICES_JSON:-}" python3 -c '
+  GATE_INPUT=$(GM="$MESSAGE" GS="${SENDER_ROLE:-}" GI="${INTENT:-}" GC="$CHANNEL" GK="$GATE_KIND" GCH="${CHOICES_JSON:-}" GF="${GATE_FACTS_JSON:-}" python3 -c '
 import json, os
 e = os.environ.get
 d = {"message": e("GM"), "sender": e("GS") or None, "intent": e("GI") or None, "channel": e("GC"), "kind": e("GK")}
@@ -1317,6 +1327,12 @@ try:
     opts = c.get("options") if isinstance(c, dict) else c
     if isinstance(opts, list):
         d["fixed_choices"] = [str(o.get("label", o)) if isinstance(o, dict) else str(o) for o in opts]
+except Exception:
+    pass
+try:
+    g = json.loads(e("GF") or "null")
+    if isinstance(g, dict) and g and len(json.dumps(g)) <= 6000:
+        d["supporting_data"] = g
 except Exception:
     pass
 print(json.dumps(d))' 2>/dev/null)
