@@ -75,7 +75,7 @@ Runs that used helpers show `claude-sonnet-5-5` next to Opus in `models` of thei
 ```bash
 ~/Dev/jori/bin/daily-summary-fix answered <date> <n> [<n> ...]     # n from `status`
 ```
-That is your reading of what the user said, never a count of the user's messages; a reply that settles nothing settles nothing. `answered` (and `done`, for a question the day's answers settled) also stamps the question's chat row `question_state: answered`, so the app stops listing it as open; you do nothing extra. Turn each answer into the record fix it implies (step 2), log it as `data-corrected` mentioning that the user answered, rebuild, review, and go to **Send**.
+That is your reading of what the user said, never a count of the user's messages; a reply that settles nothing settles nothing. `answered` (and `done`, for a question the day's answers settled) also stamps the question's chat row `question_state: answered`, so the app stops listing it as open (the answer router leaves that to you for this flow: filing the words settles nothing until you say which question they answer); you do nothing extra. Turn each answer into the record fix it implies (step 2), log it as `data-corrected` mentioning that the user answered, rebuild, review, and go to **Send**.
 
 **The user's correction goes on top of the stored day, never over it (the user, 2026-10-22, D3).** Besides the record fix, record each answer that corrects the day in the user's words, with the window you read it as about:
 ```bash

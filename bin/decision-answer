@@ -65,6 +65,9 @@ if (!r.ok) {
   console.error(`decision-answer: ${r.error}`);
   process.exit(4);
 }
+// The card's chat rows stop being open questions: a typed answer that is not threaded to the
+// card leaves no reply on it, so the row is marked answered here (idempotent, best-effort).
+try { await (await import("../lib/open-questions.mjs")).markAnswered({ decisionRefs: [ref] }); } catch { /* the app's own reply check still closes a tapped one */ }
 let next = null;
 if (!r.already) {
   try { next = followUp(ref, { tz: userTz() }); } catch { next = null; }

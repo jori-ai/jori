@@ -305,3 +305,51 @@ test("a typed reply to a stop card names the visit and the findme command that f
   // no ref, nothing to file against
   assert.equal(cardReplyHint({ metadata: { choices: { kind: "location_stop", options: [] } } }), "");
 });
+
+// ── the rows of an answered question leave the app's tray (2026-12-07) ────────
+
+test("a filed answer marks the chat rows of every question the flow settled, whatever the flow", async () => {
+  const f = fakeFlow([
+    { question: "Where were you?", msg_ids: ["row-1"], question_ids: ["q-1"] },
+    { question: "Did you sail?", msg_ids: ["row-2"], decision_refs: ["dec-9"] },
+  ]);
+  const marked = [];
+  const r = await AR.routeAnswer({ messageId: mid(), text: "Home, and no sailing.", flows: [f], ask: askOf([1, 2]), stamp: async (refs) => { marked.push(refs); return { matched: 2, stamped: 2 }; } });
+  assert.equal(r.status, "filed");
+  assert.deepEqual(marked, [{ msgIds: ["row-1", "row-2"], questionIds: ["q-1"], decisionRefs: ["dec-9"] }]);
+  assert.equal(r.filed[0].rows_stamped, 2);
+});
+
+test("a flow that says its filing settled nothing yet has no rows marked (the daily-summary fixer settles later)", async () => {
+  const f = fakeFlow([{ question: "Where?", msg_ids: ["row-1"], question_ids: ["dsf:2026-12-06:1"] }]);
+  f.file = async () => ({ ok: true, settled: [] });
+  let calls = 0;
+  const r = await AR.routeAnswer({ messageId: mid(), text: "On the ferry.", flows: [f], ask: askOf([1]), stamp: async () => { calls++; return { stamped: 1 }; } });
+  assert.equal(r.status, "filed");
+  assert.equal(calls, 0);
+  // `settled` names refs: only those are marked.
+  const g = fakeFlow([{ question: "A?", question_ids: ["a"] }, { question: "B?", question_ids: ["b"] }]);
+  g.file = async () => ({ ok: true, settled: ["r1"] });
+  const seen = [];
+  await AR.routeAnswer({ messageId: mid(), text: "Both of them", flows: [g], ask: askOf([1, 2]), stamp: async (x) => { seen.push(x.questionIds); return { stamped: 1 }; } });
+  assert.deepEqual(seen, [["b"]]);
+});
+
+test("the daily-summary flow's asks name their chat rows and its filing marks none itself", async () => {
+  writeDay("2026-12-06", { status: AWAITING, questions: [{ n: 1, text: "Where were you at 3pm?", at: iso(120), asked_at: iso(120) }] });
+  const asks = await AR.dailySummaryFixFlow.list();
+  const ask = asks.find((a) => a.ref === "2026-12-06#1");
+  assert.deepEqual(ask?.question_ids, ["dsf:2026-12-06:1"]);
+  const r = await AR.dailySummaryFixFlow.file({ asks: [ask], text: "At the pharmacy", messageId: mid() });
+  assert.deepEqual(r.settled, []);
+});
+
+test("a marking that fails or is not wired never blocks or fails the answer", async () => {
+  const f = fakeFlow([{ question: "Where?", msg_ids: ["row-1"] }]);
+  const r = await AR.routeAnswer({ messageId: mid(), text: "Home", flows: [f], ask: askOf([1]), stamp: async () => { throw new Error("supabase down"); } });
+  assert.equal(r.status, "filed");
+  assert.equal(r.filed[0].rows_stamped, undefined);
+  // Stand-in flows without a stamp never reach the live rows.
+  const g = fakeFlow([{ question: "Where?", msg_ids: ["row-1"] }]);
+  assert.equal((await AR.routeAnswer({ messageId: mid(), text: "Home", flows: [g], ask: askOf([1]) })).status, "filed");
+});
