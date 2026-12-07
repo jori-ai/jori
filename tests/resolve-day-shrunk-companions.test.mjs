@@ -25,7 +25,7 @@ const LLG = (e, n) => { const p = fakeAt(e, n); return { lat: p.lat, lng: p.lon 
 
 const require = createRequire(import.meta.url);
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
-const { pruneShrunkCompanions, pieceCompanions, annotateCompanionJoins, settleJoinsOnFindMy, dateCarriedGuestsOnFindMy, loadCompanionReadings } = require(path.join(ROOT, "lib/resolve-day.js"))._internal;
+const { pruneShrunkCompanions, pieceCompanions, mergeDuplicateStops, mergeTouchingSameName, annotateCompanionJoins, settleJoinsOnFindMy, dateCarriedGuestsOnFindMy, loadCompanionReadings } = require(path.join(ROOT, "lib/resolve-day.js"))._internal;
 const { stopHeaderHtml } = require(path.join(ROOT, "lib/daily-summary-render.js"))._internal;
 
 const iso = (s) => Date.parse(s);
@@ -142,6 +142,83 @@ test("a short row wholly inside a piece, or one it holds minutes of, still count
   const sliver = [{ arrived_at: "2026-10-23T11:00:00Z", departed_at: "2026-10-23T12:00:30Z",
                     ...LLR(0.0, 0.0), companions: ["Olin"] }];
   assert.deepEqual(pieceCompanions(blend, piece, sliver), ["Paige"]);
+});
+
+// ---------------------------------------------------------------------------
+// A stop that absorbs a neighbour takes the window the neighbour's people came from. The
+// afternoon at the flat took a photo-made row's guest through a merge, but its window still
+// ended where that row began, so the guest looked like a name no row had given and rode on
+// every piece cut from the stop afterwards, the evening one included (2026-12-06).
+// ---------------------------------------------------------------------------
+const HOMEWIN = { ...FLAT };
+const afternoonStop = () => ({ id: "s-1", start: "09:00", end: "17:46", place: { name: "Home" },
+  start_ts_ms: iso("2026-10-24T13:00:00Z"), end_ts_ms: iso("2026-10-24T21:46:54.688Z"), ...HOMEWIN,
+  companions: ["Paige"], companion_merge_window: { start_ts_ms: iso("2026-10-24T13:00:00Z"), end_ts_ms: iso("2026-10-24T21:46:54.688Z"), ...HOMEWIN } });
+const guestStop = () => ({ id: "s-2", start: "17:46", end: "18:19", place: { name: "Home" },
+  start_ts_ms: iso("2026-10-24T21:46:54.688Z"), end_ts_ms: iso("2026-10-24T22:19:00Z"), ...HOMEWIN,
+  companions: ["Olin", "Paige"], companion_merge_window: { start_ts_ms: iso("2026-10-24T21:46:54.688Z"), end_ts_ms: iso("2026-10-24T21:51:54.688Z"), ...HOMEWIN } });
+const guestRows = () => [
+  { arrived_at: "2026-10-24T13:00:00Z", departed_at: "2026-10-24T21:00:00Z", ...LLR(0, 0), companions: ["Paige"] },
+  { arrived_at: "2026-10-24T21:46:54.688Z", departed_at: "2026-10-24T21:51:54.688Z", ...LLR(0, 0), companions: ["Olin", "Paige"] },
+];
+// What the day makes of the merged stop: the afternoon to the walk, then the evening piece cut from it.
+const eveningPieces = (merged) => {
+  const afternoon = { ...merged, id: "s-1", end_ts_ms: iso("2026-10-25T00:16:26Z") };
+  const evening = { ...merged, id: "s-1-back", start: "19:32", end: "22:59",
+    start_ts_ms: iso("2026-10-25T00:32:55Z"), end_ts_ms: iso("2026-10-25T03:59:13Z"),
+    companions: [...merged.companions] };
+  return [afternoon, evening];
+};
+
+test("a merge takes the neighbour's window, so a guest from the neighbour's row is pruned from the evening piece", () => {
+  const merged = mergeDuplicateStops([afternoonStop(), guestStop()], null);
+  assert.equal(merged.length, 1, "the two touching stops at one place are one stay");
+  assert.deepEqual(merged[0].companions, ["Paige", "Olin"]);
+  assert.equal(merged[0].companion_merge_window.start_ts_ms, iso("2026-10-24T13:00:00Z"));
+  assert.equal(merged[0].companion_merge_window.end_ts_ms, iso("2026-10-24T21:51:54.688Z"), "grows to the neighbour's window");
+  const [afternoon, evening] = eveningPieces(merged[0]);
+  const out = pruneShrunkCompanions([afternoon, evening], guestRows(), []);
+  assert.deepEqual(afternoon.companions, ["Paige", "Olin"], "the afternoon still overlaps the guest's row");
+  assert.deepEqual(evening.companions, [], "no row names anyone in the evening piece");
+  assert.deepEqual(out, [{ id: "s-1-back", dropped: ["Paige", "Olin"], window: "19:32\u201322:59" }]);
+});
+
+test("the switch restores the old window: the guest rides on into the evening piece", () => {
+  process.env.JORI_COMPANION_WINDOW_UNION = "0";
+  try {
+    const merged = mergeDuplicateStops([afternoonStop(), guestStop()], null);
+    assert.equal(merged[0].companion_merge_window.end_ts_ms, iso("2026-10-24T21:46:54.688Z"));
+    const [afternoon, evening] = eveningPieces(merged[0]);
+    pruneShrunkCompanions([afternoon, evening], guestRows(), []);
+    assert.deepEqual(evening.companions, ["Olin"], "the old window ends where the guest's row begins, so it never sees the row");
+  } finally {
+    delete process.env.JORI_COMPANION_WINDOW_UNION;
+  }
+});
+
+test("touching stays of one name take the window too, and a neighbour with no window or no people changes nothing", () => {
+  const a = afternoonStop();
+  const b = { ...guestStop(), start_ts_ms: iso("2026-10-24T21:46:54.688Z"), place: { name: "Home", source: "confirmed_stop" } };
+  const { stops } = mergeTouchingSameName([a, b]);
+  assert.equal(stops.length, 1);
+  assert.equal(stops[0].companion_merge_window.end_ts_ms, iso("2026-10-24T21:51:54.688Z"));
+
+  const c = afternoonStop();
+  const bare = { ...guestStop() };
+  delete bare.companion_merge_window;
+  const m1 = mergeDuplicateStops([c, bare], null)[0];
+  assert.equal(m1.companion_merge_window.end_ts_ms, iso("2026-10-24T21:46:54.688Z"), "a neighbour with no window adds none");
+
+  const d = afternoonStop();
+  const alone = { ...guestStop(), companions: [] };
+  const m2 = mergeDuplicateStops([d, alone], null)[0];
+  assert.equal(m2.companion_merge_window.end_ts_ms, iso("2026-10-24T21:46:54.688Z"), "a neighbour with nobody adds none");
+
+  const none = { ...afternoonStop(), companions: [] };
+  delete none.companion_merge_window;
+  const m3 = mergeDuplicateStops([none, guestStop()], null)[0];
+  assert.deepEqual(m3.companion_merge_window, { start_ts_ms: iso("2026-10-24T21:46:54.688Z"), end_ts_ms: iso("2026-10-24T21:51:54.688Z"), ...HOMEWIN },
+    "a stop that had no window takes the neighbour's");
 });
 
 // ---------------------------------------------------------------------------
