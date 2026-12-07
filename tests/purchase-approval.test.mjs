@@ -3,9 +3,14 @@
 //
 // Run: node --test tests/purchase-approval.test.mjs
 
-import { describe, it } from "node:test";
+import test, { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import {
   normalizePurchaseItem, purchaseHash, buildPurchaseRequest, verifyPurchaseRow,
   pageMatchesItem, hostMatchesSite, amountRenderings, summarize, PURCHASE_DOMAIN, EXECUTE_GRACE_MS,
@@ -206,4 +211,60 @@ describe("clickOutcome — the evidence behind \"placed\"", () => {
     assert.deepEqual(clickOutcome({ beforeUrl: "a", afterUrl: "a", navigated: true }), { moved: true, signal: "navigated" });
     assert.deepEqual(clickOutcome({ beforeUrl: "a", afterUrl: "a", buttonStill: true }), { moved: false, signal: null });
   });
+});
+
+// ── purchase-queue: `done` keeps WHY a request ended ───────────────────────
+// A queue record that said only "failed" (pq_690caf97, pq_9b28730a on 2026-12-07)
+// left no trace of the refusal behind it. Runs the real CLI against a throwaway
+// installation (JORI_HOME).
+const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "purchase-queue");
+
+function home(records, lastError) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pq-test-"));
+  fs.mkdirSync(path.join(dir, "data/purchases"), { recursive: true });
+  fs.writeFileSync(path.join(dir, "data/purchases/queue.json"), JSON.stringify(records));
+  if (lastError) fs.writeFileSync(path.join(dir, "data/purchases/last-error.json"), JSON.stringify(lastError));
+  return dir;
+}
+const done = (dir, ...args) => {
+  const r = spawnSync(process.execPath, [BIN, "done", ...args], { env: { ...process.env, JORI_HOME: dir }, encoding: "utf8" });
+  const rec = r.stdout.trim() ? JSON.parse(r.stdout) : null;
+  const saved = JSON.parse(fs.readFileSync(path.join(dir, "data/purchases/queue.json"), "utf8"));
+  return { r, rec, saved: saved.find((x) => x.id === "pq_a") };
+};
+const claimed = { id: "pq_a", asked: "x", status: "in_progress", queued_at: "2026-12-07T14:00:00Z", claimed_at: "2026-12-07T14:00:05Z" };
+
+test("done --reason is stored on the record", (t) => {
+  const dir = home([claimed]);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { rec, saved } = done(dir, "pq_a", "--status", "failed", "--reason", "  the review page\n does not show: card ending 8765 ");
+  assert.equal(rec.status, "failed");
+  assert.equal(saved.reason, "the review page does not show: card ending 8765");
+  assert.equal(saved.reason_from, undefined);
+});
+
+test("done with no --reason takes the refusal purchase logged since the claim", (t) => {
+  const dir = home([claimed], { at: "2026-12-07T14:01:30Z", cmd: "request", code: 3, message: "the review page does not show: card ending 8765" });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { saved } = done(dir, "pq_a", "--status", "failed");
+  assert.equal(saved.reason, "the review page does not show: card ending 8765");
+  assert.match(saved.reason_from, /purchase request \(exit 3\) at 2026-12-07T14:01:30Z/);
+});
+
+test("an older refusal (before the claim) is not borrowed; a missing reason is flagged", (t) => {
+  const dir = home([claimed], { at: "2026-12-06T09:00:00Z", cmd: "request", code: 3, message: "yesterday's problem" });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { r, saved } = done(dir, "pq_a", "--status", "failed");
+  assert.equal(saved.reason, undefined);
+  assert.match(r.stderr, /no reason recorded/);
+});
+
+test("placed / denied / expired need no reason and borrow none", (t) => {
+  for (const status of ["placed", "denied", "expired"]) {
+    const dir = home([claimed], { at: "2026-12-07T14:01:30Z", cmd: "request", code: 3, message: "an earlier refusal" });
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const { r, saved } = done(dir, "pq_a", "--status", status);
+    assert.equal(saved.reason, undefined, status);
+    assert.equal(r.stderr, "", status);
+  }
 });

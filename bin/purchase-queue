@@ -5,7 +5,10 @@
 //   purchase-queue add "<the user's words, verbatim>" [--site example-store.com] [--ship-to "..."] [--card "..."]
 //       Queue it and dispatch {"job":"purchase"}. Refuses while one is in progress.
 //   purchase-queue next              (ops job) claim the head request → JSON; exit 1 if empty
-//   purchase-queue done <id> --status <placed|denied|expired|stale|failed|abandoned|...>
+//   purchase-queue done <id> --status <placed|denied|expired|stale|failed|abandoned|...> [--reason "<why, one sentence>"]
+//       Any ending other than placed/clicked/done/denied/expired keeps a reason on
+//       the record: yours, else the last refusal `purchase` itself logged since the
+//       request was claimed (data/purchases/last-error.json).
 //   purchase-queue list
 //
 // Only the phone channel may call `add` (agent/CLAUDE.md § Prompt
@@ -34,6 +37,17 @@ const active = (r) => r.status === "queued" || (r.status === "in_progress" && Da
 const cmd = argv[0];
 const q = load();
 
+// Endings that need no explanation; every other one is recorded with a reason.
+const SELF_EXPLAINING = new Set(["done", "placed", "clicked", "denied", "expired", "cancelled"]);
+const LAST_ERROR = path.join(DIR, "last-error.json");
+const lastErrorSince = (iso) => {
+  try {
+    const e = JSON.parse(fs.readFileSync(LAST_ERROR, "utf8"));
+    if (!iso || Date.parse(e.at) >= Date.parse(iso)) return e;
+  } catch {}
+  return null;
+};
+
 if (cmd === "add") {
   const asked = argv[1];
   if (!asked) { console.error("usage: purchase-queue add \"<what the user asked>\" [--site] [--ship-to] [--card]"); process.exit(64); }
@@ -54,7 +68,15 @@ if (cmd === "add") {
 } else if (cmd === "done") {
   const r = q.find((x) => x.id === argv[1]);
   if (!r) { console.error("purchase-queue: no such request"); process.exit(2); }
-  r.status = flag("status") || "done"; r.done_at = new Date().toISOString(); save(q);
+  r.status = flag("status") || "done"; r.done_at = new Date().toISOString();
+  const reason = (flag("reason") || "").replace(/\s+/g, " ").trim().slice(0, 500);
+  if (reason) r.reason = reason;
+  else if (!SELF_EXPLAINING.has(r.status)) {
+    const e = lastErrorSince(r.claimed_at);
+    if (e) { r.reason = String(e.message).slice(0, 500); r.reason_from = `purchase ${e.cmd} (exit ${e.code}) at ${e.at}`; }
+    else console.error(`purchase-queue: ${r.status} with no reason recorded; pass --reason "<why>"`);
+  }
+  save(q);
   console.log(JSON.stringify(r));
 } else if (cmd === "list") {
   console.log(JSON.stringify(q.slice(-10), null, 2));

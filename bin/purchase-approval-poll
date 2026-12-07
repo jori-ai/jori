@@ -93,13 +93,13 @@ async function execute(row) {
         `I didn't place ${what}: the checkout tab had moved off ${item.site}. Nothing was charged.`);
     }
     let match = P.pageMatchesItem(before.text, item);
-    // A card typed into a processor's frame is not in the page text; the
-    // frame's number field vouches for the last 4 (as at request time).
+    // A card typed into a processor's frame, or a saved card the merchant draws in
+    // a frame, is not in the page text; a visible card frame vouches for the last 4
+    // (as at request time, lib/shop-card.mjs frameVouchesForCard).
     const cardMiss = `card ending ${item.card?.last4}`;
     if (!match.ok && match.missing.includes(cardMiss)) {
-      let inFrame = false;
-      try { const s2 = await B.connect(tab); try { inFrame = await C.cardNumberEndsWith(s2, { site: item.site, last4: item.card.last4 }); } finally { s2.close(); } } catch { inFrame = false; }
-      if (inFrame) { const missing = match.missing.filter((m) => m !== cardMiss); match = { ok: missing.length === 0, missing }; }
+      const vouch = await C.frameVouchesForCard(() => B.connect(tab), { site: item.site, last4: item.card.last4 });
+      if (vouch.ok) { const missing = match.missing.filter((m) => m !== cardMiss); match = { ok: missing.length === 0, missing }; log(`${row.id} card last 4 vouched by ${vouch.via}`); }
     }
     if (!match.ok) {
       return finish(row, "stale", { reason: "page changed", missing: match.missing },
