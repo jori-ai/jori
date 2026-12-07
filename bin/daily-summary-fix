@@ -419,6 +419,22 @@ function heIsUp(tz) {
 }
 
 /**
+ * The user answered these questions of day `d`: stamp question_state="answered" on their
+ * chat rows so the app stops listing them as open (2026-12-07: an answered dsf question
+ * stayed in the tray because only answered_at here was recorded). Best-effort, never
+ * fails the caller. A run with an overridden state dir or sender (tests) never touches
+ * the live rows; DS_FIX_STAMP_TRACE names a file that gets the question ids instead.
+ */
+async function stampAnswered(d, ns) {
+  const ids = [...new Set(ns)].map((n) => `dsf:${d}:${n}`);
+  try {
+    if (process.env.DS_FIX_STAMP_TRACE) { fs.appendFileSync(process.env.DS_FIX_STAMP_TRACE, ids.join("\n") + "\n"); return; }
+    if (process.env.DS_FIX_DIR || process.env.DS_FIX_SEND_BIN) return;
+    await (await import("../lib/open-questions.mjs")).stampByQuestionId(ids, "answered");
+  } catch { /* best-effort: the 48h fade still closes it */ }
+}
+
+/**
  * Send one question to the user's chat; true when it went, false when the outbound check
  * held it back. Throws when the send itself failed. `asOf` is "live" for a question
  * composed by this run, its composition time for one held through the user's quiet hours
@@ -806,6 +822,7 @@ if (cmd === "request") {
   if (unknown.length) die(`answered: ${date} has no question ${unknown.join(", ")}`);
   for (const x of ns) if (!byN.get(x).answered_at) byN.get(x).answered_at = now();
   save(s);
+  await stampAnswered(date, ns); // idempotent: also repairs a row whose answered_at was recorded earlier
   console.log(JSON.stringify(verdict(s)));
 } else if (cmd === "release") {
   if (!isDate(date)) die("usage: release <YYYY-MM-DD> [--reason R]");
@@ -833,12 +850,14 @@ if (cmd === "request") {
   s.closed_at = now();
   if (opt("--note")) s.note = String(opt("--note")).slice(0, 600);
   if (st === "gave_up" && stillOpen) s.still_open = stillOpen;
-  for (const q of s.questions) {
+  const nowAnswered = [];
+  s.questions.forEach((q, i) => {
     const asked = reachedAt(q); // a question still held, or dropped, was never put to him
-    if (asked && !q.answered_at && s.answers.some((a) => a.at > asked)) q.answered_at = s.answers.find((a) => a.at > asked).at;
-  }
+    if (asked && !q.answered_at && s.answers.some((a) => a.at > asked)) { q.answered_at = s.answers.find((a) => a.at > asked).at; nowAnswered.push(q.n || i + 1); }
+  });
   retireEvening(s, "the day was closed"); // what is still open of the evening pass holds nothing now
   save(s);
+  if (nowAnswered.length) await stampAnswered(date, nowAnswered);
   if (st === "gave_up") {
     // Backstop: what the fixer could not fix goes where code defects are fixed.
     const open = pagedEntries(s.log, stillOpen);

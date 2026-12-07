@@ -140,6 +140,26 @@ test("the first question opens the answer window (11am his time) and says so; th
   } finally { s.done(); }
 });
 
+test("an answered question has its chat row stamped answered, by `answered` and by `done`, so the app stops listing it (2026-12-07)", () => {
+  const s = sandbox();
+  try {
+    const trace = path.join(os.tmpdir(), `dsfix-trace-${process.pid}-${Date.now()}`);
+    const run = (...a) => s.at("2026-10-20T04:57:10Z", "Asia/Jerusalem", { DS_FIX_STAMP_TRACE: trace })(...a);
+    const later = (...a) => s.at("2026-10-20T05:10:00Z", "Asia/Jerusalem", { DS_FIX_STAMP_TRACE: trace })(...a);
+    run("ask", MON, "--question", "First?");
+    run("ask", MON, "--question", "Second?");
+    run("ask", MON, "--question", "Third?");
+    later("request", MON, "--answer", "first and third", "--no-kick");
+    assert.equal(fs.existsSync(trace), false, "an answer arriving settles nothing until the fixer says which question it answered");
+    later("answered", MON, "1");
+    assert.equal(fs.readFileSync(trace, "utf8"), `dsf:${MON}:1\n`);
+    // Closing the day files what a later answer settled, once, and not what was already stamped.
+    later("done", MON, "--status", "confirmed");
+    assert.equal(fs.readFileSync(trace, "utf8"), `dsf:${MON}:1\ndsf:${MON}:2\ndsf:${MON}:3\n`.replace(`dsf:${MON}:1\n`, "").replace(/^/, `dsf:${MON}:1\n`));
+    fs.rmSync(trace, { force: true });
+  } finally { s.done(); }
+});
+
 test("the window closing sends the best version: the gate opens, and the sweep starts the fixer once", () => {
   const s = sandbox();
   try {

@@ -110,3 +110,28 @@ test("hum-answer files a late answer to an open question with no slot", () => {
   assert.equal(learn.question, "Learn to sail?");
   fs.rmSync(home, { recursive: true, force: true });
 });
+
+test("stampByQuestionId stamps every chat row carrying the question id, keeping the row's other metadata", async () => {
+  const prev = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  process.env.SUPABASE_SERVICE_ROLE_KEY = "test-key";
+  const calls = [];
+  const rows = { "row-a": { question_id: "dsf:2026-12-06:1", choices: [1] }, "row-b": { question_id: "dsf:2026-12-06:1" } };
+  const fake = async (url, opts = {}) => {
+    calls.push({ url, method: opts.method || "GET", body: opts.body });
+    const u = new URL(url);
+    if (u.searchParams.has("metadata->>question_id")) {
+      assert.equal(u.searchParams.get("metadata->>question_id"), "eq.dsf:2026-12-06:1");
+      return { ok: true, json: async () => Object.keys(rows).map((id) => ({ id })) };
+    }
+    const id = u.searchParams.get("id").replace("eq.", "");
+    if (opts.method === "PATCH") { rows[id] = JSON.parse(opts.body).metadata; return { ok: true }; }
+    return { ok: true, json: async () => [{ metadata: rows[id] }] };
+  };
+  try {
+    assert.equal(await OQ.stampByQuestionId(["dsf:2026-12-06:1"], "answered", fake), 2);
+    assert.equal(rows["row-a"].question_state, "answered");
+    assert.deepEqual(rows["row-a"].choices, [1], "existing metadata survives");
+    assert.equal(rows["row-b"].question_state, "answered");
+    assert.equal(await OQ.stampByQuestionId([], "answered", fake), 0);
+  } finally { if (prev === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY; else process.env.SUPABASE_SERVICE_ROLE_KEY = prev; }
+});
