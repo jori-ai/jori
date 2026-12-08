@@ -40,6 +40,7 @@ function fakeDeps(over = {}) {
     emailEvents: () => [],
     sendChat: (text, id) => { calls.sent.push({ text, id }); },
     addTask: (t) => { calls.tasks.push(t); },
+    getTask: () => null,
     dispatchAgent: async () => "dispatched",
     appendPageLog: (rule, line) => calls.logged.push(line),
     judgeMatch: async (rule, item) => { calls.judged.push(item.subject_key); return { verdict: "no_match", used: "jev" }; },
@@ -286,6 +287,42 @@ test("tracking: every step lands in watch_events and the scorecard reads it back
   assert.equal(s.feedback.length, 1);
   assert.equal(s.misses.length, 1);
   assert.equal(s.firings.median_late_min, 0);
+});
+
+test("a watch that fires every time keeps one open task, and adds a new one once it is ticked off", async () => {
+  reset();
+  const spec = { ...BOFA, action: { ...BOFA.action, task: { title: "Answer the bank" } } };
+  W.upsertRule(spec);
+  const list = new Map();
+  let offline = false;
+  const { deps } = fakeDeps({
+    judgeMatch: async () => ({ verdict: "match", used: "jev" }),
+    addTask: ({ title }) => { const id = `t${list.size + 1}`; list.set(id, { id, title, status: "needsAction" }); return { task_id: id }; },
+    getTask: (id) => { if (offline) throw new Error("offline"); return list.get(id) || null; },
+  });
+  let n = 0;
+  let nowMs = Date.parse("2026-10-27T14:00:00Z");
+  const mail = async (count = 1) => {
+    W.spoolEvents(Array.from({ length: count }, () => ({ type: "email.received", subject_key: `email:dup:${++n}`, summary: "Email from the bank", data: {} })));
+    await W.tick({ nowMs: (nowMs += 300e3), deps });
+  };
+  await mail(2);
+  assert.equal(list.size, 1, "two emails in one tick are one to-do");
+  await mail();
+  assert.equal(list.size, 1, "a later email while it is open adds nothing");
+  assert.equal(W.listMatches(spec.id).filter((m) => m.fired_at && m.task_id === "t1").length, 3, "every firing still fired, linked to the open task");
+  list.get("t1").status = "completed";
+  await mail();
+  assert.equal(list.size, 2, "ticked off: the next email is a new to-do");
+  list.get("t2").deleted = true;
+  await mail();
+  assert.equal(list.size, 3, "deleted: the next email is a new to-do");
+  W.upsertRule({ ...spec, action: { ...spec.action, task: { title: "Call the bank" } } });
+  await mail();
+  assert.equal(list.size, 4, "the watch now asks for something else");
+  offline = true;
+  await mail();
+  assert.equal(list.size, 5, "a failed lookup adds the task rather than lose it");
 });
 
 test("email action: the event summary becomes the subject; a failed email with nothing else sent is retried", async () => {
