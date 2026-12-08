@@ -22,6 +22,8 @@ import { fileURLToPath } from "node:url";
 import { isMeetingEvent } from "../lib/meeting-event.mjs";
 import { meetings, meeting, knownSeriesId } from "../lib/meetings.mjs";
 import { createRequire } from "node:module";
+// The owner's calendars, read as one (primary + the property-work one).
+const { execAcrossSync } = createRequire(import.meta.url)("../lib/commitment-calendars.cjs");
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const UPDATE = path.join(HERE, "meeting-update");
@@ -58,7 +60,7 @@ function checkOne(m, cache) {
   let events = cache.get(key);
   if (!events) {
     try {
-      const out = execFileSync(GOG, ["calendar", "list", ...(ACCOUNT ? ["--account", ACCOUNT] : []), "--from", `${today}T00:00:00${off}`, "--to", `${today}T23:59:59${off}`,
+      const out = execAcrossSync(GOG, ["calendar", "list", ...(ACCOUNT ? ["--account", ACCOUNT] : []), "--from", `${today}T00:00:00${off}`, "--to", `${today}T23:59:59${off}`,
         "--max=250", "--json"], { encoding: "utf8", maxBuffer: 16 * 1024 * 1024, timeout: 30_000 });
       events = JSON.parse(out).events || [];
       cache.set(key, events);

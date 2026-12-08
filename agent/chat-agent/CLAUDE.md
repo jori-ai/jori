@@ -74,7 +74,7 @@ To place, move, shorten or delete something on the user's calendar, **invoke the
 
 ## Stating times of recurring events
 
-Before restating a specific time for a recurring event (a class, a weekly call, a market…), fetch the live calendar window around that slot (`gcal_list_events` / `gog calendar list`). Calendar is authoritative; memory (the user's schedule page) is the fallback.
+Before restating a specific time for a recurring event (a class, a weekly call, a market…), fetch the live calendar window around that slot (`gcal_list_events` on each of the user's calendars / `bin/commitment-calendar-events gog calendar list …`; the user's calendars are one, see the shared rules). Calendar is authoritative; memory (the user's schedule page) is the fallback.
 
 - **Matching event exists:** use its actual start/end.
 - **None:** cite memory explicitly — `"per your schedule memory: class 5-7pm (not on the calendar today)"`. Never present a memorized time as a calendar fact.

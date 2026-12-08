@@ -159,6 +159,18 @@ const ACCOUNT_ARGS = ACCOUNT ? ["--account", ACCOUNT] : [];
 // commitments (ids, or {"id", "name"}), read by the overlap guard below and by
 // bin/calendar-conflict-check.
 const CAL = localConfig("calendar", { self_addresses: [], conflict_calendars: [] });
+// The guards that look for the same booking already being there (their
+// invite, booking reference) read every commitment calendar when the target is
+// one of them: the owner's calendars count as one (2026-12-08).
+const { commitmentCalendars: oneCalendar } = require("../lib/commitment-calendars.cjs");
+function guardCalendars(target) {
+  const t = String(target || "").toLowerCase();
+  const ids = oneCalendar(CAL).map((c) => c.id);
+  const own = new Set(["primary", "self", ...[ACCOUNT, ...(CAL.self_addresses || [])].filter(Boolean).map((a) => String(a).toLowerCase())]);
+  const isOne = own.has(t) || ids.some((id) => id.toLowerCase() === t);
+  if (!isOne) return [target];
+  return [target, ...ids.filter((id) => !(own.has(id.toLowerCase()) && own.has(t)) && id.toLowerCase() !== t)];
+}
 
 // `gog calendar events -j` prints {"events": [...]}. The read guards below once
 // read an `items` field that gog does not print, so every read came back empty
@@ -409,12 +421,14 @@ if (attendees.length && (cmd === "create" || cmd === "update")) {
   }
   if (from && to && invitees.length) {
     const pad = (t, d) => { const v = Date.parse(t); return Number.isFinite(v) ? new Date(v + d).toISOString() : t; };
-    const probe = spawnSync(GOG, [
-      "calendar", "events", calendar, ...ACCOUNT_ARGS, "--no-input", "-j",
-      "--from", pad(from, -THEIR_INVITE_SLACK_MS), "--to", pad(to, THEIR_INVITE_SLACK_MS),
-    ], { encoding: "utf8" });
     let items = [];
-    if (probe.status === 0 && probe.stdout) { try { items = eventsOf(probe.stdout); } catch { items = []; } }
+    for (const cal of guardCalendars(calendar)) {
+      const probe = spawnSync(GOG, [
+        "calendar", "events", cal, ...ACCOUNT_ARGS, "--no-input", "-j",
+        "--from", pad(from, -THEIR_INVITE_SLACK_MS), "--to", pad(to, THEIR_INVITE_SLACK_MS),
+      ], { encoding: "utf8" });
+      if (probe.status === 0 && probe.stdout) { try { items.push(...eventsOf(probe.stdout)); } catch { /* fail open */ } }
+    }
     const found = findTheirInvites(items, { invitees, from, to, owners: SELF, slackMs: THEIR_INVITE_SLACK_MS });
     if (found.length && theirInviteOk.trim().length < MIN_OVERLAP_OK_CHARS) {
       die([
@@ -458,28 +472,28 @@ if (cmd === "create" && bookingRef) {
   const now = Date.now();
   const winFrom = new Date(now - 86400e3).toISOString();
   const winTo = new Date(now + 550 * 86400e3).toISOString();
-  const base = ["calendar", "events", calendar, ...ACCOUNT_ARGS, "--no-input", "-j", "--from", winFrom, "--to", winTo, "--max", "50"];
   const found = new Map();
-  for (const extra of [["--private-prop-filter", `jori_booking_ref=${bookingRef}`], ["--query", bookingRef]]) {
+  for (const cal of guardCalendars(calendar)) for (const extra of [["--private-prop-filter", `jori_booking_ref=${bookingRef}`], ["--query", bookingRef]]) {
+    const base = ["calendar", "events", cal, ...ACCOUNT_ARGS, "--no-input", "-j", "--from", winFrom, "--to", winTo, "--max", "50"];
     const probe = spawnSync(GOG, [...base, ...extra], { encoding: "utf8" });
     if (probe.status !== 0 || !probe.stdout) continue; // fail open, like the overlap guard
     let items = [];
     try { items = eventsOf(probe.stdout); } catch { items = []; }
-    for (const e of items) if (e && e.id && eventCarriesRef(e, bookingRef)) found.set(e.id, e);
+    for (const e of items) if (e && e.id && eventCarriesRef(e, bookingRef)) found.set(e.id, { ...e, _cal: cal });
   }
   if (found.size && bookingDupOk.trim().length < MIN_OVERLAP_OK_CHARS) {
     die([
-      `REFUSED: booking ${bookingRef} is already on "${calendar}":`,
+      `REFUSED: booking ${bookingRef} is already on the owner's calendar:`,
       "",
       ...[...found.values()].map((e) => {
         const start = e.start?.dateTime || e.start?.date || "?";
         const end = e.end?.dateTime || e.end?.date || "?";
-        return `  · "${e.summary || "(untitled)"}"  ${start} → ${end}  (id: ${e.id})`;
+        return `  · "${e.summary || "(untitled)"}"  ${start} → ${end}  (id: ${e.id}, calendar: ${e._cal})`;
       }),
       "",
       "Same confirmation number = same booking. If the email you are handling",
       "changes it (new date, time, place), MOVE that event — do not add a second:",
-      `  jori-calendar update <eventId> --calendar ${calendar} --from-confirmation <gmail messageId> --booking-ref ${bookingRef} --from <new start> --to <new end> [--location/--description …]`,
+      `  jori-calendar update <eventId> --calendar <its calendar, listed above> --from-confirmation <gmail messageId> --booking-ref ${bookingRef} --from <new start> --to <new end> [--location/--description …]`,
       "If it is a reminder or a repeat of the same confirmation, the event is already right.",
       "",
       "Only if this one booking genuinely needs two separate events (e.g. two",

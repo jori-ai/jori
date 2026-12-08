@@ -40,6 +40,7 @@ import { ListToolsRequestSchema, CallToolRequestSchema } from "@modelcontextprot
 import { escalationTask, mktApplyTask, postToOps } from "../../lib/email-inbound-oneshot.mjs";
 
 const require = createRequire(import.meta.url);
+const { readAcrossAsync } = require("../../lib/commitment-calendars.cjs");
 const ws = require("../../lib/wiki-store.js");
 const { instance, localConfig } = require("../../lib/instance.cjs");
 const ASSISTANT = require("../../lib/instance.cjs").assistantName(); // the assistant's configured name (lib/instance.cjs)
@@ -121,11 +122,13 @@ export const TOOLS = [
   },
   {
     name: "calendar_list",
-    description: "Read " + OWNER + "'s primary Google Calendar between two RFC3339 timestamps (include the UTC offset). Read-only.",
+    description: "Read " + OWNER + "'s Google Calendar between two RFC3339 timestamps (include the UTC offset). Every calendar that holds " + OWNER + "'s commitments (primary and the property-work one) is read as one. Read-only.",
     schema: { type: "object", properties: { from: { type: "string" }, to: { type: "string" } }, required: ["from", "to"] },
     run: async ({ from, to }) => {
-      const { stdout } = await exec(GOG, ["calendar", "list", "--from", String(from), "--to", String(to), "--max=100", "--json"],
+      const r = await readAcrossAsync(GOG, ["calendar", "list", "--from", String(from), "--to", String(to), "--max=100", "--json"],
         { timeout: 30_000, maxBuffer: 8 << 20, env: { ...process.env, ...(INSTANCE.owner_email ? { GOG_ACCOUNT: INSTANCE.owner_email } : {}) } });
+      if (r.status !== 0) throw r.error || new Error(`gog calendar list failed: ${String(r.stderr || "").slice(0, 200)}`);
+      const { stdout } = r;
       const events = (JSON.parse(stdout).events || []).map((e) => ({
         summary: e.summary, start: e.start, end: e.end, location: e.location, status: e.status,
       }));

@@ -164,10 +164,12 @@ try {
   // The owner's calendar: JORI_CAL_ACCOUNT, else instance owner_email.
   const account = process.env.JORI_CAL_ACCOUNT || instance().owner_email;
   const gog = process.env.GOG_BIN || ["/opt/homebrew/bin/gog", "/usr/local/bin/gog"].find((p) => fs.existsSync(p)) || "gog";
-  const out = execFileSync(gog, ["calendar", "events", `--from=${date}`, `--to=${date}`, "-j",
+  // Every commitment calendar, read as one (lib/commitment-calendars.cjs).
+  const { execAcrossSync } = require("../lib/commitment-calendars.cjs");
+  const out = execAcrossSync(gog, ["calendar", "events", `--from=${date}`, `--to=${date}`, "-j",
     ...(account ? [`--account=${account}`] : []), "--no-input"], { encoding: "utf8", timeout: 6000, stdio: ["ignore", "pipe", "ignore"] });
   const parsed = JSON.parse(out);
-  calEvents = Array.isArray(parsed) ? parsed : (parsed?.items || []);
+  calEvents = Array.isArray(parsed) ? parsed : (parsed?.items || parsed?.events || []);
 } catch {
   calEvents = [];
 }

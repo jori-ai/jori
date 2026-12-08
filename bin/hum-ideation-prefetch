@@ -38,6 +38,8 @@ import { fileURLToPath } from "node:url";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const { instance, agentAddresses, localConfig } = createRequire(import.meta.url)("../lib/instance.cjs");
 const { installRoot } = createRequire(import.meta.url)("../lib/root.cjs");
+// The owner's calendars read as one (primary + the property-work one, 2026-12-08).
+const { readAcross } = createRequire(import.meta.url)("../lib/commitment-calendars.cjs");
 // quiet_rsvp_emails: attendees (lowercase emails) whose unanswered invite is
 // not a signal — they are added to events as an FYI and never RSVP.
 const CFG = localConfig("hum-ideation", { quiet_rsvp_emails: [] });
@@ -51,7 +53,8 @@ const ACCOUNT = instance().owner_email;
 
 function readJson(p) { try { return JSON.parse(fs.readFileSync(p, "utf8")); } catch { return null; } }
 function run(cmd, args) {
-  const r = spawnSync(cmd, args, { encoding: "utf8", timeout: 60000, maxBuffer: 32 * 1024 * 1024 });
+  const opts = { encoding: "utf8", timeout: 60000, maxBuffer: 32 * 1024 * 1024 };
+  const r = cmd === GOG && args[0] === "calendar" ? readAcross(cmd, args, opts) : spawnSync(cmd, args, opts);
   if (r.status !== 0) return { error: (r.stderr || r.error?.message || `exit ${r.status}`).trim().slice(0, 300) };
   try { return JSON.parse(r.stdout); } catch { return { error: "non-JSON output" }; }
 }

@@ -42,6 +42,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from collections import defaultdict
@@ -193,6 +194,20 @@ DEFAULT_TZ_NAME = places_local.instance().get("tz") or "UTC"
 # `--json`, response `{"events": [...]}`). Hard-bounded so a hung gog can never
 # stall the daily collector: any failure degrades the flag to None.
 GOG_BIN = os.environ.get("GOG_BIN") or "/opt/homebrew/bin/gog"
+# The owner's calendars are read as one (primary + the property-work one,
+# 2026-12-08): bin/commitment-calendar-events runs the same gog read on each
+# and prints one merged list. No node found = primary only, as before.
+ONE_CAL = os.path.join(HERE, "commitment-calendar-events")
+NODE_BIN = os.environ.get("NODE_BIN") or next(
+    (p for p in ("/opt/homebrew/bin/node", "/usr/local/bin/node") if os.path.exists(p)), None) \
+    or shutil.which("node")
+
+
+def gog_calendar_argv(args):
+    """`[gog, *args]`, or the same read across every commitment calendar."""
+    if NODE_BIN and os.path.exists(ONE_CAL):
+        return [NODE_BIN, ONE_CAL, GOG_BIN, *args]
+    return [GOG_BIN, *args]
 GOG_CALENDAR_ACCOUNT = places_local.instance().get("owner_email") or ""
 CALENDAR_LIST_TIMEOUT_SECS = 15
 CALENDAR_LIST_MAX_EVENTS = 250
@@ -941,11 +956,11 @@ def fetch_calendar_events(target_date, tz):
                                    time(0, 0, 0), tzinfo=tz)
         fmt = "%Y-%m-%dT%H:%M:%SZ"
         proc = subprocess.run(
-            [GOG_BIN, "calendar", "list",
+            gog_calendar_argv(["calendar", "list",
              *(["--account", GOG_CALENDAR_ACCOUNT] if GOG_CALENDAR_ACCOUNT else []),
              "--from", day_start.astimezone(timezone.utc).strftime(fmt),
              "--to", day_end.astimezone(timezone.utc).strftime(fmt),
-             f"--max={CALENDAR_LIST_MAX_EVENTS}", "--json", "--no-input"],
+             f"--max={CALENDAR_LIST_MAX_EVENTS}", "--json", "--no-input"]),
             capture_output=True, text=True,
             stdin=subprocess.DEVNULL,
             timeout=CALENDAR_LIST_TIMEOUT_SECS,

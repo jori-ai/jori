@@ -27,6 +27,8 @@ const CFG = exerciseConfig();
 const TZ = CFG.tz;
 // gog: $GOG_BIN, else a package-manager install (launchd's PATH has neither), else PATH.
 const GOG = process.env.GOG_BIN || ['/opt/homebrew/bin/gog', '/usr/local/bin/gog'].find((p) => fs.existsSync(p)) || 'gog';
+// Reads the owner's calendars as one (lib/commitment-calendars.cjs).
+const ONE_CAL = path.join(__dirname, 'commitment-calendar-events');
 // The only sanctioned calendar-write path — see bin/jori-calendar.
 const CAL = installTools('bin/jori-calendar');
 const JORI_SEND = installTools('bin/jori-send-curl');
@@ -237,9 +239,12 @@ function getTodayEvents(dateStr, etOffset) {
   let lastFetchError = null;
 
   for (let attempt = 1; attempt <= CAL_FETCH_ATTEMPTS; attempt++) {
-    let result = run(`"${GOG}" ${accountFlag} calendar events primary --from "${from}" --to "${to}" -j`);
+    // Every commitment calendar (primary + the property-work one) is read as
+    // one: a walkthrough on the other calendar blocks a workout just the same.
+    const across = `"${process.execPath}" "${ONE_CAL}" "${GOG}"`;
+    let result = run(`${across} ${accountFlag} calendar events primary --from "${from}" --to "${to}" -j`);
     if (result.status !== 0) {
-      result = run(`"${GOG}" calendar events primary --from "${from}" --to "${to}" -j`);
+      result = run(`${across} calendar events primary --from "${from}" --to "${to}" -j`);
     }
     if (result.status === 0) {
       try {

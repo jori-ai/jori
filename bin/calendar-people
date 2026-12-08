@@ -11,6 +11,7 @@
 const fs = require("node:fs");
 const { execFileSync } = require("node:child_process");
 const cal = require("../lib/calendar-people.js");
+const { execAcrossSync } = require("../lib/commitment-calendars.cjs");
 
 const args = process.argv.slice(2);
 const cmd = args[0];
@@ -75,7 +76,8 @@ function day(ms) {
 function readWindow(fromMs, toMs) {
   const acct = cal.account();
   if (!acct) throw new Error("no calendar account (instance owner_email or calendar-people.json account)");
-  const out = execFileSync(
+  // Every commitment calendar (primary + the property-work one), read as one.
+  const out = execAcrossSync(
     GOG,
     ["calendar", "list", "primary", "--account", acct, "--from", new Date(fromMs).toISOString(), "--to", new Date(toMs).toISOString(), "--all-pages", "--max=2500", "--json", "--results-only"],
     { encoding: "utf8", maxBuffer: 256 * 1024 * 1024, timeout: 180_000, env: { ...process.env, GOG_ACCOUNT: acct } },

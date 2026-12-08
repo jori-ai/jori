@@ -2847,7 +2847,10 @@ function buildSituation() {
   // trumps most other candidates).
   let upcomingEvents = [];
   try {
-    const raw = shSafe(`${process.env.GOG_BIN || '/opt/homebrew/bin/gog'} calendar list ${OWNER_EMAIL ? `--account ${OWNER_EMAIL} ` : ''}--days 1 --max 20 --json 2>/dev/null`) || '';
+    // Every commitment calendar, read as one (lib/commitment-calendars.cjs).
+    const r = require('../lib/commitment-calendars.cjs').readAcross(process.env.GOG_BIN || '/opt/homebrew/bin/gog',
+      ['calendar', 'list', ...(OWNER_EMAIL ? ['--account', OWNER_EMAIL] : []), '--days', '1', '--max', '20', '--json'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const raw = r.status === 0 ? r.stdout || '' : '';
     const data = JSON.parse(raw || '{}');
     const events = data?.events || data?.items || [];
     const now = Date.now();

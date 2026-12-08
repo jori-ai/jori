@@ -44,6 +44,7 @@ const { execFileSync } = require("node:child_process");
 const presence = require("../lib/presence.js");
 const { zonedMidnightMs, addDays } = require("../lib/day-window.js");
 const { instance } = require("../lib/instance.cjs");
+const { execAcrossSync } = require("../lib/commitment-calendars.cjs");
 
 const LOOKBACK_DAYS = 90;
 const MAX_RESULTS = 2500; // gog/Google API ceiling — never rely on the default 10
@@ -167,7 +168,8 @@ async function main() {
   try {
     // The calendar account: JORI_CAL_ACCOUNT, else the owner's address, else gog's default.
     const account = process.env.JORI_CAL_ACCOUNT || instance().owner_email;
-    const out = execFileSync("gog", ["calendar", "list", ...(account ? ["--account", account] : []),
+    // Every commitment calendar, read as one (lib/commitment-calendars.cjs).
+    const out = execAcrossSync("gog", ["calendar", "list", ...(account ? ["--account", account] : []),
       "--from", addDays(o.date, -LOOKBACK_DAYS), "--to", addDays(o.date, 1),
       `--max=${MAX_RESULTS}`, "--json"], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
     events = JSON.parse(out).events || [];

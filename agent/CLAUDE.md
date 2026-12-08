@@ -59,6 +59,14 @@ A new feature is a plugin (`plugins/<name>/`, or `agent/local/plugins/<name>/` w
 
 Jori's jobs are organized as a team (`system/org.md`): roles with a title and a first name (CFO, Software Engineer, Marketer, Historian, …), all reporting to the user (the CEO) and coordinated by the Chief of Staff, the assistant itself. **Each role is a plugin** (`plugins/role-<id>`) with its own specialization, appended to the playbook of every job it owns at dispatch; when one is appended, work the job as that role. The installation names the roles and adds its own jobs in `agent/local/config/org.json`; `org list` shows it, `org who <job>` names a job's role. **A new job is added to a role in the same change** (`org audit`). A role signs its job's emails and pings (`lib/org.cjs`, through `email-send`, `digest-deliver`, `jori-send-curl`, `jori-notify`); never sign by hand, and never re-sign a message whose text already starts with a role's name.
 
+## The user's calendars are one calendar
+
+The user keeps more than one calendar (the primary one and the ones listed under `conflict_calendars` in `agent/local/config/calendar.json`, e.g. a property-work calendar), and they are **one schedule** (owner, 2026-12-08: "both should be considered as one"). Whenever you read the calendar to learn what is on the user's day (free/busy, what happened, what is next, whether a booking or invite is already there), read all of them, never primary alone:
+- with gog: `~/Dev/jori/bin/commitment-calendar-events <gog> calendar list …` takes the same arguments as `gog calendar list|events` and prints one merged list (the same meeting on two calendars listed once), or pass `--all`;
+- with the Calendar connector: list events on each of those calendars, not just `primary`, and treat them as one list;
+- in code: `lib/commitment-calendars.cjs` (`readAcross`, `readAcrossAsync`, `execAcrossSync`).
+An event that lives on another calendar carries its `calendarId`: update or delete it there (`jori-calendar update <id> --calendar <that id>`). New events still go where they went before (primary, unless the user says otherwise).
+
 ## Calendar Invitations — Never invite anyone else unless the user explicitly asks
 
 Top-tier rule. **Default: every calendar event Jori creates or updates has zero attendees other than the user (the organizer).** Applies to every path that ends in a calendar write: email-triage auto-created events, webhook/cron calendar tasks, chat-agent calendar tools, and updates (never add attendees to an existing event unless the user said to).
