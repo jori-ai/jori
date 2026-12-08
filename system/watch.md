@@ -94,7 +94,7 @@ State: `watch_rules.review` (JSON per watch: per occurrence the baseline, the do
 - A match is also held while its re-check waits its turn, while a re-check question is open, during a `wait`, or until a re-check's later time (§ Waiting on Y).
 - **notify** → `jori-send-curl --intent watch:<id> --evidence-as-of live` on chat; the precheck stays on. The message is the rule's `notify` text, a re-check's `note` when there is one, plus one line naming what set it off. A failed send is retried next tick (the match stays unfired).
 - **email** → `bin/email-send` to the owner (Jori's identity, straight into the inbox). `{"subject": "…"}` sets the subject; `{"subject_from": "event"}` uses the triggering event's summary, so the inbox line says what happened. The body is `email.body` (or `notify`) plus the event summary. A failed email with no other action sent is retried next tick, like a failed chat send.
-- **task** → `gog tasks add @default`.
+- **task** → `gog tasks add @default`, unless the task this watch's last firing added is still open under the same title: then that task is reused (`openTaskOf`; the page log says `task already open`). Ticked off or deleted, the next firing adds a new one.
 - **agent** → a `task` POST to ops-light (job-routing `watch-action`) that points at `jobs/watch-action.md` and carries the watch, its memory pages, the trigger and the instruction. Use it when the action needs judgment or tools beyond a reminder.
 - `recurrence: once` → the rule goes `done` after its first firing; `each` → it stays armed (one firing per distinct candidate) until retired or `expires_at`.
 - Every firing appends `- <local time> — fired (<actions>): <what happened>` to the page's `## Watch log`.
