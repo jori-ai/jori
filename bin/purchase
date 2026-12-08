@@ -23,6 +23,11 @@
 //       printed: it reports which fields took. --add then clicks the form's own
 //       "Add Card"/"Continue" button (never Pay / Place Order). --shot writes a
 //       screenshot with the card hidden.
+//   purchase evidence [--why "<text>"]
+//       Run for you after any step above refuses on a live page: saves the page's text
+//       and a card-hidden screenshot under data/purchases/evidence/ and adds the page's
+//       own message to last-error.json (so `purchase-queue done` records it). The
+//       executor does the same when a Place Order click changes nothing.
 //   purchase shot <png|jpg>
 //       Screenshot of the shop tab with every card field and payment frame
 //       covered. Use it instead of `cdp.py shot` once a card has been typed.
@@ -42,7 +47,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { installRoot } from "../lib/root.cjs";
 
@@ -66,7 +72,28 @@ const argv = process.argv.slice(2);
 const cmd = argv[0];
 const flag = (n, d = null) => { const i = argv.indexOf(`--${n}`); return i > -1 ? argv[i + 1] : d; };
 const out = (o) => console.log(JSON.stringify(o, null, 2));
-const die = (msg, code = 1) => { console.error(`purchase: ${msg}`); process.exit(code); };
+// A refusal is also written to data/purchases/last-error.json, so `purchase-queue
+// done` can record why a request ended even when the agent forgot to say.
+const EVIDENCE_CMDS = new Set(["request", "card", "fill", "click", "type"]);
+const die = (msg, code = 1) => {
+  console.error(`purchase: ${msg}`);
+  if (code !== 64) try { // 64 is a usage slip, not a reason an order stopped
+    const f = path.join(ROOT, "data/purchases/last-error.json");
+    fs.mkdirSync(path.dirname(f), { recursive: true });
+    // lang-regex-ok: strips a URL's query/fragment (it can carry a session token) from a refusal message
+    const message = String(msg).replace(/(https?:\/\/[^\s?#]+)[?#]\S*/g, "$1").slice(0, 400);
+    fs.writeFileSync(f, JSON.stringify({ at: new Date().toISOString(), cmd, code, message }));
+  } catch {}
+  // A step that failed on a live page keeps what the page showed (see `evidence`
+  // below). Best effort, bounded, and never from inside itself.
+  if (EVIDENCE_CMDS.has(cmd) && ![64, 4].includes(code) && !process.env.JORI_PURCHASE_NO_EVIDENCE) {
+    try {
+      spawnSync(process.execPath, [fileURLToPath(import.meta.url), "evidence", "--why", `${cmd}: ${String(msg).slice(0, 200)}`],
+        { env: { ...process.env, JORI_PURCHASE_NO_EVIDENCE: "1" }, stdio: "ignore", timeout: 45000 });
+    } catch {}
+  }
+  process.exit(code);
+};
 
 async function rest(pathq, { method = "GET", body, prefer } = {}) {
   const r = await fetch(`${BASE}/rest/v1/${pathq}`, {
@@ -106,21 +133,20 @@ async function request() {
 
   const tab = await B.workingTab();
   const s = await B.connect(tab);
-  let shot, page;
+  let shot, page, cardCheck = null;
   try {
     page = await B.pageState(s);
     if (!P.hostMatchesSite(page.url, draft.site)) die(`shop tab is on ${page.url}, not ${draft.site}`, 3);
     let match = P.pageMatchesItem(page.text, draft);
-    // A card typed into a processor's frame (purchase card) is not in the
-    // page's text; the frame's own number field can vouch for the last 4.
+    // A card typed into a processor's frame (purchase card), or a saved card the
+    // merchant draws in a frame of its own (Ticketmaster), is not in the page's
+    // text; a visible card frame can vouch for the last 4 (lib/shop-card.mjs).
     const cardMiss = `card ending ${draft.card.last4}`;
     if (!match.ok && match.missing.includes(cardMiss)) {
-      const s2 = await B.connect(tab);
-      let inFrame = false;
-      try { inFrame = await C.cardNumberEndsWith(s2, { site: draft.site, last4: draft.card.last4 }); } catch { inFrame = false; } finally { s2.close(); }
-      if (inFrame) { const missing = match.missing.filter((m) => m !== cardMiss); match = { ok: missing.length === 0, missing }; }
+      cardCheck = await C.frameVouchesForCard(() => B.connect(tab), { site: draft.site, last4: draft.card.last4 });
+      if (cardCheck.ok) { const missing = match.missing.filter((m) => m !== cardMiss); match = { ok: missing.length === 0, missing }; }
     }
-    if (!match.ok) die(`the review page does not show: ${match.missing.join("; ")}. Re-read the page; do not loosen the item.`, 3);
+    if (!match.ok) die(`the review page does not show: ${match.missing.join("; ")}${cardCheck?.detail ? ` (${cardCheck.detail})` : ""}. Re-read the page; do not loosen the item.`, 3);
     const btn = await B.describeSelector(s, selector);
     if (!btn?.ok) die(`--place-selector must match exactly one visible, enabled element (matched ${btn?.count ?? 0})`, 3);
     // The picture on the user's phone never shows a card number: card fields and
@@ -148,7 +174,7 @@ async function request() {
     catch (e) { return { data: null, error: e }; }
   } }) };
   const push = await sendPurchaseApprovalPush(supa, { purchaseId: id, body: P.summarize(req.item) });
-  out({ id, status: "pending", summary: P.summarize(req.item), expires_at: new Date(req.expiresAt).toISOString(), push });
+  out({ id, status: "pending", summary: P.summarize(req.item), expires_at: new Date(req.expiresAt).toISOString(), card_seen: cardCheck?.via || "page-text", push });
 }
 
 // ── status / wait / cancel ─────────────────────────────────────────────────
@@ -286,6 +312,29 @@ async function shotCmd() {
     fs.writeFileSync(file, m.data);
     out({ path: file, url: tab.url, covered: m.masked });
   } finally { s.close(); }
+}
+
+// ── evidence (what the page showed when a step failed) ─────────────────────
+// Run by die() after a refusal on a live page: saves the page's text and a
+// card-hidden screenshot under data/purchases/evidence/, and adds the page's own
+// message to last-error.json so `purchase-queue done` puts it on the request's
+// reason. Never fails loudly; a missing tab is simply no evidence.
+async function evidenceCmd() {
+  const lastErr = path.join(ROOT, "data/purchases/last-error.json");
+  let s;
+  try {
+    s = await B.connect(await B.workingTab());
+    const ev = await C.captureEvidence(s, { id: `step_${new Date().toISOString().replace(/[:.]/g, "-")}`, why: flag("why", "") });
+    try {
+      const le = JSON.parse(fs.readFileSync(lastErr, "utf8"));
+      if (ev.message) le.page_message = ev.message;
+      if (ev.text_path) le.evidence = ev.text_path;
+      if (ev.shot_path) le.evidence_shot = ev.shot_path;
+      fs.writeFileSync(lastErr, JSON.stringify(le));
+    } catch {}
+    out({ message: ev.message, text: ev.text_path, shot: ev.shot_path, shot_error: ev.shot_error });
+  } catch (e) { out({ evidence: null, reason: e.message }); }
+  finally { s?.close(); }
 }
 
 function cardPass(last4, field) {
@@ -439,7 +488,7 @@ async function typeCmd() {
   out({ typed: selector, chars: [...text].length });
 }
 
-const CMDS = { request, status, wait, cancel, fill, card, shot: shotCmd, otp, pair, session, click: clickCmd, type: typeCmd };
+const CMDS = { request, status, wait, cancel, fill, card, shot: shotCmd, evidence: evidenceCmd, otp, pair, session, click: clickCmd, type: typeCmd };
 if (!CMDS[cmd]) {
   const lines = fs.readFileSync(new URL(import.meta.url), "utf8").split("\n").slice(1);
   console.error(lines.slice(0, lines.findIndex((l) => !l.startsWith("//"))).map((l) => l.replace(/^\/\/ ?/, "")).join("\n"));

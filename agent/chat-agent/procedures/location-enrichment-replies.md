@@ -53,5 +53,7 @@ bin/findme note <visit_id> "<the activity, in the user's words>"
 
 Ask where it was only if nothing on the row names a candidate (a `saved_place_candidates` entry, a calendar event, a photo); otherwise let the naming ladder do it and the daily summary will say "probably X".
 
+**A typed reply to a stop CARD names its own visit (2026-12-03).** A choice card of kind `location_stop` / `location_ask` (`bin/segment-ask`, hum's location ask: "Looking back to this morning, around 09:39 ... where was this?") carries the visit id as its `ref`. A tap is filed in code; when the user TYPES an answer threaded to the card ("On the ferry"), your message opens with a `[Stop question <visit_id>]` line (`lib/card-reply-hint.mjs`). That reply answers THAT stop: file it with `bin/findme resolve <visit_id> "<their words>"` (extra prose through `findme note <visit_id> "…"`), and never with `hum-answer` against whichever hum question happens to be pending. Once the stop is resolved nothing asks about it again; an answer filed against the wrong thing leaves the stop open, and it is asked again. The user had already answered and had to say so. `bin/choice list` now shows such a reply as `typed:` (a tap is `tapped:`), and the card counts as answered.
+
 Never resolve an enrichment pending silently — always acknowledge with a short confirmation.
 

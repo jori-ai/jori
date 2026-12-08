@@ -164,3 +164,18 @@ test("a walk block takes the name he gave it over the one its geometry gave", ()
   assert.equal(untold.title, "Walk to לב תל-אביב");
   assert.equal(untold.certainty, "known");
 });
+
+// A dwell the half-hour bar would hide, which a queued "what was this?" question is
+// still open about, is drawn "unlabeled": its only name is the street address the
+// phone gave it, so the header neither hedges a venue nor asserts one.
+test("a dwell with a question open about it is unlabeled, not a hedged street address", () => {
+  const dwell = { ...guessLunch, open_question_dwell: "pending-enrich-x",
+    place: { name: "1 Example Ave", source: "spine_dwell", confidence: 0.85 } };
+  const p = computeProvenance(dwell, {});
+  assert.equal(p.certainty, "none");
+  assert.equal(p.title, null);
+  assert.deepEqual(p.alternatives, []);
+  const named = computeProvenance(dwell, { confirmedName: "Corner Market" });
+  assert.equal(named.tier, "CONFIRMED", "the user's word outranks the open question");
+  assert.equal(named.display_name, "Corner Market");
+});

@@ -44,6 +44,7 @@ $P list --json
 | `ledger.tasks[]` | The project task ledger: every open task and those closed in the last 14 days (`id`, `project`, `title`, `owner` user/jori/other, `due`, `status`, `why`, `slips`, `jori` {mode, size, state, approved, result}, `on_task_list`). |
 | `ledger.slipped[]` | The user's open tasks past their date that have not been followed up in the last week (`days_late`, `times_slipped`). |
 | `ledger.deep_review[]` | Tonight's deep-review rotation: the active and upcoming projects reviewed longest ago. |
+| `ledger.refresh[]` | Projects whose outside tracker changed since their page was last written (`project`, `queued_at`, `updates[]`: `at`, `source`, `subject`, `text`), recorded by that tracker's tool with `projects update add`. Each update is newer evidence than anything else in the bundle about that project: refresh these pages first (Step 5). |
 | `ledger.work_budget` | Jori's project-work lane: `share` of the weekly allowance spent in 7 days against its `cap`. |
 | `weekday` | Tonight's weekday (Sunday = the weekly review, Step 8). |
 | `deep_all` | `true` on an on-demand run (`projects-trigger --deep-all`): every live project is in `ledger.deep_review`, and the point of the run is the deep review, above all the work Jori can take on. Do Step 4 for all of them; skip the Sunday email. |
@@ -83,6 +84,8 @@ Granularity: one page per thing the user would name as one effort. A product wit
 $P task list --project <id> --all          # this project's tasks
 ```
 
+**Loose items are not this job's:** ledger entries whose `type` is `promise`, `plan-step` or `waiting` (often with no project) belong to the agenda and promise audit. Leave them alone: never close, drop, adopt, re-date or follow up on them here.
+
 **Before anything else, check the ledger's tasks for page-safe titles:** any open task whose title (and no `page_title`) carries a health detail, or an amount while `money_on_pages` is off, gets one now with `$P task update <pt-id> --page-title "…"`.
 
 **Every live project, every night** (`active` and `upcoming`), from the bundle:
@@ -102,8 +105,9 @@ $P task list --project <id> --all          # this project's tasks
    - **Owner.** `user` for what only the user can do or decide; `jori` for work Jori does itself; `other` (`--who`) for something waiting on another person (dated: when it is expected; the user's follow-up with that person, if any, is a user task).
    - **What Jori can do** (`--jori`): `autonomous` when the work is **internal**: it involves no other person and changes nothing outside Jori, the user's own repositories (a branch and a draft PR) and the user's own Drive (an unshared document), e.g. code for a project's app, a draft, a comparison, research, a checklist. `needs_ok` when Jori could do it but it is large, touches another person (a draft message to someone is still `needs_ok`; sending it is the user's), or spends money or a scarce resource. `no` for the rest. A task Jori does itself is `--owner jori` (dated: when it will be ready), and its `--plan` opens with the team role whose domain it is (`org list`: "Software Engineer: …", "CFO: …"), which `project-work` works as and credits; a `needs_ok` task stays the user's until they say yes. Size honestly: `small` (an hour of focused work, one or two files), `medium` (a few hours, one component), `large` (a new capability or several components).
    - Do not invent work. A task the evidence does not support is left out; a page with nothing open stays empty.
-4. **Re-date** a task whose date no longer fits (the project's date moved, a dependency is late): `$P task update <pt-id> --due <date>`. Never quietly push a slipped task's date: that is the user's call (Step 7).
-5. **Close Jori's reviewed work**: a Jori task in state `review` whose "Review Jori's …" task the user completed, or whose PR merged, is `done`; if the user asked for changes (chat, a PR comment), reopen it with `--plan` naming the change.
+4. **Move** a task filed under the wrong project, or one that belongs to a project created since: `$P task update <pt-id> --project <id>` (the same item stays on the user's list).
+5. **Re-date** a task whose date no longer fits (the project's date moved, a dependency is late): `$P task update <pt-id> --due <date>`. Never quietly push a slipped task's date: that is the user's call (Step 7).
+6. **Close Jori's reviewed work**: a Jori task in state `review` whose "Review Jori's …" task the user completed, or whose PR merged, is `done`; if the user asked for changes (chat, a PR comment), reopen it with `--plan` naming the change.
 
 **Deep review** — for each project in `ledger.deep_review` (a rotation, so every project gets this about once a week), stop and think it through before writing: what is the goal, what is the critical path to it, what is the **single next action that moves it most**, what is blocked and on whom, what could go wrong given the dates. Then make the tasks say so: the critical next step exists with a sensible date; a blocked one names the blocker; a risk worth acting on becomes a task. **And ask what the team can take off the user's plate:** for each open task of the user's on these projects, is there a piece Jori could do now without anyone else (research the options, draft the document or message, compare the quotes, write the code)? If so, add it as its own `--owner jori` task (`autonomous`, or `needs_ok` when it touches another person or is large) with a `--plan`, so the user's task gets easier and `project-work` has real work. A deep review that finds nothing for Jori to do says why in the run log. Write one dated line in `## Lately` only if the review changed the plan. Then `$P reviewed <pid>`.
 
@@ -134,7 +138,15 @@ The block (headings exactly as written here; the first two are required, and `wr
 - **`## Related`** (when any): other wiki pages about this project or a parent one, `[[id|Name]]`.
 - **`## Open`** (when any): what is not known.
 
-- **`## Tasks`** is written by code from the ledger every time the block is saved. Do not write it; anything under that heading in your section is replaced.
+- **`## Tasks`** and **`## Just in`** are written by code from the ledger every time the block is saved. Do not write them; anything under those headings in your section is replaced.
+
+**Pages in `ledger.refresh` first.** Each queued update is a change the project's own tracker recorded today (a firm's stage moved, a visit date set, a quote in): fold it into the sections it changes (a date into `## Coming up`, what happened into `## Lately`, a need met or a new one in `## What you might need`), close or add the tasks it settles (Step 4), and drop whatever it makes stale (a walkthrough listed as unconfirmed that is now confirmed). Then, after `write-section`, mark the page caught up:
+
+```bash
+$P update fold --project <id> --through <the bundle's generated_at>
+```
+
+That takes the updates you read off `## Just in` and the queue; one recorded after the bundle was gathered stays for the next night. Fold only a page you rewrote tonight; a project whose page you could not write stays queued for the next night.
 
 Rules for every line:
 - **Start from the current block, never from scratch.** What the dream or the user corrected stays corrected unless newer evidence overturns it; a `(dream: …)` line is never dropped for being absent from tonight's sources.
@@ -217,7 +229,7 @@ Then `digest-deliver` with `--pointer "<the most important thing slipping or due
 ## Guardrails
 
 - **Wiki, the task ledger and the hum reservoir only.** Never create, edit or complete a calendar event; never call `gog` (the user's task list changes only through the ledger, by `projects-task-sync`); never message anyone but the run email.
-- Writes go only through `projects write-section|create|reviewed`, `projects task …`, `wiki-people concept-add`, `hum-ideas-append` and the Step 8 `digest-deliver`. Never hand-edit the block markers, never edit text outside the block on an existing page (other writers own it), never touch `day`/`week`/`month` or `pin_locked` pages (`write-section` refuses them; ask instead).
+- Writes go only through `projects write-section|create|reviewed`, `projects task …`, `projects update fold`, `wiki-people concept-add`, `hum-ideas-append` and the Step 8 `digest-deliver`. Never hand-edit the block markers, never edit text outside the block on an existing page (other writers own it), never touch `day`/`week`/`month` or `pin_locked` pages (`write-section` refuses them; ask instead).
 - Never delete, merge or retire a project page; a finished project is `done`.
 - No health specifics, contact details or verbatim message text on a page; financial specifics only per `settings.money_on_pages`, and never account numbers.
 - Rule #0b: deciding what is one project and what the user meant is your judgment as a model; never add keyword matching over titles to this pipeline.

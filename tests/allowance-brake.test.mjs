@@ -60,7 +60,8 @@ it("holds a listed job when the week is on pace past the threshold, and records 
 it("holds a job without a release label but keeps no record for it", () => {
   const fx = fixture({ points: HOT });
   assert.equal(run(fx, ["check", "dream-deep"]).rc, 3);
-  assert.equal(fs.existsSync(fx.state), false);
+  const st = fs.existsSync(fx.state) ? JSON.parse(fs.readFileSync(fx.state, "utf8")) : {};
+  assert.equal((st.held || {})["dream-deep"], undefined, "no hold is recorded");
 });
 
 it("runs when the pace stays under the threshold", () => {
@@ -443,4 +444,316 @@ it("without auto_cheaper the same week still asks", () => {
   const fx = fixture({ points: WARM, config: GOV });
   const r = run(fx, ["check", "chat-build", "--json"]);
   assert.equal(r.rc, 3, r.out);
+});
+
+// ─── Small runs on the last day (the installation's standing choice) ────────
+// Inside the final_day window an important job whose run is under
+// final_day.small_share of the week runs on the usual model without a card,
+// unless the week, with it on, would reach final_day.small_ceiling.
+const SMALL = {
+  threshold: 0.95,
+  final_day: { hours: 24, threshold: 0.90, small_share: 0.005, small_ceiling: 0.98 },
+  jobs: {
+    "tiny": { importance: "important", cost_estimate: 0.002, release_label: "ai.test.tiny" },
+    "medium": { importance: "important", cost_estimate: 0.04 },
+    "unknown": { importance: "important" },
+    "tiny-optional": { importance: "optional", cost_estimate: 0.002 },
+  },
+};
+
+it("last day: a small important run goes ahead without a card while the week stays under the ceiling", () => {
+  const fx = fixture({ points: LAST_DAY, config: SMALL });
+  const r = run(fx, ["check", "tiny", "--json"], LAST_DAY_NOW);
+  assert.equal(r.rc, 0, r.out);
+  assert.equal(r.json.decision, "run");
+  assert.equal(r.json.small, true);
+  assert.equal(r.json.threshold, 0.90);
+  const st = fs.existsSync(fx.state) ? JSON.parse(fs.readFileSync(fx.state, "utf8")) : {};
+  assert.equal((st.questions || []).length, 0, "no card");
+  assert.equal((st.held || {}).tiny, undefined, "not held");
+});
+
+it("last day: past the brake but on a slow pace, a small run still goes ahead", () => {
+  // 0.90 -> 0.91 over 22h: past the 90% last-day brake, on pace for ~92%.
+  const fx = fixture({ points: [["2026-11-03T13:00:00Z", 0.90], ["2026-11-04T11:00:00Z", 0.91]], config: SMALL });
+  const r = run(fx, ["check", "tiny", "--json"], LAST_DAY_NOW);
+  assert.equal(r.rc, 0, r.out);
+  assert.equal(r.json.small, true);
+});
+
+it("last day: a small run is asked about when the week is on track to reach the ceiling", () => {
+  // 0.88 -> 0.95 over 22h: ~7.6%/day, 16h left, so on pace for about 100%.
+  const fx = fixture({ points: [["2026-11-03T13:00:00Z", 0.88], ["2026-11-04T11:00:00Z", 0.95]], config: SMALL });
+  const r = run(fx, ["check", "tiny", "--json"], LAST_DAY_NOW);
+  assert.equal(r.rc, 3, r.out);
+  assert.match(r.json.reason, /asked you/); // lang-regex-ok: asserts the governor's own output, not the user's words
+  assert.ok(r.json.paced_projection >= 0.98, `paced ${r.json.paced_projection}`);
+});
+
+it("last day: a bigger run, one with no cost history, and an optional job are handled as before", () => {
+  const fx = fixture({ points: LAST_DAY, config: SMALL });
+  assert.match(run(fx, ["check", "medium", "--json"], LAST_DAY_NOW).json.reason, /asked you/); // lang-regex-ok: the governor's own output
+  assert.match(run(fx, ["check", "unknown", "--json"], LAST_DAY_NOW).json.reason, /asked you/); // lang-regex-ok: the governor's own output
+  const opt = run(fx, ["check", "tiny-optional", "--json"], LAST_DAY_NOW);
+  assert.equal(opt.rc, 3, "optional jobs are still held without asking");
+  assert.equal(opt.json.small, undefined);
+});
+
+it("a small run is still asked about earlier in the week, and without the setting on the last day", () => {
+  const early = fixture({ points: HOT, config: SMALL });
+  const e = run(early, ["check", "tiny", "--json"]);
+  assert.equal(e.rc, 3, e.out);
+  assert.match(e.json.reason, /asked you/); // lang-regex-ok: the governor's own output
+  const off = fixture({ points: LAST_DAY, config: { ...SMALL, final_day: { hours: 24, threshold: 0.90 } } });
+  const o = run(off, ["check", "tiny", "--json"], LAST_DAY_NOW);
+  assert.equal(o.rc, 3, o.out);
+  assert.equal(o.json.small, undefined);
+});
+
+// ─── The first day after a reset is priced from the last completed week ────
+// check and release keep the price of the window they watch (ledger spend since
+// the brake first saw it / the utilization it moved); when the window resets, a
+// week that moved enough becomes last_week_price, the stand-in for the young window.
+function ledger(fx, rows) {
+  const dir = path.join(fx.logs, "ephemeral-forks");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "job-costs.ndjson"), rows.map((x) => JSON.stringify(x)).join("\n") + "\n");
+}
+const NEXT_RESET = Date.parse("2026-11-12T03:00:00Z") / 1000;
+
+it("prices the first day after a reset from the week before, not the config's stand-in", () => {
+  // First look at the window (Nov 1 08:00, week at 0.45): nothing to price yet.
+  const fx = fixture({ points: [["2026-10-31T09:00:00Z", 0.40], ["2026-11-01T08:00:00Z", 0.45]], config: { ...GOV, usd_per_allowance: 5000 } });
+  ledger(fx, [
+    { ts: "2026-11-01T12:00:00Z", source: "dream", total_cost_usd: 100 },
+    { ts: "2026-11-02T06:00:00Z", source: "hum", total_cost_usd: 200 },
+    { ts: "2026-11-02T07:00:00Z", source: "hum", total_cost_usd: 100 },
+  ]);
+  run(fx, ["release"], "2026-11-01T08:05:00Z");
+  let st = JSON.parse(fs.readFileSync(fx.state, "utf8"));
+  assert.equal(st.window_price.from_u, 0.45);
+  assert.equal(st.window_price.usd, null);
+  // A day later the week has moved 0.40 since then on $400 of ledger spend: $1000 a week.
+  fs.writeFileSync(path.join(fx.logs, "supervisor-ops", "events.ndjson"), [["2026-11-01T08:00:00Z", 0.45], ["2026-11-02T07:50:00Z", 0.85]]
+    .map(([ts, u]) => JSON.stringify({ ts, kind: "rate_limit_event", rate_limit_info: { unifiedWindows: { seven_day: { utilization: u, resetsAt: RESET } } } })).join("\n") + "\n");
+  run(fx, ["release"]);
+  st = JSON.parse(fs.readFileSync(fx.state, "utf8"));
+  assert.equal(Math.round(st.window_price.usd), 1000);
+  assert.equal(st.last_week_price, undefined, "the week has not reset yet");
+  // After the reset: a young window, which cannot price itself.
+  fs.writeFileSync(path.join(fx.logs, "supervisor-ops", "events.ndjson"), [["2026-11-05T04:00:00Z", 0.01], ["2026-11-05T09:00:00Z", 0.04]]
+    .map(([ts, u]) => JSON.stringify({ ts, kind: "rate_limit_event", rate_limit_info: { unifiedWindows: { seven_day: { utilization: u, resetsAt: NEXT_RESET } } } })).join("\n") + "\n");
+  const later = "2026-11-05T09:10:00Z";
+  run(fx, ["check", "dream", "--json"], later);
+  st = JSON.parse(fs.readFileSync(fx.state, "utf8"));
+  assert.equal(Math.round(st.last_week_price.usd), 1000);
+  assert.equal(st.window_price.resets_at, "2026-11-12T03:00:00.000Z", "a new window is being watched");
+  const s = run(fx, ["status", "--json"], later);
+  assert.equal(s.json.usd_per_allowance.basis, "last week");
+  assert.equal(Math.round(s.json.usd_per_allowance.usd), 1000);
+  assert.match(run(fx, ["status"], later).out, /\$1000 of ledger spend \(last week, the week that reset 2026-11-05\)/); // lang-regex-ok: the governor's own output
+});
+
+it("a week that moved too little, or a price over three weeks old, gives way to the config", () => {
+  const young = fixture({ points: [["2026-11-02T05:00:00Z", 0.05], ["2026-11-02T07:50:00Z", 0.12]], config: { ...GOV, usd_per_allowance: 5000 } });
+  fs.writeFileSync(young.state, JSON.stringify({ last_week_price: { usd: 1000, resets_at: "2026-10-08T03:00:00.000Z" } }));
+  assert.equal(run(young, ["status", "--json"]).json.usd_per_allowance.basis, "config");
+  // The previous window moved only 0.2 since the brake first saw it: not a week's price.
+  const st = { window_price: { resets_at: "2026-10-29T03:00:00.000Z", from: "2026-10-28T10:00:00.000Z", from_u: 0.75, usd: 900, moved: 0.2, at: "2026-10-29T02:00:00.000Z" } };
+  fs.writeFileSync(young.state, JSON.stringify(st));
+  run(young, ["check", "dream"]);
+  const after = JSON.parse(fs.readFileSync(young.state, "utf8"));
+  assert.equal(after.last_week_price, undefined);
+  assert.equal(run(young, ["status", "--json"]).json.usd_per_allowance.usd, 5000);
+});
+
+it("a window that can price itself still uses its own measurement, and a dry-run release writes nothing", () => {
+  const fx = fixture({ points: HOT, config: GOV });
+  ledger(fx, [
+    { ts: "2026-11-01T10:00:00Z", source: "dream", total_cost_usd: 10 },
+    { ts: "2026-11-01T22:00:00Z", source: "dream", total_cost_usd: 10 },
+    { ts: "2026-11-02T05:00:00Z", source: "hum", total_cost_usd: 190 },
+  ]);
+  fs.writeFileSync(fx.state, JSON.stringify({ last_week_price: { usd: 4000, resets_at: "2026-10-29T03:00:00.000Z" } }));
+  const s = run(fx, ["status", "--json"]);
+  assert.equal(s.json.usd_per_allowance.basis, "measured");
+  assert.equal(Math.round(s.json.usd_per_allowance.usd), 1000);
+  const before = fs.readFileSync(fx.state, "utf8");
+  run(fx, ["release", "--dry-run"]);
+  assert.equal(fs.readFileSync(fx.state, "utf8"), before);
+});
+
+// ─── A job that runs on two model families is priced from the one it will use ─
+// chat-build goes to Sonnet when small and to Opus when large: its history has
+// two humps and the median of both reads the dear runs several times too small.
+const TWO_HUMPS = (opusRuns = 4) => [
+  ...[25, 26, 27, 28, 29, 30].map((d) => ({ ts: `2026-10-${d}T10:00:00Z`, source: "chat-build", total_cost_usd: 1, models: ["claude-sonnet-5-5"] })),
+  ...[27, 28, 30, 31].slice(0, opusRuns).map((d) => ({ ts: `2026-10-${d}T16:00:00Z`, source: "chat-build", total_cost_usd: 20, models: ["claude-opus-5-5"] })),
+];
+
+it("--tier prices a run from the job's runs on that model family, and falls back to the whole history without enough of them", () => {
+  const fx = fixture({ points: COOL, config: { ...GOV, usd_per_allowance: 1000 } });
+  ledger(fx, TWO_HUMPS());
+  const none = run(fx, ["check", "chat-build", "--json"]);
+  assert.equal(none.json.estimate.runs, 10);
+  assert.equal(none.json.estimate.share, 0.001, "the median of both humps is the cheap one");
+  assert.equal(none.json.estimate.tier, undefined);
+  const opus = run(fx, ["check", "chat-build", "--tier", "opus", "--json"]);
+  assert.equal(opus.json.estimate.tier, "opus");
+  assert.equal(opus.json.estimate.runs, 4);
+  assert.equal(opus.json.estimate.share, 0.02);
+  const sonnet = run(fx, ["check", "chat-build", "--tier", "Sonnet", "--json"]);
+  assert.equal(sonnet.json.estimate.tier, "sonnet");
+  assert.equal(sonnet.json.estimate.share, 0.001);
+  // Two Opus runs are not a family to price from: the whole history stands.
+  const thin = fixture({ points: COOL, config: { ...GOV, usd_per_allowance: 1000 } });
+  ledger(thin, TWO_HUMPS(2));
+  const t = run(thin, ["check", "chat-build", "--tier", "opus", "--json"]);
+  assert.equal(t.json.estimate.runs, 8);
+  assert.equal(t.json.estimate.tier, undefined);
+  // A tier the governor does not know is no tier at all.
+  const odd = run(fx, ["check", "chat-build", "--tier", "gemma", "--json"]);
+  assert.equal(odd.json.estimate.runs, 10);
+  assert.equal(odd.json.estimate.tier, undefined);
+});
+
+it("last day: a large Opus build is not a 'small run', a small Sonnet one still is", () => {
+  const cfg = { threshold: 0.95, usd_per_allowance: 1000, final_day: { hours: 24, threshold: 0.90, small_share: 0.005, small_ceiling: 0.98 },
+    jobs: { "chat-build": { importance: "important", release_label: "ai.test.build" } } };
+  const fx = fixture({ points: LAST_DAY, config: cfg });
+  ledger(fx, TWO_HUMPS());
+  const small = run(fx, ["check", "chat-build", "--tier", "sonnet", "--json"], LAST_DAY_NOW);
+  assert.equal(small.rc, 0, small.out);
+  assert.equal(small.json.small, true);
+  const big = run(fx, ["check", "chat-build", "--tier", "opus", "--key", "req-1", "--json"], LAST_DAY_NOW);
+  assert.equal(big.rc, 3, big.out);
+  assert.equal(big.json.small, undefined);
+  assert.match(big.json.reason, /asked you/); // lang-regex-ok: the governor's own output
+  assert.equal(JSON.parse(fs.readFileSync(fx.state, "utf8")).questions[0].estimate.share, 0.02);
+  // A caller that passes no tier keeps the old reading: the median of both humps says small.
+  const blindFx = fixture({ points: LAST_DAY, config: cfg });
+  ledger(blindFx, TWO_HUMPS());
+  const blind = run(blindFx, ["check", "chat-build", "--json"], LAST_DAY_NOW);
+  assert.equal(blind.rc, 0, blind.out);
+  assert.equal(blind.json.small, true);
+});
+
+it("a hold keeps its tier, so `release` prices the held run the same way", () => {
+  // 0.75 -> 0.80 over the day: on pace for ~0.94, so a 2% Opus run is over the 95% brake and a 0.1% Sonnet one is not.
+  const fx = fixture({ points: [["2026-11-01T08:00:00Z", 0.75], ["2026-11-02T07:50:00Z", 0.80]], config: { ...GOV, usd_per_allowance: 1000 } });
+  ledger(fx, TWO_HUMPS());
+  const r = run(fx, ["check", "chat-build", "--tier", "opus", "--key", "req-1", "--json"]);
+  assert.equal(r.rc, 3, r.out);
+  assert.equal(JSON.parse(fs.readFileSync(fx.state, "utf8")).held["chat-build"].tier, "opus");
+  // `release` prices the held run from its Opus runs: still over, so not relaunched.
+  assert.ok(!run(fx, ["release", "--dry-run"]).out.includes("would release"));
+  // The same record without its tier is priced from the median of both humps and would be let go.
+  const st = JSON.parse(fs.readFileSync(fx.state, "utf8"));
+  delete st.held["chat-build"].tier;
+  fs.writeFileSync(fx.state, JSON.stringify(st));
+  assert.ok(run(fx, ["release", "--dry-run"]).out.includes("would release chat-build"));
+  // No tier on the check, no key in the record.
+  const plain = fixture({ points: HOT, config: { ...GOV, usd_per_allowance: 1000 } });
+  run(plain, ["check", "chat-build", "--key", "req-1", "--json"]);
+  assert.equal("tier" in JSON.parse(fs.readFileSync(plain.state, "utf8")).held["chat-build"], false);
+});
+
+// ── Step down (config `step_down`): a cheaper model before a pause ───────────
+const SD = { threshold: 0.95, auto_cheaper: true, step_down: { hold_within_h: 24 }, jobs: {
+  "improvement-plan": { importance: "optional", release_label: "ai.test.plan" },
+  "audit": { importance: "optional", tier: "sonnet", floor: "haiku" },
+  "review": { importance: "optional", tier: "sonnet" },
+  "replay": { importance: "optional", step_down: false },
+  "nightly": { importance: "important", release_label: "ai.test.nightly", tier: "sonnet", cheaper: { model: "sonnet", effort: "xhigh" } },
+  "build": { importance: "important", release_label: "ai.test.build" },
+} };
+const MODELS_ENV = fs.readFileSync(path.join(path.dirname(BIN), "..", "agent", "config", "models.env"), "utf8");
+const pinned = (k) => new RegExp(`^${k}=(.+)$`, "m").exec(MODELS_ENV)[1].trim(); // lang-regex-ok: parses our own models.env
+
+it("step-down: an over optional Opus job runs on the pinned Sonnet instead of pausing", () => {
+  const fx = fixture({ points: HOT, config: SD });
+  const r = run(fx, ["check", "improvement-plan", "--json"]);
+  assert.equal(r.rc, 4);
+  assert.equal(r.json.decision, "cheaper");
+  assert.equal(r.json.model, pinned("JORI_MODEL_SONNET"));
+  assert.equal(r.json.tier, "sonnet");
+  assert.equal(r.json.from_tier, "opus");
+  const st = fs.existsSync(fx.state) ? JSON.parse(fs.readFileSync(fx.state, "utf8")) : {};
+  assert.ok(!(st.held && st.held["improvement-plan"]), "no hold recorded");
+});
+
+it("step-down: --tier says which family the run uses; Sonnet steps to Haiku only when the job's floor allows", () => {
+  const fx = fixture({ points: HOT, config: SD });
+  const a = run(fx, ["check", "audit", "--json"]);
+  assert.equal(a.rc, 4);
+  assert.equal(a.json.model, pinned("JORI_MODEL_HAIKU"));
+  assert.equal(a.json.effort, "low");
+  const b = run(fx, ["check", "review", "--json"]);
+  assert.equal(b.rc, 3);
+  assert.match(b.json.reason, /no cheaper model below sonnet/);
+  const c = run(fx, ["check", "improvement-plan", "--tier", "sonnet", "--json"]);
+  assert.equal(c.rc, 3, "an Opus job run on Sonnet this time has nothing cheaper above the floor");
+});
+
+it("step-down: a job that opts out is held as before", () => {
+  const fx = fixture({ points: HOT, config: SD });
+  const r = run(fx, ["check", "replay", "--json"]);
+  assert.equal(r.rc, 3);
+  assert.match(r.json.reason, /does not step down/);
+});
+
+it("step-down: the last resort holds when the week is past the brake by actual usage", () => {
+  const fx = fixture({ points: [["2026-11-01T08:00:00Z", 0.90], ["2026-11-02T07:50:00Z", 0.96]], config: SD });
+  const r = run(fx, ["check", "improvement-plan", "--json"]);
+  assert.equal(r.rc, 3);
+  assert.match(r.json.reason, /even on sonnet/);
+});
+
+it("step-down: the last resort holds when the day's pace reaches 100% within hold_within_h", () => {
+  const fx = fixture({ points: [["2026-11-01T08:00:00Z", 0.80], ["2026-11-02T07:50:00Z", 0.93]], config: SD });
+  const r = run(fx, ["check", "improvement-plan", "--json"]);
+  assert.equal(r.rc, 3);
+  assert.match(r.json.reason, /reaches 100% in about \d+h/);
+});
+
+it("step-down: an important job with auto_cheaper steps down without a card; one already at its floor is asked", () => {
+  const fx = fixture({ points: HOT, config: SD });
+  const b = run(fx, ["check", "build", "--json"]);
+  assert.equal(b.rc, 4);
+  assert.equal(b.json.model, pinned("JORI_MODEL_SONNET"));
+  assert.equal(b.json.auto, true);
+  // nightly runs on Sonnet already and its own `cheaper` is Sonnet: nothing cheaper, so it asks.
+  const n = run(fx, ["check", "nightly", "--json"]);
+  assert.equal(n.rc, 3);
+  assert.match(n.json.reason, /asked you/);
+  const q = JSON.parse(fs.readFileSync(fx.state, "utf8")).questions.find((x) => x.job === "nightly");
+  assert.deepEqual(q.options, [OPT_RUN, OPT_DELAY]);
+});
+
+it("step-down: release relaunches a held optional job once a cheaper run fits", () => {
+  const near = [["2026-11-01T08:00:00Z", 0.80], ["2026-11-02T07:50:00Z", 0.93]];
+  const fx = fixture({ points: near, config: SD });
+  assert.equal(run(fx, ["check", "improvement-plan"]).rc, 3);
+  assert.equal(run(fx, ["release", "--dry-run"]).out, "", "still within 24h of 100%: nothing released");
+  // Same state, a cooler week (new samples): the cheaper run fits.
+  const cool = fixture({ points: HOT, config: SD });
+  fs.copyFileSync(fx.state, cool.state);
+  assert.match(run(cool, ["release", "--dry-run"]).out, /would release improvement-plan/);
+});
+
+it("step-down: status shows each job's plan", () => {
+  const fx = fixture({ points: HOT, config: SD });
+  const s = run(fx, ["status", "--json"]);
+  assert.equal(s.json.jobs["improvement-plan"].plan, "cheaper:sonnet");
+  assert.equal(s.json.jobs["review"].plan, "hold");
+  assert.equal(s.json.jobs["audit"].plan, "cheaper:haiku");
+});
+
+it("step-down: a job fork-models.json puts on Sonnet is priced from Sonnet, so it has nothing cheaper above the floor", () => {
+  const fx = fixture({ points: HOT, config: SD });
+  fs.writeFileSync(path.join(fx.local, "config", "fork-models.json"), JSON.stringify({ jobs: { "improvement-plan": { model: "sonnet" } } }));
+  const r = run(fx, ["check", "improvement-plan", "--json"]);
+  assert.equal(r.rc, 3);
+  assert.match(r.json.reason, /no cheaper model below sonnet/);
+  assert.equal(run(fx, ["status", "--json"]).json.jobs["improvement-plan"].plan, "hold");
 });

@@ -28,7 +28,8 @@ import { createRequire } from "node:module";
 import { readStdinJson, emit, emitNull, emitNoop, stampRun, insideCadence, GOG_ACCOUNT, HOME_TZ, localConfig } from "./_common.mjs";
 import { peek as peekAsk, drop as dropAsk, askTiming, timedMessage } from "../../../lib/location-ask-queue.mjs";
 import { stashMedia, recallMedia } from "../../../lib/ping-media.mjs";
-import { isDriftStop, alreadyAnswered, readLearnings } from "../../../lib/location-ask-filter.mjs";
+import { isDriftStop, alreadyAnswered, readLearnings, ledgerAnsweredRows } from "../../../lib/location-ask-filter.mjs";
+import { readLedger } from "../../../lib/open-questions.mjs";
 import { homes as walkHomes, routineWalkConfig } from "../../../lib/ambient-geometry.mjs";
 
 const require = createRequire(import.meta.url);
@@ -124,7 +125,8 @@ function isSettledPlace(row) {
   // further down is a TDZ here; read the same file).
   const askTz = readUserTz()?.timezone || "UTC";
   let timing = null;
-  const learnings = readLearnings();
+  let learnings = readLearnings();
+  try { learnings = learnings.concat(ledgerAnsweredRows(readLedger())); } catch { /* fail open */ }
   while (queued) {
     // Geometry/clock/id gates (hum-i-20261018-03), all fail-open on missing
     // fields: a tiny, short cluster is GPS drift, not a stop; and a stop whose

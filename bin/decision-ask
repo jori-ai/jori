@@ -14,7 +14,7 @@
 //   decision-ask --list                     every open decision, in order
 //
 // Exit: 0 sent (or printed) · 5 nothing to send (unknown/answered ref, already
-// one today) · 6 the outbound precheck or speak gate held it (recorded in the lane's held[] for 3 days;
+// one today) · 6 the outbound precheck or speak gate held it (recorded in the lane's held[]: left out 3 days, 14 once held twice;
 // stdout {sent:false, held:{by, verdict, note, …}}) · 3 send failed.
 //
 // Sends through jori-send-curl (outbound precheck, push + motion gate),
@@ -30,7 +30,7 @@ import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import {
   loadOpen, orderDecisions, nextDecision, findDecision, buildCard, renderDecision, groupOf, UNPACED,
-  readLane, writeLane, holdRecord, hashQuestion, SELF_ASKED, ASKED_BY_OWNER_ROLE, FOLLOW_UP,
+  readLane, writeLane, holdRecord, countedHold, hashQuestion, SELF_ASKED, ASKED_BY_OWNER_ROLE, FOLLOW_UP,
 } from "../lib/decision-queue.mjs";
 import { userTz } from "../lib/hum-events.mjs";
 import { recordQuestionSend, currentScale } from "../lib/question-pacing.mjs";
@@ -122,7 +122,9 @@ async function main() {
     const rec = holdRecord(item.ref, hold);
     if (rec) {
       const lane = readLane();
-      lane.held = [...(lane.held || []).filter((h) => h.ref !== item.ref), rec].slice(-100);
+      // Held again soon after the last hold: counted, so a card held twice stays out longer.
+      const prev = (lane.held || []).find((h) => h.ref === item.ref);
+      lane.held = [...(lane.held || []).filter((h) => h.ref !== item.ref), countedHold(prev, rec)].slice(-100);
       writeLane(lane);
     }
     console.log(JSON.stringify({ sent: false, ref: item.ref, held: hold }));

@@ -29,6 +29,7 @@ const BIN = process.env.JORI_CALENDAR_BIN
 
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), "jori-calendar-overlap-"));
 const LOG = path.join(TMP, "calendar-writes.jsonl");
+const NO_LOCAL = path.join(TMP, "no-local");
 
 // A stand-in for `gog` that never touches the network. `calendar events`
 // returns the fixture named by GOG_FAKE_EVENTS_FILE (or an empty list, or a
@@ -48,7 +49,7 @@ fs.writeFileSync(FAKE_GOG, [
   "  const fail = process.env.GOG_FAKE_EVENTS_FAIL;",
   '  if (fail === "nonzero") process.exit(1);',
   '  if (fail === "badjson") { process.stdout.write("not json"); process.exit(0); }',
-  "  process.stdout.write(JSON.stringify({ items: [] }));",
+  "  process.stdout.write(JSON.stringify({ events: [] }));",
   "  process.exit(0);",
   "}",
   "// calendar create / update / delete — simulate success, no real write.",
@@ -64,6 +65,7 @@ function run(args, envExtra = {}) {
       ...process.env,
       JORI_CALENDAR_GOG_BIN: FAKE_GOG,
       JORI_CALENDAR_LOG_FILE: LOG,
+      JORI_LOCAL_DIR: NO_LOCAL, // no installation config: primary is the only commitment calendar
       ...envExtra,
     },
   });
@@ -74,9 +76,12 @@ function logSize() {
   try { return fs.statSync(LOG).size; } catch { return 0; }
 }
 
+// gog prints {"events": [...]}. Until 2026-12-03 these fixtures served
+// {"items": [...]}, the field the guard read, so the tests passed while the
+// guard never saw a real event.
 function fixture(items) {
   const fp = path.join(TMP, `events-${Math.random().toString(36).slice(2)}.json`);
-  fs.writeFileSync(fp, JSON.stringify({ items }));
+  fs.writeFileSync(fp, JSON.stringify({ events: items }));
   return fp;
 }
 
@@ -192,4 +197,85 @@ test("an overlap refusal does not write a row to the audit log", () => {
     { GOG_FAKE_EVENTS_FILE: EXISTING_LUNCH() },
   );
   assert.equal(logSize(), before, "refusals must not touch the audit log");
+});
+
+test("the guard reads gog's real output shape ({events}), not only the old {items} fixtures", () => {
+  const fp = path.join(TMP, "real-shape.json");
+  fs.writeFileSync(fp, JSON.stringify({ events: [{ id: "EV_REAL", summary: "Busy", status: "confirmed",
+    start: { dateTime: "2026-09-29T13:00:00-04:00" }, end: { dateTime: "2026-09-29T14:00:00-04:00" } }], nextPageToken: "" }));
+  const { code, err } = run(["create", "--calendar", "primary", "--summary", "Lunch", ...LUNCH_SLOT], { GOG_FAKE_EVENTS_FILE: fp });
+  assert.equal(code, 7);
+  assert.match(err, /EV_REAL/);
+});
+
+// ── The owner's other commitment calendars ─────────────────────────────────
+// agent/local/config/calendar.json `conflict_calendars` lists the calendars
+// besides primary that hold the owner's commitments. A create on one of them is
+// checked against all of them; each read fails open on its own.
+const WORK = "work-cal@group.example.test";
+const CAL_LOCAL = path.join(TMP, "local-with-work");
+fs.mkdirSync(path.join(CAL_LOCAL, "config"), { recursive: true });
+fs.writeFileSync(path.join(CAL_LOCAL, "config", "calendar.json"),
+  JSON.stringify({ self_addresses: [], conflict_calendars: [{ id: WORK, name: "Work" }] }));
+const BYCAL_GOG = path.join(TMP, "fake-gog-bycal.mjs");
+fs.writeFileSync(BYCAL_GOG, [
+  "#!/usr/bin/env node",
+  'import fs from "node:fs";',
+  "const argv = process.argv.slice(2);",
+  'if (argv[0] === "calendar" && argv[1] === "events") {',
+  '  const byCal = JSON.parse(fs.readFileSync(process.env.GOG_FAKE_BYCAL, "utf8"));',
+  "  const v = byCal[argv[2]];",
+  '  if (v === "FAIL") process.exit(1);',
+  "  process.stdout.write(JSON.stringify({ events: v || [] }));",
+  "  process.exit(0);",
+  "}",
+  "process.exit(0);",
+  "",
+].join("\n"));
+fs.chmodSync(BYCAL_GOG, 0o755);
+function runCals(args, byCal, local = CAL_LOCAL) {
+  const fp = path.join(TMP, `bycal-${Math.random().toString(36).slice(2)}.json`);
+  fs.writeFileSync(fp, JSON.stringify(byCal));
+  return run(args, { JORI_CALENDAR_GOG_BIN: BYCAL_GOG, GOG_FAKE_BYCAL: fp, JORI_LOCAL_DIR: local });
+}
+const WALKTHROUGH = { id: "EV_WORK", summary: "Site walkthrough", status: "confirmed",
+  start: { dateTime: "2026-09-29T13:00:00-04:00" }, end: { dateTime: "2026-09-29T14:00:00-04:00" } };
+
+test("a create on primary over a busy event that lives only on a listed work calendar is refused, naming that calendar", () => {
+  const { code, err } = runCals(["create", "--calendar", "primary", "--summary", "Lunch", ...LUNCH_SLOT], { primary: [], [WORK]: [WALKTHROUGH] });
+  assert.equal(code, 7);
+  assert.match(err, /another of the user's calendars/);
+  assert.match(err, /EV_WORK/);
+  assert.match(err, /on "Work"/);
+});
+
+test("a create on the work calendar is checked against primary too; a free copy or --overlap-ok passes", () => {
+  assert.equal(runCals(["create", "--calendar", WORK, "--summary", "Walkthrough", ...LUNCH_SLOT], { primary: [WALKTHROUGH], [WORK]: [] }).code, 7);
+  assert.equal(runCals(["create", "--calendar", WORK, "--summary", "Walkthrough", "--transparency", "transparent", ...LUNCH_SLOT], { primary: [WALKTHROUGH], [WORK]: [] }).code, 0);
+  assert.equal(runCals(["create", "--calendar", "primary", "--summary", "Lunch", ...LUNCH_SLOT, "--overlap-ok", "a separate lunch the user booked during the visit"], { primary: [], [WORK]: [WALKTHROUGH] }).code, 0);
+});
+
+test("an unlisted calendar is not read, a free event there never blocks, and a failed read of it fails open", () => {
+  const free = { ...WALKTHROUGH, transparency: "transparent" };
+  assert.equal(runCals(["create", "--calendar", "primary", "--summary", "Lunch", ...LUNCH_SLOT], { primary: [], [WORK]: [WALKTHROUGH] }, NO_LOCAL).code, 0);
+  assert.equal(runCals(["create", "--calendar", "primary", "--summary", "Lunch", ...LUNCH_SLOT], { primary: [], [WORK]: [free] }).code, 0);
+  assert.equal(runCals(["create", "--calendar", "primary", "--summary", "Lunch", ...LUNCH_SLOT], { primary: [], [WORK]: "FAIL" }).code, 0);
+  // A create on a calendar that is not a commitment calendar checks only itself.
+  assert.equal(runCals(["create", "--calendar", "other-cal@group.example.test", "--summary", "Guest stay", ...LUNCH_SLOT], { primary: [WALKTHROUGH], [WORK]: [WALKTHROUGH] }).code, 0);
+});
+
+test("a partial overlap is not a duplicate: a recurring call inside a day-long event, or an event inside a longer one, creates", () => {
+  const call = { id: "EV_CALL", summary: "Weekly call", status: "confirmed",
+    start: { dateTime: "2026-12-01T16:00:00-05:00" }, end: { dateTime: "2026-12-01T16:30:00-05:00" } };
+  assert.equal(run(["create", "--calendar", "primary", "--summary", "In port", "--from", "2026-12-01T08:30:00-05:00", "--to", "2026-12-01T16:30:00-05:00"],
+    { GOG_FAKE_EVENTS_FILE: fixture([call]) }).code, 0);
+  // Same slot within 15 minutes either side is a duplicate.
+  assert.equal(run(["create", "--calendar", "primary", "--summary", "Call (copy)", "--from", "2026-12-01T16:05:00-05:00", "--to", "2026-12-01T16:30:00-05:00"],
+    { GOG_FAKE_EVENTS_FILE: fixture([call]) }).code, 7);
+  // An all-day busy event is the same slot only for an all-day create of the same day.
+  const allDay = { id: "EV_DAY", summary: "At sea", status: "confirmed", start: { date: "2026-12-02" }, end: { date: "2026-12-03" } };
+  assert.equal(run(["create", "--calendar", "primary", "--summary", "Dinner", "--from", "2026-12-02T19:00:00-05:00", "--to", "2026-12-02T21:00:00-05:00"],
+    { GOG_FAKE_EVENTS_FILE: fixture([allDay]) }).code, 0);
+  assert.equal(run(["create", "--calendar", "primary", "--summary", "At sea", "--from", "2026-12-02", "--to", "2026-12-03"],
+    { GOG_FAKE_EVENTS_FILE: fixture([allDay]) }).code, 7);
 });

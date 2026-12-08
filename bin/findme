@@ -2553,6 +2553,31 @@ def _apply_protocol_answer(proto, visit_id, pending_state, as_json):
 
 
 def cmd_resolve(args, as_json=False):
+    """Resolve, then close the stop's cards in the app. A refusal exits (SystemExit) before
+    the close, so a card is only closed for a stop that was really settled."""
+    _cmd_resolve(args, as_json)
+    pos = [a for a in args if a != "--force"]
+    if len(pos) >= 2 and pos[0] != "pending":
+        _close_stop_cards(pos[0], " ".join(pos[1:]))
+
+
+def _close_stop_cards(visit_id, answer):
+    """Once a visit is user-confirmed or marked a non-stop, stamp its "where was this?" cards
+    answered (`choice close`): an answer filed any way but a tap or a reply threaded to the card
+    left the card open, so it kept its waiting colour and tray entry and was scrolled past after
+    he had answered. Best-effort and silent on stdout (callers parse --json)."""
+    try:
+        row = _fetch_location_row(visit_id)
+        if not row or row.get("place_type") not in ("user-confirmed", "non-stop"):
+            return
+        subprocess.run([os.path.join(os.path.dirname(os.path.abspath(__file__)), "choice"),
+                        "close", "--ref", str(visit_id), "--answer", row.get("place_name") or answer],
+                       capture_output=True, text=True, timeout=60)
+    except Exception as e:
+        print(f"[resolve] closing the stop's cards failed: {e}", file=sys.stderr)
+
+
+def _cmd_resolve(args, as_json=False):
     """Set the place for a visit. Used when the user answers an enrichment question.
 
     Usage: findme resolve <visit_id> <place_name>

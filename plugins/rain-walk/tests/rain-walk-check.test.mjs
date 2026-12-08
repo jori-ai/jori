@@ -100,3 +100,73 @@ test("an unknown window is a usage error naming the configured keys", () => {
   assert.equal(r.status, 1);
   assert.match(r.stderr, /<morning\|afternoon>/);
 });
+
+// A failing phone lookup: bin/apple-weather fails with --findme `failFindme`
+// times, then succeeds; by coordinates it succeeds unless `failCoords`;
+// bin/whereami prints `fix` (or fails when it is null).
+function flakyInstall({ failFindme = 2, failCoords = false, fix = { lat: 12.35, lon: -65.43, age_minutes: 30 } } = {}) {
+  const { home, sent } = fakeInstall();
+  const forecast = path.join(home, "forecast.json");
+  const calls = path.join(home, "calls.txt");
+  const count = path.join(home, "findme-count");
+  fs.writeFileSync(path.join(home, "bin/apple-weather"), `#!/bin/sh
+echo "$*" >> "${calls}"
+if [ "$1" = "--findme" ]; then
+  n=$(cat "${count}" 2>/dev/null || echo 0); n=$((n + 1)); echo $n > "${count}"
+  if [ $n -le ${failFindme} ]; then
+    echo "ERROR: ('Failed to initiate srp authentication.', PyiCloudAPIResponseException(' (400)'))" >&2
+    echo "Command failed: bin/findme locate me --json" >&2
+    exit 1
+  fi
+  cat "${forecast}"; exit 0
+fi
+${failCoords ? 'echo "WeatherKit 401: {\\"reason\\": \\"NOT_ENABLED\\"}" >&2; exit 1' : `cat "${forecast}"`}
+`, { mode: 0o755 });
+  fs.writeFileSync(path.join(home, "bin/whereami"), fix
+    ? `#!/bin/sh\nprintf '%s' '${JSON.stringify({ location: fix })}'\n`
+    : "#!/bin/sh\necho 'whereami: no signal' >&2\nexit 1\n", { mode: 0o755 });
+  return { home, sent, calls };
+}
+
+function runFast(args, home, local) {
+  return spawnSync(process.execPath, [SCRIPT, ...args], {
+    env: { ...process.env, JORI_HOME: home, JORI_LOCAL_DIR: local, RAIN_WALK_RETRY_MS: "0" }, encoding: "utf8",
+  });
+}
+
+test("a lookup that fails once is retried and the forecast is used", () => {
+  const f = flakyInstall({ failFindme: 1 });
+  const r = runFast(["--window", "afternoon", "--prewalk"], f.home, localWith(WINDOWS));
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(fs.readFileSync(f.calls, "utf8").trim().split("\n"), ["--findme --json", "--findme --json"]);
+  assert.ok(fs.existsSync(f.sent), "the wet window still pings");
+});
+
+test("two failed lookups fall back to the app's last location, with no stack trace", () => {
+  const f = flakyInstall({ failFindme: 2 });
+  const r = runFast(["--window", "afternoon", "--prewalk"], f.home, localWith(WINDOWS));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(fs.readFileSync(f.calls, "utf8").trim().split("\n")[2], "12.35 -65.43 --json");
+  assert.ok(fs.existsSync(f.sent), "the forecast from the app's location still pings");
+  assert.equal(r.stderr.includes("    at "), false, "no stack trace");
+});
+
+test("no location at all logs one line and exits 0 without a ping", () => {
+  for (const fix of [null, { lat: 12.35, lon: -65.43, age_minutes: 9999 }]) {
+    const f = flakyInstall({ failFindme: 2, fix });
+    const r = runFast(["--summary"], f.home, localWith(WINDOWS));
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(r.stderr.includes("skipping this run"), r.stderr);
+    assert.equal(r.stderr.includes("    at "), false, "no stack trace");
+    assert.equal(fs.existsSync(f.sent), false);
+  }
+});
+
+test("a location but no forecast is still a failure, in one line", () => {
+  const f = flakyInstall({ failFindme: 2, failCoords: true });
+  const r = runFast(["--summary"], f.home, localWith(WINDOWS));
+  assert.equal(r.status, 1);
+  assert.ok(r.stderr.includes("forecast failed for the app's last location too"), r.stderr);
+  assert.equal(r.stderr.includes("    at "), false, "no stack trace");
+  assert.equal(fs.existsSync(f.sent), false);
+});

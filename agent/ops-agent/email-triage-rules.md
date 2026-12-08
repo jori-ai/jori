@@ -168,6 +168,11 @@ Assign one label from the instance's label set (listed in the local additions un
 - **P2 (today):** Requires the user's reply within 24h
 - **P3 (FYI):** Newsletters, receipts, automated notifications — label and mark read
 
+**Two content P1s that need more than the one email (2026-11-23, from the strict-triage shadow week, where the live agent caught both and the one-shot did not):**
+
+- **Repeated account-security alerts.** Several sign-in, new-device, verification or password-reset alerts for one account within about an hour, that no sign-in the user or Jori itself started explains, can be someone trying to get in: P1, star, unread, and a ping asking whether it was them. A single alert keeps its usual priority, and so does a burst that Jori's own sign-in attempts at that site explain (Jori's sign-in log, `bin/login-log`; the strict one-shot reads it with `own_signins`, and the sender's recent mail with `sender_recent`).
+- **An email that contradicts the calendar.** When an email about a meeting or booking already on the user's calendar gives a different date, time, place or joining link than that event, and it is not the organizer's own change (which updates the event, § Bookings and Appointments), the user has to know which one to trust: P1, star, unread, and a ping naming both versions. Leave the event as it is.
+
 **Before settling on a priority, run Step 4a** — a reply to something the user sent is P1 no matter what the rules above or any fast-path below would have said.
 
 ### Step 4a: A reply to an email the user sent is ALWAYS P1 (added 2026-08-17)
@@ -180,7 +185,7 @@ This is a machine fact, not a judgment call, so ask the machine:
 ~/Dev/jori/bin/gmail-action reply-to-me <messageId>   # exit 0 = yes, 3 = no, 1 = error
 ```
 
-It answers from Gmail's own thread structure — the thread already contains an **older `SENT` message**, i.e. one the user sent from their Gmail or one `gmail-action send --from <the user's address>` sent on their behalf. (`email-send` traffic from Jori's own address goes out through SMTP2Go and never lands in `SENT`, so an agent-originated digest is correctly not counted as "an email the user sent.")
+It answers from Gmail's own thread structure — the thread already contains an **older `SENT` message**, i.e. one the user sent from their Gmail or one `gmail-action send` / `gmail-action reply` sent on their behalf with `--from <the user's address>`. (`email-send` traffic from Jori's own address goes out through SMTP2Go and never lands in `SENT`, so an agent-originated digest is correctly not counted as "an email the user sent.")
 
 **Exit 0 → P1**, whatever the sender (the JSON's `via` says whether the evidence is the thread or a recent SENT to that exact address — see § support case below), and regardless of any P2/P3 fast-path below. Standard Step 5 P1 handling: topical label + star + `p1`, **leave unread**, notify, create the task. (The one variant: when the responder is Jori's own address — Jori answering the user — it is still P1 + star + unread, but **no notify and no task**, per the Jori self-sent rule in Step 4. Pinging the user about Jori's own email is a loop.) The rationale is that they write to a person only when they want something back, so the answer is the most time-sensitive mail in the inbox — and it was routinely landing under a vendor/personal P3 fast-path.
 
@@ -343,6 +348,8 @@ The **senders** are on the P1 sender list (Step 0e) — `mychart`, `@epic.com` �
 
 ### Calendar event creation and updates — run through `calendar-scheduling`
 
+**Their invite first wins (the user's rule, 2026-11-27).** Before sending an invitation, `jori-calendar` checks whether the people you would invite already sent the user one for that meeting and refuses (exit 10) if so: use theirs and send nothing. If theirs is not there yet, send ours; an invite of theirs arriving after ours changes nothing. Never delete or edit their event.
+
 **Any time this agent creates or updates a calendar event** — from a meeting invite in triage, a reschedule, a ticket confirmation, a cancellation (below), or any webhook-dispatched task that touches the calendar — **invoke the `calendar-scheduling` skill first**, then write via `~/Dev/jori/bin/jori-calendar create|update`. That wrapper is the **only sanctioned write path** (`agent/CLAUDE.md` § Calendar Invitations): it refuses any attendee other than the user unless you pass `--attendee-authorized "<what the user actually said>"`, and it sets `--send-updates` correctly on its own. **Do not call the raw calendar CLI's create/update directly, and do not reach for the MCP `gcal_create_event`/`gcal_update_event` tools** — those are no longer granted to any agent (`allowedTools` in `agents.json` lists only the read half), and a pre-commit lint fails new code that routes around the wrapper. Reads — `gog calendar list|show`, the MCP list/get/search tools — are unrestricted. The skill encodes: busy/free transparency rules, shared-event conflict rules, the household's own event conventions, weekday-only outside-party coordination, routine-maintenance bounds, per-visit sizing, pacing / don't-pack rule, events-vs-tasks heuristic, home-timezone discipline, color conventions, reminder defaults (`useDefault:true`), and `--send-updates all` when attendees are present. Scheduling without it reliably produces conflicts that the user has to fix manually.
 
 ### Meeting Cancellation Emails
@@ -434,7 +441,7 @@ This only applies to genuine instructions — a plain acknowledgment ("thanks", 
 **Never send an acknowledgment email into any thread.** This includes brief "On it", "Noted", "Got it", or "Plan: ..." replies into Gmail threads. Email conversations are not the phone channel — chat-style acks clutter threads and are never appropriate. Work silently. Only reply via `email-send` (via `email-inbound.md`) when you have a substantive result or response to deliver.
 
 ### Tools reference
-- `~/Dev/jori/bin/gmail-action` — label, archive, mark-read, star, unstar, draft, draft-reply via Gmail REST API (auto-refreshes OAuth token). `spam <messageId>` / `not-spam <messageId>` move a message into or out of Gmail's Spam folder (guarded, see Step 3). Also `reply-to-me <messageId>` — the Step 4a always-P1 check (exit 0 = it answers something the user sent, 3 = it doesn't, 1 = error → fail open)
+- `~/Dev/jori/bin/gmail-action` — label, archive, mark-read, star, unstar, draft, draft-reply via Gmail REST API (it also sends on the user's behalf, `send` and threaded `reply`, never as part of triage) (auto-refreshes OAuth token). `spam <messageId>` / `not-spam <messageId>` move a message into or out of Gmail's Spam folder (guarded, see Step 3). Also `reply-to-me <messageId>` — the Step 4a always-P1 check (exit 0 = it answers something the user sent, 3 = it doesn't, 1 = error → fail open)
 - `~/Dev/jori/bin/email-mem` — add/search/list/remove/test classification memories (SQLite FTS5)
 - `~/Dev/jori/bin/spam-filter` — block/allow/unblock/list sender and topic patterns (`block --scam --message <id>` for a confirmed scam, see Step 0b; `check --json` reports whether an entry is a scam)
 - `~/Dev/jori/data/spam-blocklist.json` — current blocklist data

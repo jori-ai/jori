@@ -5,10 +5,15 @@
 # trigger-daily-summary-fix.sh), which then set JORI_BRAKE_DECIDED=1 so the
 # runner does not ask a second time.
 #
-#   allowance_gate <job> [<key>]
+#   allowance_gate <job> [<key> [<tier>]]
+#     <tier> (opus|sonnet|haiku) is the model family this run will use, for a job
+#     that runs on more than one: the governor prices the run from that family's
+#     runs (bin/allowance-brake check --tier).
 #     sets BRAKE_RC     0 run · 3 hold · 4 run on the cheaper model
 #          BRAKE_REASON the governor's one-line why
-#          BRAKE_MODEL  the full model id to use when BRAKE_RC=4 (else empty)
+#          BRAKE_MODEL  the full model id to use when BRAKE_RC=4 (else empty);
+#                       with step-down on, the best cheaper family below <tier>
+#   allowance_model_tier <model id or name>  -> opus|sonnet|haiku|fable (or empty)
 #          BRAKE_EFFORT the effort to use when BRAKE_RC=4 (may be empty)
 #
 # Fail-open like the governor itself: any error leaves BRAKE_RC=0.
@@ -16,12 +21,18 @@
 # Held by the governor: a runner exit that is neither success nor failure.
 ALLOWANCE_HELD_RC=75
 
+allowance_model_tier() {
+  case "$1" in
+    *fable*) echo fable ;; *opus*) echo opus ;; *sonnet*) echo sonnet ;; *haiku*) echo haiku ;; *) echo "" ;;
+  esac
+}
+
 allowance_gate() {
-  local job="$1" key="${2:-}" out
+  local job="$1" key="${2:-}" tier="${3:-}" out
   BRAKE_RC=0; BRAKE_REASON=""; BRAKE_MODEL=""; BRAKE_EFFORT=""
   local brake="${JORI_INSTALL_TOOLS:?}/bin/allowance-brake"
   [ -x "$brake" ] || return 0
-  out="$("$brake" check "$job" --json ${key:+--key "$key"} 2>/dev/null)"
+  out="$("$brake" check "$job" --json ${key:+--key "$key"} ${tier:+--tier "$tier"} 2>/dev/null)"
   BRAKE_RC=$?
   case "$BRAKE_RC" in 0|3|4) ;; *) BRAKE_RC=0 ;; esac
   # One JSON line; node is on PATH in every caller (the signed ~/.local/node build).

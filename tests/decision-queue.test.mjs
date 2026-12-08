@@ -358,3 +358,38 @@ test("nextDecision skips a recently held card and offers it again after 3 days",
   const old = [{ ...held[0], held_at: new Date(now - 4 * 86400e3).toISOString() }];
   assert.equal(dq.nextDecision({ lane: { asked: [], held: old }, now }).decision.ref, "cost:q-urgent");
 });
+
+test("a card held twice within 14 days stays out for 14 days; a single hold still for 3 (2026-12-03)", () => {
+  seed();
+  const now = Date.now();
+  const iso = (d) => new Date(now - d * 86400e3).toISOString();
+  // A precheck hold today, after one 3 days ago: counted twice.
+  const first = dq.holdRecord("cost:q-urgent", { suppressed: true, reason: "x" }, new Date(now - 3 * 86400e3));
+  const second = dq.countedHold(dq.countedHold(null, first, now - 3 * 86400e3), dq.holdRecord("cost:q-urgent", { suppressed: true, reason: "y" }, new Date(now)), now);
+  assert.equal(second.times, 2);
+  // Five days later it is still out (a single hold would be back after 3)...
+  const later = now + 5 * 86400e3;
+  assert.notEqual(dq.nextDecision({ lane: { asked: [], held: [second] }, now: later }).decision?.ref, "cost:q-urgent");
+  const single = { ...second, times: 1 };
+  assert.equal(dq.nextDecision({ lane: { asked: [], held: [single] }, now: later }).decision?.ref, "cost:q-urgent");
+  // ...and back after 14 days.
+  assert.equal(dq.nextDecision({ lane: { asked: [], held: [second] }, now: now + 15 * 86400e3 }).decision?.ref, "cost:q-urgent");
+  // A hold from before the 14-day window starts the count again; an old row without `times` counts as one.
+  assert.equal(dq.countedHold({ ref: "cost:q-urgent", held_at: iso(20), times: 3 }, { ref: "cost:q-urgent", held_at: iso(0) }, now).times, 1);
+  assert.equal(dq.countedHold({ ref: "cost:q-urgent", held_at: iso(3) }, { ref: "cost:q-urgent", held_at: iso(0) }, now).times, 2);
+  assert.equal(dq.countedHold(null, null, now), null);
+  assert.equal(dq.holdDays({}), dq.HELD_FOR_DAYS);
+});
+
+test("two speak-gate holds on one ref prefix pause that prefix for 7 days (hum-i-20261129-01)", () => {
+  const now = Date.now();
+  const iso = (d) => new Date(now - d * 86400e3).toISOString();
+  const items = [{ ref: "imp:c", source: "improvement", question: "q" }];
+  const lane = { asked: [], held: [
+    { ref: "imp:a", held_at: iso(1), by: "speak-gate" },
+    { ref: "imp:b", held_at: iso(2), by: "speak-gate" },
+  ] };
+  assert.equal(dq.nextDecision({ items, lane, now }).decision, null);
+  const one = { asked: [], held: [{ ref: "imp:a", held_at: iso(1), by: "speak-gate" }] };
+  assert.equal(dq.nextDecision({ items, lane: one, now }).decision?.ref, "imp:c");
+});

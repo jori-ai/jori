@@ -29,7 +29,7 @@ names never pronouns, digest-deliver: email + pointer + push, `intro_emailed_at`
    ordered by the movie database's `model_p` (highest first), at most 12.
 2. **Where to watch** on each card from `watch_catalog` (`movie-db-refresh`).
 3. **Also new this week:** `watch_catalog` films with a US theatrical or digital release in the
-   last 7 days, `title_id` null, not seen / not ours, `model_p ≥ 0.75`, top 6 — compact rows
+   last 7 days, `title_id` null and not on the list by TMDB id (checked again in code, since the catalog link can lag), not seen / not ours, `model_p ≥ 0.75`, top 6 — compact rows
    (`renderNewRows`): poster, name, % match, IMDb score, genres, where, the TMDB synopsis, and
    IMDb + "▶ Trailer" buttons. Poster, name and synopsis all open the film's IMDb page. One TMDB
    call per row (`videos,external_ids`) fills the trailer and a missing IMDb id or synopsis; OMDb

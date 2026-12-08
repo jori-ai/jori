@@ -1,0 +1,42 @@
+#!/usr/bin/env node
+// eval-cases — the behaviour cases filed each time the user corrects Jori
+// (lib/eval-cases.mjs; harness plan W5a). Capture points file them on their
+// own; this adds one by hand (the weekly review, a chat correction) and reads them.
+//
+// Usage:
+//   eval-cases add --area A --source S --did "<what Jori did>" --right "<what was right>"
+//                  [--input <pointer>] [--grader code|model]
+//   eval-cases list [--area A] [--since 7d|<ISO>] [--json]
+//   eval-cases stats [--json]
+
+import { appendCase, readCases, caseStats } from "../lib/eval-cases.mjs";
+
+const argv = process.argv.slice(2);
+const cmd = argv[0];
+const flag = (n) => { const i = argv.indexOf(`--${n}`); return i >= 0 ? argv[i + 1] : null; };
+const has = (n) => argv.includes(`--${n}`);
+const die = (m) => { console.error(`eval-cases: ${m}`); process.exit(64); };
+
+function since(v) {
+  if (!v) return null;
+  const m = /^(\d+)d$/.exec(v);
+  return m ? new Date(Date.now() - Number(m[1]) * 86400e3).toISOString() : v;
+}
+
+if (cmd === "add") {
+  const row = appendCase({ area: flag("area"), source: flag("source"), input: flag("input"), jori_did: flag("did"), right: flag("right"), grader: flag("grader") || "model" });
+  if (!row) die("not filed (see the reason above, or data/.eval-cases-off is set)");
+  console.log(JSON.stringify(row));
+} else if (cmd === "list") {
+  const rows = readCases({ area: flag("area"), since: since(flag("since")) });
+  if (has("json")) console.log(JSON.stringify(rows, null, 2));
+  else for (const r of rows) console.log(`${r.at.slice(0, 16)} [${r.area}] ${r.source}: did "${String(r.jori_did).slice(0, 80)}" — right "${String(r.right ?? "").slice(0, 80)}" (${r.id})`);
+} else if (cmd === "stats") {
+  const s = caseStats();
+  if (has("json")) console.log(JSON.stringify(s, null, 2));
+  else if (!Object.keys(s).length) console.log("no cases yet");
+  else for (const [a, v] of Object.entries(s)) console.log(`${a}: ${v.total} (${v.week} this week; ${v.code} code-graded, ${v.model} model-graded)`);
+} else {
+  console.log("usage: eval-cases add|list|stats (see the header of bin/eval-cases)");
+  process.exit(cmd ? 64 : 0);
+}

@@ -11,8 +11,12 @@
 //        no longer relevant (the event passed, the user answered it some other way,
 //        the user said to drop it). Stamps every chat copy closed so the app stops
 //        colouring it. Answers go through `hum-answer <id> "<answer>"`, never this.
+//   open-questions backfill-answered [--days N] [--dry-run] [--json]
+//        one-off sweep (default the last 14 days): every question the ledger or the daily-summary
+//        fixer records as answered whose chat row has no question_state gets it, so an answered
+//        question leaves the app's tray. Safe to re-run (a row already settled is left alone).
 
-import { openQuestions, dueForReask, getQuestion, recordRetired, stampRows } from "../lib/open-questions.mjs";
+import { openQuestions, dueForReask, getQuestion, recordRetired, stampRows, backfillAnswered } from "../lib/open-questions.mjs";
 
 const [cmd, ...rest] = process.argv.slice(2);
 const json = rest.includes("--json");
@@ -34,7 +38,15 @@ if (cmd === "list" || cmd === "due") {
   if (!q) { console.error(`${rest[0]} is not an open question`); process.exit(3); }
   const n = await stampRows(q.msg_ids, "closed");
   console.log(JSON.stringify({ ok: true, retired: q.id, rows_stamped: n }));
+} else if (cmd === "backfill-answered") {
+  const i = rest.indexOf("--days");
+  const days = i >= 0 ? Number(rest[i + 1]) : 14;
+  if (!(days > 0)) { console.error("--days needs a positive number"); process.exit(2); }
+  const r = await backfillAnswered({ days, dryRun: rest.includes("--dry-run") });
+  console.log(json ? JSON.stringify(r) : r.skipped
+    ? `nothing done (${r.skipped})`
+    : `last ${days} days: ${r.ledger} answered ledger question(s), ${r.dsf} answered daily-summary question(s); ${r.matched} chat row(s) found; ${rest.includes("--dry-run") ? `${r.would_stamp} would be marked answered (dry run)` : `${r.stamped} marked answered`}`);
 } else {
-  console.error("usage: open-questions list|due [--json] | show <id> | retire <id> --why \"<reason>\"");
+  console.error("usage: open-questions list|due [--json] | show <id> | retire <id> --why \"<reason>\" | backfill-answered [--days N] [--dry-run]");
   process.exit(2);
 }

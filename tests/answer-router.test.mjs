@@ -263,3 +263,93 @@ test("a typed reply to a decision card or a build question gets its filing line 
   const ext = { metadata: { choices: { kind: "mine", ref: "x1" } } };
   assert.equal(cardReplyHint(ext, { mine: (p) => `hint for ${p.ref}` }), "hint for x1");
 });
+
+// 2026-11-27: "went kayaking with everyone", the answer to a location question
+// (a lane the router does not file), was filed against the only question the
+// router was shown, an older lunch follow-up. The unfiled questions are now
+// shown too, and picking one files nothing.
+test("a message answering a question no flow files is shown that question and files nothing", async () => {
+  const f = fakeFlow([{ question: "How was lunch with everyone?" }]);
+  let seen = "";
+  const unfiled = [{ flow: null, ref: "q-place", question: "Was that a walk on the river trail, or did you stop at the bistro?", asked_at: iso(5), msg_ids: [] }];
+  const r = await AR.routeAnswer({ messageId: mid(), text: "Went kayaking with everyone", flows: [f], unfiled,
+    ask: async (p) => { seen = p; return '{"answers":[2]}'; } });
+  assert.ok(seen.includes("[2]") && seen.includes("river trail"));
+  assert.equal(r.status, "none");
+  assert.deepEqual(r.answers_unfiled, ["q-place"]);
+  assert.equal(f.filed.length, 0);
+});
+
+test("a threaded reply's prompt quotes the message replied to and marks its question", () => {
+  const p = AR.answerPrompt({
+    asks: [{ question: "How was lunch?", asked_at: iso(120), msg_ids: ["m-lunch"] }, { question: "Did you stop at the bistro?", asked_at: iso(10), msg_ids: ["m-place"] }],
+    text: "Yes. We did.", replyTo: "m-lunch", repliedToText: "How was lunch?",
+  });
+  assert.ok(p.includes("tapped Reply on this earlier message"));
+  assert.ok(p.includes("[1] (asked") && p.split("\n").find((l) => l.startsWith("[1]")).includes("THE MESSAGE THE USER REPLIED TO"));
+  assert.ok(!p.split("\n").find((l) => l.startsWith("[2]")).includes("REPLIED TO"));
+});
+
+// 2026-12-03: a typed answer to a stop card ("On the ferry") reached the
+// chat agent with no hint and was filed as a hum answer; the visit stayed open and was asked again.
+test("a typed reply to a stop card names the visit and the findme command that files it", () => {
+  const vid = "11111111-2222-3333-4444-555555555555";
+  for (const kind of ["location_stop", "location_ask"]) {
+    const card = { content: "Where was this?", metadata: { choices: JSON.stringify({ v: 1, kind, ref: vid, options: [{ label: "Cafe One" }], subject: { start: "2026-12-03T14:39:00Z", end: "2026-12-03T17:31:00Z" } }) } };
+    const hint = cardReplyHint(card);
+    assert.match(hint, new RegExp(`Stop question ${vid}`));
+    assert.match(hint, new RegExp(`bin/findme resolve ${vid} `));
+    assert.match(hint, new RegExp(`bin/findme note ${vid} `));
+    assert.match(hint, /do NOT use hum-answer/);
+  }
+  // no ref, nothing to file against
+  assert.equal(cardReplyHint({ metadata: { choices: { kind: "location_stop", options: [] } } }), "");
+});
+
+// ── the rows of an answered question leave the app's tray (2026-12-07) ────────
+
+test("a filed answer marks the chat rows of every question the flow settled, whatever the flow", async () => {
+  const f = fakeFlow([
+    { question: "Where were you?", msg_ids: ["row-1"], question_ids: ["q-1"] },
+    { question: "Did you sail?", msg_ids: ["row-2"], decision_refs: ["dec-9"] },
+  ]);
+  const marked = [];
+  const r = await AR.routeAnswer({ messageId: mid(), text: "Home, and no sailing.", flows: [f], ask: askOf([1, 2]), stamp: async (refs) => { marked.push(refs); return { matched: 2, stamped: 2 }; } });
+  assert.equal(r.status, "filed");
+  assert.deepEqual(marked, [{ msgIds: ["row-1", "row-2"], questionIds: ["q-1"], decisionRefs: ["dec-9"] }]);
+  assert.equal(r.filed[0].rows_stamped, 2);
+});
+
+test("a flow that says its filing settled nothing yet has no rows marked (the daily-summary fixer settles later)", async () => {
+  const f = fakeFlow([{ question: "Where?", msg_ids: ["row-1"], question_ids: ["dsf:2026-12-06:1"] }]);
+  f.file = async () => ({ ok: true, settled: [] });
+  let calls = 0;
+  const r = await AR.routeAnswer({ messageId: mid(), text: "On the ferry.", flows: [f], ask: askOf([1]), stamp: async () => { calls++; return { stamped: 1 }; } });
+  assert.equal(r.status, "filed");
+  assert.equal(calls, 0);
+  // `settled` names refs: only those are marked.
+  const g = fakeFlow([{ question: "A?", question_ids: ["a"] }, { question: "B?", question_ids: ["b"] }]);
+  g.file = async () => ({ ok: true, settled: ["r1"] });
+  const seen = [];
+  await AR.routeAnswer({ messageId: mid(), text: "Both of them", flows: [g], ask: askOf([1, 2]), stamp: async (x) => { seen.push(x.questionIds); return { stamped: 1 }; } });
+  assert.deepEqual(seen, [["b"]]);
+});
+
+test("the daily-summary flow's asks name their chat rows and its filing marks none itself", async () => {
+  writeDay("2026-12-06", { status: AWAITING, questions: [{ n: 1, text: "Where were you at 3pm?", at: iso(120), asked_at: iso(120) }] });
+  const asks = await AR.dailySummaryFixFlow.list();
+  const ask = asks.find((a) => a.ref === "2026-12-06#1");
+  assert.deepEqual(ask?.question_ids, ["dsf:2026-12-06:1"]);
+  const r = await AR.dailySummaryFixFlow.file({ asks: [ask], text: "At the pharmacy", messageId: mid() });
+  assert.deepEqual(r.settled, []);
+});
+
+test("a marking that fails or is not wired never blocks or fails the answer", async () => {
+  const f = fakeFlow([{ question: "Where?", msg_ids: ["row-1"] }]);
+  const r = await AR.routeAnswer({ messageId: mid(), text: "Home", flows: [f], ask: askOf([1]), stamp: async () => { throw new Error("supabase down"); } });
+  assert.equal(r.status, "filed");
+  assert.equal(r.filed[0].rows_stamped, undefined);
+  // Stand-in flows without a stamp never reach the live rows.
+  const g = fakeFlow([{ question: "Where?", msg_ids: ["row-1"] }]);
+  assert.equal((await AR.routeAnswer({ messageId: mid(), text: "Home", flows: [g], ask: askOf([1]) })).status, "filed");
+});

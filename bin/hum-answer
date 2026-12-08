@@ -38,7 +38,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { appendResponse } from "../lib/hum-responses.mjs";
-import { getQuestion, recordAnswered, stampRows } from "../lib/open-questions.mjs";
+import { getQuestion, recordAnswered, stampRows, markAnswered } from "../lib/open-questions.mjs";
 
 import { installTools } from "../lib/root.cjs";
 const DATA = installTools("data");
@@ -150,9 +150,22 @@ try {
 
 if (fromSlot) clearPending();
 
+// Every answered question is a case for the know-before-asking replay (harness
+// W5a/W10f): was the answer already in the records when Jori asked?
+try {
+  (await import("../lib/eval-cases.mjs")).appendCase({
+    area: "asked-question", source: "hum-answer", input: pending.id,
+    jori_did: pending.question || pending.subject || "(question)", right: answer, grader: "model",
+    meta: { asked_at: pending.asked_at || null, lane: pending.memory_hook || null },
+  });
+} catch {}
+
 let rowsStamped = 0;
 const answered = recordAnswered(id, "hum-answer");
 if (answered) rowsStamped = await stampRows(answered.msg_ids, "answered");
+// Every copy that carries the question's id, ledger entry or not (a question held only in the
+// pending slot, or one already closed in the ledger and answered again late, has none to stamp above).
+rowsStamped += (await markAnswered({ msgIds: ledgerQ?.msg_ids || [], questionIds: [pending.id] })).stamped;
 
 console.log(JSON.stringify({
   ok: true,

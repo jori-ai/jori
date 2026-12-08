@@ -27,10 +27,21 @@
 //
 // Usage:
 //   finance-review-check --packet P.json --html review.html [--out R.json]
-//                        [--no-model] [--model opus|sonnet] [--effort high]
-// Prints the result JSON: {confirmed, findings[], independent_review}.
+//                        [--memory M.md] [--no-model] [--model opus|sonnet] [--effort high]
+// Prints the result JSON: {confirmed, memory_reviewed, findings[], independent_review}.
 // confirmed = no high or medium finding remains AND the model read ran (or
-// --no-model was asked for). Exit 0 always unless the inputs are unreadable (2).
+// --no-model was asked for) AND it read a memory brief (--memory). Exit 0
+// always unless the inputs are unreadable (2).
+//
+// The memory brief (the user, 2026-11-29: "this report needs a review process
+// that checks it against memory and for any inconsistency"): what the
+// assistant's memory and chat say about every property, unit, tenant, project
+// and vendor the email names, written by the review session (playbook Step 2b)
+// and read by the independent reader beside the email. A report that sent a
+// "relist this unit" action for a unit memory says is being renovated, and
+// listed a deposit as owed that memory says was returned, went out because
+// nothing read it against memory. The reader sees only the email and the
+// brief, no tools, so a gap in the brief shows as a gap, never as a guess.
 
 const fs = require("node:fs");
 const path = require("node:path");
@@ -110,6 +121,7 @@ What counts as a problem:
 - inconsistent: two parts of the email that disagree (numbers, a status, a direction of money).
 - duplicate: the same item reported in more than one place.
 - no-action: an alert that states a problem without saying what to do about it, or that a reasonable reader would see as noise.
+- memory-conflict: the email states or implies something the MEMORY BRIEF contradicts or overtakes: a status (a unit empty on purpose, a deposit already returned, a purchase already explained, a person's role), a plan or date, an answer the user already gave, or an action that goes against a decision the brief records. Quote the email line and the brief line it conflicts with. Severity high. Do not report a brief that is silent as a conflict; report a subject the email makes a claim about that the brief says nothing on as "unclear" only when the claim could plausibly be wrong.
 - answerable: something left open or asked that the email's own facts (or an obvious record the review keeps: the rental books, the recurring tracker, a prior answer) would settle — say what would settle it.
 
 Severity: high = wrong, misleading, or unreadable to the reader; medium = unclear or noisy; low = polish. Quote the exact text you mean in "where". Never invent facts; never suggest moving money beyond what an alert already says.`;
@@ -123,7 +135,7 @@ const SCHEMA = {
         type: "object", additionalProperties: false, required: ["severity", "kind", "where", "problem", "fix"],
         properties: {
           severity: { type: "string", enum: ["high", "medium", "low"] },
-          kind: { type: "string", enum: ["bank-wording", "unclear", "inconsistent", "duplicate", "no-action", "answerable"] },
+          kind: { type: "string", enum: ["bank-wording", "unclear", "inconsistent", "duplicate", "no-action", "answerable", "memory-conflict"] },
           where: { type: "string" }, problem: { type: "string" }, fix: { type: "string" },
         },
       },
@@ -131,9 +143,10 @@ const SCHEMA = {
   },
 };
 
-async function modelRead(html, { model, effort }) {
+async function modelRead(html, { model, effort, memory }) {
   const { judge } = require(path.join(__dirname, "..", "lib", "max-judge.js"));
-  const r = await judge({ model, effort, appendSystem: RUBRIC, schema: SCHEMA, timeoutMs: 300000, prompt: `The email, as text:\n\n${emailText(html)}` });
+  const brief = memory ? `MEMORY BRIEF (what the assistant's memory and chat say about what the email names, as of today):\n\n${memory}\n\n---\n\n` : "";
+  const r = await judge({ model, effort, appendSystem: RUBRIC, schema: SCHEMA, timeoutMs: 300000, prompt: `${brief}The email, as text:\n\n${emailText(html)}` });
   return (r.findings || []).map((f) => ({ ...f, source: "model" }));
 }
 
@@ -143,13 +156,18 @@ async function main() {
   try { p = JSON.parse(fs.readFileSync(packetPath, "utf8")); html = fs.readFileSync(htmlPath, "utf8"); }
   catch (e) { console.error(`finance-review-check: ${e.message}`); console.error("usage: finance-review-check --packet P.json --html review.html [--out R.json] [--no-model]"); process.exit(2); }
   const findings = structural(p, html);
+  let memory = "";
+  if (arg("memory")) { try { memory = fs.readFileSync(arg("memory"), "utf8").trim().slice(0, 40000); } catch (e) { console.error(`finance-review-check: --memory unreadable (${e.message})`); } }
+  // A brief that is missing or a few words long means the report was not read
+  // against memory: that is a finding, not a silent skip.
+  if (memory.length < 200) findings.push({ severity: "high", kind: "no-memory-review", where: "check", problem: memory ? "The memory brief is too short to have covered what the email names." : "No memory brief was given (--memory), so the email was not read against memory.", fix: "Playbook Step 2b: for every property, unit, tenant, project and vendor the email names, read what memory and chat say now (recall, wiki search by every name the subject goes by, including its unit or nickname), write one block per subject (\"nothing found\" is a block), then check again.", source: "code" });
   let independent = "skipped";
   if (!has("no-model")) {
-    try { findings.push(...await modelRead(html, { model: arg("model") || "opus", effort: arg("effort") || "high" })); independent = "ran"; }
+    try { findings.push(...await modelRead(html, { model: arg("model") || "opus", effort: arg("effort") || "high", memory })); independent = "ran"; }
     catch (e) { independent = "unavailable"; findings.push({ severity: "low", kind: "unclear", where: "check", problem: `the independent read did not run: ${String(e.message).slice(0, 160)}`, fix: "Run the check again once.", source: "code" }); }
   }
   const blocking = findings.filter((f) => f.severity === "high" || f.severity === "medium");
-  const result = { confirmed: blocking.length === 0 && independent !== "unavailable", independent_review: independent, counts: { high: findings.filter((f) => f.severity === "high").length, medium: findings.filter((f) => f.severity === "medium").length, low: findings.filter((f) => f.severity === "low").length }, findings };
+  const result = { confirmed: blocking.length === 0 && independent !== "unavailable", memory_reviewed: memory.length >= 200, independent_review: independent, counts: { high: findings.filter((f) => f.severity === "high").length, medium: findings.filter((f) => f.severity === "medium").length, low: findings.filter((f) => f.severity === "low").length }, findings };
   const s = JSON.stringify(result, null, 2);
   if (arg("out")) fs.writeFileSync(arg("out"), s);
   console.log(s);

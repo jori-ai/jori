@@ -140,7 +140,10 @@ fi
 # (it had to decide before claiming a queued request) sets JORI_BRAKE_DECIDED=1.
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/allowance-gate.sh"
 if [ -z "${JORI_BRAKE_DECIDED:-}" ]; then
-  allowance_gate "$JOB" "${JORI_BRAKE_KEY:-}"
+  # The family this run uses, so a step-down goes one below it (an Opus run
+  # to Sonnet; a run fork-models.json already put on Sonnet is not "stepped
+  # down" to Sonnet again).
+  allowance_gate "$JOB" "${JORI_BRAKE_KEY:-}" "$(allowance_model_tier "$MODEL")"
   if [ "$BRAKE_RC" -eq 3 ]; then
     log "held by the allowance governor: $BRAKE_REASON"
     exit "$ALLOWANCE_HELD_RC"
@@ -206,10 +209,25 @@ log "start (ephemeral ${MODEL#claude-}, $EFFORT${TIMEOUT_MIN:+, ${TIMEOUT_MIN}m 
 # A resumed session already holds the playbook from its first run: with
 # JORI_FORK_TASK_ONLY=1 (set with JORI_FORK_RESUME by trigger-chat-build.sh for a
 # parked build, lib/build-park.mjs) the new message is the task alone.
+#
+# The memory brief (lib/memory-brief.mjs, system/architecture.md § Memory
+# brief): this job's slice of long-term memory (the user's recent answers, the live
+# projects, the job's standing rules), built in code, between the task line and
+# the playbook. While it works, the fork starts without Claude's auto-memory
+# index (~8k tokens on every turn). Fail-soft both ways: no brief, the index
+# stays. JORI_MEMORY_BRIEF_DISABLED=1 turns both off; JORI_AUTO_MEMORY=1 keeps
+# the index.
+# A resumed task-only run sends no brief and keeps whatever the first run had
+# (switching the index off mid-conversation would also re-write its cache).
+MEMORY_BRIEF=""
+if [ "${JORI_MEMORY_BRIEF_DISABLED:-}" != "1" ] && ! { [ -n "${JORI_FORK_RESUME:-}" ] && [ "${JORI_FORK_TASK_ONLY:-}" = "1" ]; }; then
+  MEMORY_BRIEF="$("${JORI_NODE:-node}" "$ROOT/bin/memory-brief" render "$JOB" 2>/dev/null || true)"
+  if [ -n "$MEMORY_BRIEF" ] && "${JORI_NODE:-node}" "$ROOT/bin/memory-brief" ready 2>/dev/null; then export CLAUDE_CODE_DISABLE_AUTO_MEMORY=1; fi
+fi
 if [ -n "${JORI_FORK_RESUME:-}" ] && [ "${JORI_FORK_TASK_ONLY:-}" = "1" ] && [ -n "$TASK" ]; then
   printf '%s\n' "$TASK" > "$OUT_TMP.prompt"
 else
-  { [ -n "$TASK" ] && printf '%s\n\n' "$TASK"; jori_job_prompt "$JOB_MD"; } > "$OUT_TMP.prompt"
+  { [ -n "$TASK" ] && printf '%s\n\n' "$TASK"; [ -n "$MEMORY_BRIEF" ] && printf '%s\n\n' "$MEMORY_BRIEF"; jori_job_prompt "$JOB_MD"; } > "$OUT_TMP.prompt"
 fi
 # + the local rules as --append-system-prompt-file (what the supervisors pass
 # their own sessions); none when the cwd loads no Jori CLAUDE.md.

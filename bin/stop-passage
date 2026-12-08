@@ -302,7 +302,12 @@ async function main() {
   // purpose of the drive" is answered (the user's calendar, what the user said in chat). The
   // calendar check above has already run. Set membership over a token we wrote.
   const turnaround = isTurnaround(visit.notes);
-  let l1 = classifyWindow({ points, start, end });
+  // `center`: where the phone's own visit detector put the stay. A fix of the
+  // window's own at that spot makes the fixes at its edges the leg in and out,
+  // not movement inside it (lib/stop-passage.mjs EDGE_FIX_S, 2026-11-27).
+  const center = Number.isFinite(Number(visit.latitude)) && Number.isFinite(Number(visit.longitude))
+    && visit.segment_type === "visit" ? { lat: Number(visit.latitude), lon: Number(visit.longitude) } : null;
+  let l1 = classifyWindow({ points, start, end, center });
   if (turnaround) l1 = asTurnaround(l1);
 
   // The routine walk from home: a stop on it is part of the walk. Not for a row
@@ -341,7 +346,7 @@ async function main() {
     && (l1.verdict === "rest" || (l1.features.longest_hidden_min ?? 0) >= JEV_MAX_HIDDEN_MIN);
   if (homeLoop && homeLoop.verdict === "passage" && !loopOverruled) {
     verdict = "passage"; layer = "home-loop"; reason = homeLoop.reason;
-  } else if (l1.verdict === "inconclusive" && !turnaround && !has("--no-jev")) {
+  } else if (l1.verdict === "inconclusive" && !turnaround && !(l1.features && l1.features.vehicle_pause) && !has("--no-jev")) {
     const { buildState, judgeWindow } = await import("../lib/stop-passage-jev.mjs");
     const near = photos.filter((p) => Date.parse(p.taken_at) >= start - ppad && Date.parse(p.taken_at) <= end + ppad && p.self_captured !== false);
     let messages = [];

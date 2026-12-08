@@ -508,7 +508,10 @@ final class ChatViewModel: ObservableObject {
     /// inserts. Nothing to migrate, nothing to keep in sync, and two devices
     /// cannot disagree.
     func tappedAnswer(for messageID: UUID) -> String? {
+        // A card the server settled without a reply on it (a typed answer that was not
+        // threaded, filed by findme resolve) carries what was said as `question_answer`.
         threadIndex.replies[messageID]?.last { $0.role == "user" && !Self.isDismissal($0) }?.content
+            ?? threadIndex.byId[messageID]?.metadata?["question_answer"]
     }
 
     // MARK: - Dismissing a question

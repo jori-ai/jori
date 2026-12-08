@@ -128,6 +128,8 @@ DECAY_DAYS_SILENT = 5            # 5+ consecutive days zero reactions
 DECAY_DROP_PCT = 0.25            # 3-day rolling drop ≥25% vs prior 7d
 DECAY_DROP_WINDOW = 3
 DECAY_DROP_BASELINE = 7
+DECAY_DROP_MIN_PINGS_STRICT = 15  # hum-i-20261129-03: ...or this many pings, unless negatives corroborate
+DECAY_DROP_MIN_NEGATIVES = 2      # hum-i-20261129-03: >= this many skips in the window also qualifies
 DECAY_DROP_MIN_PINGS = 4         # global_decay_drop needs >= this many delivered pings in the 3d window
 # hum-i-20260920-01: a day that was paused for most of its waking hours
 # carries no real decay signal -- zero surfacing/reactions that day means
@@ -1313,16 +1315,24 @@ def detect_decay(state, today_row):
     if not today_mostly_paused and pings_3d is not None and pings_3d >= DECAY_DROP_MIN_PINGS \
             and spp_3 is not None and spp_7 is not None and spp_7 > 0.0:
         delta = spp_3 - spp_7
-        if delta < 0 and abs(delta) / max(0.01, spp_7) >= DECAY_DROP_PCT:
-            # hum-i-20261101-02: per-lane view of the 3-day window. Old rows
-            # without lane_pings contribute nothing.
-            lane_breakdown_3d = {}
-            for r in ([today_row] + list(reversed(daily)))[:DECAY_DROP_WINDOW]:
-                for ln, d in as_dict(r.get("lane_pings")).items():
-                    agg = lane_breakdown_3d.setdefault(
-                        ln, {"pings": 0, "reacted": 0, "negative": 0})
-                    for k in agg:
-                        agg[k] += as_dict(d).get(k, 0)
+        # hum-i-20261129-03: per-lane view of the 3-day window (hum-i-20261101-02).
+        # Old rows without lane_pings contribute nothing.
+        lane_breakdown_3d = {}
+        for r in ([today_row] + list(reversed(daily)))[:DECAY_DROP_WINDOW]:
+            for ln, d in as_dict(r.get("lane_pings")).items():
+                agg = lane_breakdown_3d.setdefault(
+                    ln, {"pings": 0, "reacted": 0, "negative": 0})
+                for k in agg:
+                    agg[k] += as_dict(d).get(k, 0)
+        negatives_3d = sum(v["negative"] for v in lane_breakdown_3d.values())
+        # hum-i-20261129-03: a 13-ping window let one skip swing the ratio and
+        # fired the global drop two days running. Need a bigger sample, or at
+        # least DECAY_DROP_MIN_NEGATIVES real negative reactions in the window.
+        # Rows with no lane_pings data (negatives unknown) keep the old gate.
+        enough_sample = (pings_3d >= DECAY_DROP_MIN_PINGS_STRICT
+                         or negatives_3d >= DECAY_DROP_MIN_NEGATIVES
+                         or not lane_breakdown_3d)
+        if enough_sample and delta < 0 and abs(delta) / max(0.01, spp_7) >= DECAY_DROP_PCT:
             events.append({
                 "lane_breakdown_3d": lane_breakdown_3d,
                 "dominant_lane": (max(lane_breakdown_3d,

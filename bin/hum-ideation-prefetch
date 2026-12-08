@@ -179,7 +179,7 @@ export function inventoryHealthy(digest) {
   return { healthy: live.length >= MIN_LIVE && deep >= MIN_CATEGORIES, live: live.length, categories_with_2plus: deep };
 }
 
-function main() {
+async function main() {
   const force = process.argv.includes("--force");
   const noFetch = process.env.HUM_IDEATION_NO_FETCH === "1";
   let resolutions = [];
@@ -222,6 +222,16 @@ function main() {
   else { decision = "skip"; reason = `inventory healthy (${inv.live} live) and nothing new since ${last.at}`; }
 
   if (decision === "run") fs.writeFileSync(STATE, JSON.stringify({ hash, at: new Date().toISOString(), seen: keys }) + "\n");
+  // Harness W7b: freeze what this slot's ideation run will see, for backtests
+  // that must not read a later world. Fail-open; never changes the decision.
+  if (decision === "run") {
+    try {
+      const { takeSnapshot } = await import("../lib/anticipation-snapshot.mjs");
+      let tz = null;
+      try { tz = (await import("../lib/open-questions.mjs")).userTz(); } catch { /* UTC slot name */ }
+      takeSnapshot({ dataDir: DIR, tz, gate: { reason, hash: hash.slice(0, 12) } });
+    } catch { /* never blocks the dispatch */ }
+  }
   process.stdout.write(JSON.stringify({ decision, reason, ...inv, hash: hash.slice(0, 12) }) + "\n");
 }
 

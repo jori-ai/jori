@@ -6,7 +6,7 @@ A watch is a standing instruction the user gave ("when X happens, do Y"). The en
 
 ## Steps
 
-1. **Read memory first.** `wiki_read` every page listed under "Memory pages". The watch page holds the user's exact words; the linked pages hold the context the instruction assumes (who, where, which addresses, what was already done). Run `recall "<topic>"` if the instruction refers to something the pages don't cover.
+1. **Read memory first.** The dispatch opens with a `<memory-brief>` (the user's recent answers, the live projects by page id, the standing rules for watches): use it before any search. Then `wiki_read` every page listed under "Memory pages". The watch page holds the user's exact words; the linked pages hold the context the instruction assumes (who, where, which addresses, what was already done). Run `recall "<topic>"` if the instruction refers to something the pages don't cover.
 2. **Check it is still needed.** If the records show the thing is already done (a sent email, a closed case, a cancelled trip), do not act. Say so in one line to the user only if they'd otherwise expect something, and stop.
 3. **Do the instruction**, within every rule in `agent/CLAUDE.md`:
    - Messages to the user: `jori-send-curl --intent watch:<watch id> --evidence-as-of live "<text>"` (precheck stays on). Write it as a person (Rule #0): what happened, why it matters, the one next step.

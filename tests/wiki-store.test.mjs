@@ -527,3 +527,51 @@ test("wiki-session-context omits the identity core when nothing is pinned but st
   // Re-pin so fixture state is restored before any later test depends on it.
   ws.setPinned("user_food_prefs", true, { editedBy: "test" });
 });
+
+test("wiki-session-context cuts each pinned-menu description to a fixed width and leaves short ones whole", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const long = "A long description that keeps going well past the menu width so the line would otherwise carry the whole paragraph; ".repeat(3).trim();
+  ws.savePage("project_menu_long", `---\nname: Menu long\ndescription: ${long}\ntype: project\nstatus: active\n---\nBody of the long page.\n`, { editedBy: "test" });
+  ws.savePage("project_menu_short", "---\nname: Menu short\ndescription: Short and whole\ntype: project\nstatus: active\n---\nBody of the short page.\n", { editedBy: "test" });
+  // A locked page makes the other pinned pages render as the one-line menu.
+  ws.setPinned("user_food_prefs", true, { editedBy: "test" });
+  ws.setPinLocked("user_food_prefs", true);
+  ws.setPinned("project_menu_long", true, { editedBy: "test" });
+  ws.setPinned("project_menu_short", true, { editedBy: "test" });
+  const run = (extraEnv) => {
+    const r = spawnSync("node", [path.resolve("bin/wiki-session-context")], {
+      encoding: "utf8",
+      env: { ...process.env, MEMORY_INDEX_DIR: fixtureMemoryDir, MEMORY_INDEX_DB: fixtureDb, ...extraEnv },
+    });
+    assert.equal(r.status, 0, `exit ${r.status}: ${r.stderr}`);
+    return JSON.parse(r.stdout).hookSpecificOutput.additionalContext;
+  };
+  // The menu line is "- **title** — description  ·  `wiki_read id`": read the
+  // description back out with string positions, not a pattern.
+  const descOf = (ctx, id) => {
+    const line = ctx.split("\n").find((l) => l.includes(`wiki_read ${id}`));
+    assert.ok(line, `menu line for ${id}`);
+    const from = line.indexOf(" — ") + 3;
+    return line.slice(from, line.indexOf("  ·  "));
+  };
+  try {
+    const ctx = run({});
+    assert.ok(ctx.includes("Pinned menu"));
+    const cut = descOf(ctx, "project_menu_long");
+    assert.ok(cut.endsWith("…"), "a long description ends in an ellipsis");
+    assert.ok(cut.length <= 121, `cut to the width plus the ellipsis, got ${cut.length}`);
+    assert.ok(long.startsWith(cut.slice(0, -1)), "what is kept is the start of the description");
+    assert.ok(!ctx.includes(long), "the whole paragraph is not in the bundle");
+    assert.equal(descOf(ctx, "project_menu_short"), "Short and whole");
+    // 0 turns the cut off; another width moves it (and the cache is keyed on the width).
+    assert.ok(run({ WIKI_MENU_DESC_MAX: "0" }).includes(long));
+    const narrow = descOf(run({ WIKI_MENU_DESC_MAX: "40" }), "project_menu_long");
+    assert.ok(narrow.length <= 41 && narrow.endsWith("…"));
+    // Not a number: the default width.
+    assert.equal(descOf(run({ WIKI_MENU_DESC_MAX: "wide" }), "project_menu_long"), cut);
+  } finally {
+    ws.setPinned("project_menu_long", false, { editedBy: "test" });
+    ws.setPinned("project_menu_short", false, { editedBy: "test" });
+    ws.setPinLocked("user_food_prefs", false);
+  }
+});

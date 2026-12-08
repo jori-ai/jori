@@ -155,3 +155,92 @@ test("an overlap with only the soft-block call keeps the pick, tagged; the call 
   });
   withCalendar([], () => assert.deepEqual(pick("2026-10-20", "21:00"), { drop: false, tag: null }));
 });
+
+// ── Commitments kept on a second calendar ──────────────────────────────────
+// An installation can keep some commitments only on a second calendar (a work
+// calendar). The check read only the primary calendar, so a time was offered
+// that collided with events living only there. agent/local/config/calendar.json
+// `conflict_calendars` names the calendars besides primary; this fake gog serves
+// each calendar its own events (or a failed read).
+const LOCAL2 = path.join(tmp, "local2");
+fs.mkdirSync(path.join(LOCAL2, "config"), { recursive: true });
+fs.writeFileSync(path.join(LOCAL2, "instance.json"), JSON.stringify({ tz: "America/Chicago" }));
+fs.writeFileSync(path.join(LOCAL2, "config", "calendar.json"),
+  JSON.stringify({ conflict_calendars: [{ id: "work-cal@group.example.test", name: "Work" }] }));
+fs.mkdirSync(path.join(tmp, "bin2"));
+fs.writeFileSync(path.join(tmp, "bin2/gog"), [
+  "#!/usr/bin/env node",
+  'const fs = require("node:fs");',
+  "const argv = process.argv.slice(2);",
+  'const cal = argv[2] && !argv[2].startsWith("--") ? argv[2] : "primary";',
+  'const byCal = JSON.parse(fs.readFileSync(process.env.FAKE_GOG_BYCAL, "utf8"));',
+  'if (byCal[cal] === "FAIL") { process.stderr.write("403 forbidden\\n"); process.exit(1); }',
+  "process.stdout.write(JSON.stringify({ events: byCal[cal] || [] }));",
+  "",
+].join("\n"), { mode: 0o755 });
+function runCals(args, byCal, local = LOCAL2) {
+  const f = path.join(tmp, `bycal-${n++}.json`);
+  fs.writeFileSync(f, JSON.stringify(byCal));
+  const r = spawnSync(BIN, [...args, "--json"], {
+    encoding: "utf8", timeout: 30000,
+    env: { ...process.env, PATH: `${tmp}/bin2:${process.env.PATH}`, FAKE_GOG_BYCAL: f, JORI_LOCAL_DIR: local },
+  });
+  let json = null;
+  try { json = JSON.parse(r.stdout); } catch { /* usage errors print no JSON */ }
+  return { status: r.status, json, stderr: r.stderr, names: (json?.events || []).map((e) => e.summary).sort() };
+}
+const WORK_ONLY = { primary: [], "work-cal@group.example.test": [ev("Site walkthrough", "2030-03-12T10:00:00-05:00", "2030-03-12T11:00:00-05:00")] };
+
+test("an event that lives only on a listed second calendar is a conflict; unlisted, it is not (the old blind spot)", () => {
+  const hit = runCals(["2030-03-12", "--time", "10:00", "--duration-hours", "1"], WORK_ONLY);
+  assert.equal(hit.status, 1);
+  assert.deepEqual(hit.names, ["Site walkthrough"]);
+  assert.equal(hit.json.events[0].calendar, "work-cal@group.example.test");
+  const unlisted = runCals(["2030-03-12", "--time", "10:00", "--duration-hours", "1"], WORK_ONLY, LOCAL); // no calendar.json
+  assert.equal(unlisted.status, 0);
+});
+
+test("a copy of a primary event on the second calendar is counted once; a free copy never counts", () => {
+  const p = ev("Contractor walkthrough", "2030-03-12T10:00:00-05:00", "2030-03-12T11:00:00-05:00");
+  const r = runCals(["2030-03-12", "--time", "10:00", "--duration-hours", "1"], {
+    primary: [p],
+    "work-cal@group.example.test": [{ ...p, summary: "contractor walkthrough " }, ev("Hours copy", "2030-03-12T10:00:00-05:00", "2030-03-12T11:00:00-05:00", { transparency: "transparent" })],
+  });
+  assert.equal(r.status, 1);
+  assert.deepEqual(r.names, ["Contractor walkthrough"]);
+});
+
+test("a second calendar that cannot be read is skipped and named; a failed primary read still fails open", () => {
+  const r = runCals(["2030-03-12", "--time", "10:00", "--duration-hours", "1"],
+    { primary: [ev("Dentist", "2030-03-12T10:30:00-05:00", "2030-03-12T11:00:00-05:00")], "work-cal@group.example.test": "FAIL" });
+  assert.equal(r.status, 1);
+  assert.deepEqual(r.json.unchecked_calendars, ["Work"]);
+  assert.match(r.stderr, /could not read calendar "Work"/);
+  const p = runCals(["2030-03-12", "--time", "10:00"], { ...WORK_ONLY, primary: "FAIL" });
+  assert.equal(p.status, 0);
+  assert.equal(p.json.conflict, false);
+});
+
+test("--free-slots offers only stretches clear on every conflict calendar, and nothing when the calendar cannot be read", () => {
+  const byCal = {
+    primary: [ev("Call", "2030-03-12T13:00:00-05:00", "2030-03-12T13:30:00-05:00"), ev("Awareness", "2030-03-12T09:00:00-05:00", "2030-03-12T18:00:00-05:00", { transparency: "transparent" })],
+    "work-cal@group.example.test": [ev("Demo day", "2030-03-12T08:30:00-05:00", "2030-03-12T12:00:00-05:00"), ev("Inspection", "2030-03-13T15:00:00-05:00", "2030-03-13T17:00:00-05:00")],
+  };
+  const r = runCals(["--free-slots", "2030-03-12", "2030-03-13", "--duration-min", "60", "--between", "09:00-18:00"], byCal);
+  assert.equal(r.status, 0);
+  assert.deepEqual(r.json.slots.map((s) => `${s.date} ${s.local}`), [
+    "2030-03-12 12:00-13:00",
+    "2030-03-12 13:30-18:00",
+    "2030-03-13 09:00-15:00",
+    "2030-03-13 17:00-18:00",
+  ]);
+  assert.deepEqual(r.json.calendars, ["primary", "Work"]);
+  // 12:00-13:00 is a free hour; a 90-minute ask does not get it.
+  assert.ok(!runCals(["--free-slots", "2030-03-12", "--duration-min", "90"], byCal).json.slots.some((s) => s.local === "12:00-13:00"));
+  assert.ok(runCals(["--free-slots", "2030-03-12", "--duration-min", "60"], byCal).json.slots.some((s) => s.local === "12:00-13:00"));
+  const failed = runCals(["--free-slots", "2030-03-12"], { ...byCal, primary: "FAIL" });
+  assert.equal(failed.status, 3);
+  assert.deepEqual(failed.json.slots, []);
+  assert.equal(runCals(["--free-slots", "2030-03-12", "--between", "18:00-09:00"], byCal).status, 2);
+  assert.equal(runCals(["--free-slots", "2030-03-01", "2030-04-15"], byCal).status, 2); // more than 31 days
+});

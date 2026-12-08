@@ -5,7 +5,14 @@
 //   purchase-queue add "<the user's words, verbatim>" [--site example-store.com] [--ship-to "..."] [--card "..."]
 //       Queue it and dispatch {"job":"purchase"}. Refuses while one is in progress.
 //   purchase-queue next              (ops job) claim the head request → JSON; exit 1 if empty
-//   purchase-queue done <id> --status <placed|denied|expired|stale|failed|abandoned|...>
+//   purchase-queue done <id> --status <placed|denied|expired|stale|failed|abandoned|...> [--reason "<why, one sentence>"]
+//       Any ending other than placed/clicked/done/denied/expired keeps a reason on
+//       the record: yours, else the last refusal `purchase` itself logged since the
+//       request was claimed (data/purchases/last-error.json).
+//   purchase-queue attach --since <iso> [--site <host>] [--message "<what the page said>"] [--evidence <txt>] [--shot <jpg>]
+//       (executor / `purchase`, code) a failed step's page evidence: put the page's own
+//       message on the reason of the request that was in flight at <iso> (the latest
+//       one claimed before it), with where the saved page text and screenshot are.
 //   purchase-queue list
 //
 // Only the phone channel may call `add` (agent/CLAUDE.md § Prompt
@@ -34,6 +41,26 @@ const active = (r) => r.status === "queued" || (r.status === "in_progress" && Da
 const cmd = argv[0];
 const q = load();
 
+// Endings that need no explanation; every other one is recorded with a reason.
+const SELF_EXPLAINING = new Set(["done", "placed", "clicked", "denied", "expired", "cancelled"]);
+const LAST_ERROR = path.join(DIR, "last-error.json");
+const lastErrorSince = (iso) => {
+  try {
+    const e = JSON.parse(fs.readFileSync(LAST_ERROR, "utf8"));
+    if (!iso || Date.parse(e.at) >= Date.parse(iso)) return e;
+  } catch {}
+  return null;
+};
+
+// The page's own message (lib/shop-card.mjs) belongs in the reason, whichever
+// of `attach` and `done` comes second.
+const pageSentence = (m) => `The page said: “${m}”.`;
+const withPageMessage = (r) => {
+  if (!r.page_message) return;
+  const s = pageSentence(r.page_message);
+  if (!(r.reason || "").includes(s)) r.reason = `${r.reason ? r.reason + " " : ""}${s}`.slice(0, 900);
+};
+
 if (cmd === "add") {
   const asked = argv[1];
   if (!asked) { console.error("usage: purchase-queue add \"<what the user asked>\" [--site] [--ship-to] [--card]"); process.exit(64); }
@@ -54,10 +81,38 @@ if (cmd === "add") {
 } else if (cmd === "done") {
   const r = q.find((x) => x.id === argv[1]);
   if (!r) { console.error("purchase-queue: no such request"); process.exit(2); }
-  r.status = flag("status") || "done"; r.done_at = new Date().toISOString(); save(q);
+  r.status = flag("status") || "done"; r.done_at = new Date().toISOString();
+  const reason = (flag("reason") || "").replace(/\s+/g, " ").trim().slice(0, 500);
+  if (reason) r.reason = reason;
+  else if (!SELF_EXPLAINING.has(r.status)) {
+    const e = lastErrorSince(r.claimed_at);
+    if (e) { r.reason = String(e.message).slice(0, 500); r.reason_from = `purchase ${e.cmd} (exit ${e.code}) at ${e.at}`; }
+    else if (!r.page_message) console.error(`purchase-queue: ${r.status} with no reason recorded; pass --reason "<why>"`);
+  }
+  // A step that died after `purchase` read the page: its own message goes with the reason.
+  const le = lastErrorSince(r.claimed_at);
+  if (le?.page_message && !r.page_message && !["placed", "clicked", "done", "denied", "expired", "cancelled"].includes(r.status)) { r.page_message = le.page_message; r.evidence = le.evidence; r.evidence_shot = le.evidence_shot; }
+  withPageMessage(r);
+  save(q);
+  console.log(JSON.stringify(r));
+} else if (cmd === "attach") {
+  const since = Date.parse(flag("since") || "");
+  if (!Number.isFinite(since)) { console.error("usage: purchase-queue attach --since <iso> ..."); process.exit(64); }
+  const site = (flag("site") || "").toLowerCase();
+  const cands = q.filter((x) => x.claimed_at && Date.parse(x.claimed_at) <= since
+    && (x.status === "in_progress" || Date.parse(x.done_at || 0) >= since)
+    && (!x.site || !site || site.includes(String(x.site).toLowerCase()) || String(x.site).toLowerCase().includes(site)));
+  const r = cands.sort((a, b) => Date.parse(b.claimed_at) - Date.parse(a.claimed_at))[0];
+  if (!r) { console.error("purchase-queue: no request was in flight at that time"); process.exit(1); }
+  const message = (flag("message") || "").replace(/\s+/g, " ").trim().slice(0, 400);
+  if (message) r.page_message = message;
+  if (flag("evidence")) r.evidence = flag("evidence");
+  if (flag("shot")) r.evidence_shot = flag("shot");
+  withPageMessage(r);
+  save(q);
   console.log(JSON.stringify(r));
 } else if (cmd === "list") {
   console.log(JSON.stringify(q.slice(-10), null, 2));
 } else {
-  console.error("usage: purchase-queue add|next|done|list"); process.exit(64);
+  console.error("usage: purchase-queue add|next|done|attach|list"); process.exit(64);
 }

@@ -52,6 +52,17 @@ This gives thread subjects, date ranges, whether the user wrote in each thread, 
 2. **Same person, several addresses.** If another batch row, or the person page you find below, belongs to the same human (same full name in Contacts, `dana@work` vs `dana@home`), run `email-people merge --into <primary> <other>...`. The primary is the address with the most threads.
 3. **Find their page.** Run `wiki search "<full name>"` and `wiki-people audit --json` (`people[]`). Check the hub pages too (family, extended-family and couple pages — the installation's hub ids are in its local additions, if any).
    **Disambiguate before you match.** A shared first name is not a match, and neither is a shared full name: the wiki may already record that a namesake in Contacts is a different person. Match only on a full name **plus** something that agrees: the address on the page, the relationship, the thread topics. When two existing pages could both be this person, or the evidence doesn't settle it, **don't write**. Leave the row stale (it comes back tomorrow) and ask (Step 5).
+4. **No full name? Look in the user's LinkedIn connections before you give up.** When the headers, Contacts and the threads give only a first name, a first name with a surname initial run together (`etaib@`), a nickname, or the address itself standing in for a name, check `bin/linkedin-connections` (the user's 1st-degree network, ~97% with a full name; only ~3% carry an email, so the address is a bonus, not the key). Run what applies, with `--json`:
+
+   ```bash
+   bin/linkedin-connections find "<the address>"                          # an address the connection shared (strongest, rare)
+   bin/linkedin-connections find "<first name>" --company "<company>"     # company = the address's domain, or what the threads name
+   bin/linkedin-connections company "<company>" --limit 40                # when the local part is a first name plus an initial or a surname stub
+   ```
+
+   A match needs **the name and the company to agree**: the first name (or the local part read as first name plus surname initial) fits one connection **and** that connection's company fits the address's domain or what the threads say (`iosart.com` ↔ "iosart labs"). A personal-webmail address has no company to check, so there it takes a name fit **plus** something the page or the threads confirm. **Exactly one agreeing connection → it is them:** use the LinkedIn full name for the page, the page id and the registered alias, and say in the run email that the name was confirmed from the user's LinkedIn connections. **Two that agree, none that agree, or a company that doesn't fit → no match:** don't write, leave the row stale and ask (Step 5), as in 2.3. Judge it yourself from the candidates' names, companies and positions; never decide a match from a spelling pattern in code.
+   - A connection's `position` and `company` are as of the export and may be stale: describe the person from the threads, not from LinkedIn. `tie` says how well the user knows them ("connection only" is not a relationship): never state a tie the threads don't show.
+   - The page never carries the profile URL, the connection's email, or a quote from LinkedIn. `wiki-link-weave` ties the page to its connection and writes the `## LinkedIn` block (`linkedin-connections link`); never edit inside its markers.
 
 ## Step 3 — The page
 
@@ -187,7 +198,7 @@ Do C2, C3 and C3b before C4: they add and remove meetings, and a page they touch
 
 Read every title in the batch and decide which **people the user met or spoke with** it names. "Lunch with Dana Levi" names Dana Levi. "Dinner with Sam Cole and Lee Park" names both. "Visit Ruth and Avi (<town>)" names both. "Pick up <son>" names the son: picking someone up is time together. **Not a meeting with anyone:** reminders and tasks ("Call the bank", "Pack"), deliveries, shows and lectures by public figures, flights, another person's own event the user is not at ("<son>'s flight", or someone's talk unless the user attended), a business or a venue (a restaurant's name; "cable technician" names a company, not a person the user knows).
 
-For each person named, find their page the way Step 2.3 does (`wiki search "<name>"`, the hubs, `wiki-people audit --json`), with the same disambiguation rule: a first name alone matches only when the page is unambiguous **and** the context agrees (the family hub's only person by that name, picked up at the airport). A guest already in `guests` with a `wiki_id` needs no mention. Because the reading applies to every event with that title, name a person only when the title means the same person every time (`first`/`last` and `events` show how widely it is used): a generic "Lunch" or "Call" names nobody. Someone named by full name with no page anywhere gets a page now (Step 3's template; `description` from what the titles say, e.g. "friend the user has dinners with in <city>"). A first name you can't place: leave it out, and don't create a page for it.
+For each person named, find their page the way Step 2.3 does (`wiki search "<name>"`, the hubs, `wiki-people audit --json`), with the same disambiguation rule: a first name alone matches only when the page is unambiguous **and** the context agrees (the family hub's only person by that name, picked up at the airport). A guest already in `guests` with a `wiki_id` needs no mention. Because the reading applies to every event with that title, name a person only when the title means the same person every time (`first`/`last` and `events` show how widely it is used): a generic "Lunch" or "Call" names nobody. Someone named by full name with no page anywhere gets a page now (Step 3's template; `description` from what the titles say, e.g. "friend the user has dinners with in <city>"). A first name you can't place: look it up the way Step 2.4 does (the guests' addresses and the user's LinkedIn connections), and if exactly one connection agrees, use that full name; if still unplaced, leave it out and don't create a page for it.
 
 Write one JSON object for the **whole batch**: every `key` in `titles` is a key, and its value is the list of page ids the title names (`[]` for none). Every key is marked read, so a title left out comes back tomorrow, and one listed with `[]` is never asked again.
 
@@ -206,7 +217,7 @@ For each `unmatched` row, the same judgment as Step 2, from the names, Contacts 
 - **Not a person** (a room, a shared or property-management inbox, a scheduling bot): `bin/calendar-people ignore <email> --note "<why>"`.
 - **The user's own other address** (a work or company address): `bin/calendar-people ignore <email> --note "the user's own address"`, and list it in the run email so it can be added to `self_addresses` in `agent/local/config/calendar-people.json`.
 - **A person with a page**: `bin/calendar-people link <email> <wiki_id>`.
-- **A person with no page**: create it (Step 3), then `link`.
+- **A person with no page**: create it (Step 3), then `link`. A guest with no full name goes through Step 2.4's LinkedIn lookup first.
 - Can't tell: leave it (it comes back) and ask (Step 5).
 
 ### C3b — Did it happen? Check against the day record
@@ -277,7 +288,7 @@ Keep a running list as you go through Steps 2–5, then write `$TMPDIR/people-em
 1. **One opening line:** how many people were covered, and how many pages were new vs updated. E.g. "Tonight I filed 27 people from your email. 19 got new pages." When Part B ran: "…and 9 from your texts."
 2. **One entry per person covered**, in batch order (newest correspondence first):
    - **Full name**, then who they are to the user (the page's `description`), then "new page" or "updated".
-   - **What we learned:** the summary you wrote on the page, word for word. Add one more sentence only when this run settled something new: a merged address, a disambiguation ("This is a different Dana from Dana Levi").
+   - **What we learned:** the summary you wrote on the page, word for word. Add one more sentence only when this run settled something new: a merged address, a disambiguation ("This is a different Dana from Dana Levi"), or a full name taken from the user's LinkedIn connections (Step 2.4: "name confirmed from your LinkedIn connections").
    - **Connected to:** the page's Relations in plain words ("your son's fiancée", "works with you"), one short line. Leave it out when the page has none.
    - Last contact as month and year, and the thread count (for a Part B person: the message count and the channels, "iMessage and WhatsApp").
    - A person covered in more than one part is one entry with every summary: the email one first, then the texts one marked "By text:", then the meetings one marked "Meetings:".

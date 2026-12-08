@@ -321,3 +321,87 @@ test("end to end: fills a processor's cross-origin frame with real keys, clicks 
   await assert.rejects(C.frameMap(s), (e) => e.message.includes("fresh connection"));
   s.close();
 });
+
+// ── a saved card the merchant draws in a frame (Ticketmaster) ──────────────
+test("maskedCardEndings: a masked ending counts, a bare four-digit number does not", () => {
+  const e = (t) => C.maskedCardEndings(t).sort();
+  assert.deepEqual(e("Visa •••• 8765"), ["8765"]);
+  assert.deepEqual(e("Visa\n••••\n8765\nExpires 03/29"), ["8765"]);
+  assert.deepEqual(e("Visa ending in 8765"), ["8765"]);
+  assert.deepEqual(e("Card ending with 8765 · Last 4 digits: 4242"), ["4242", "8765"]);
+  assert.deepEqual(e("xxxx-8765 and x4242 and ****1111"), ["1111", "4242", "8765"]);
+  assert.deepEqual(e("Mastercard 5555"), ["5555"]);
+  // Bare numbers are not cards: a ZIP, a year, a price, a longer run of digits, a word ending in x.
+  assert.deepEqual(e("Ship to Springfield IL 62701. Sun Jan 17 2027 6pm. Total 8765 USD. Section 8765"), []);
+  assert.deepEqual(e("Tix 8765 and card number 4111111111118765"), []);
+  assert.deepEqual(e("•••• 87655"), [], "a longer digit run is not a four-digit ending");
+  assert.deepEqual(e(""), []);
+  assert.deepEqual(e(null), []);
+  // The function is sent into a frame as source text: it must stand alone.
+  assert.deepEqual(new Function(`return (${C.maskedCardEndings})("Visa ending in 8765")`)(), ["8765"]);
+});
+
+const SAVED = (extra) => `<!doctype html><html><body style="margin:0;font:14px sans-serif">
+<h3>Stored Payment Methods</h3><div><span>Visa</span> <span>••••</span> <span>8765</span></div>${extra || ""}</body></html>`;
+
+test("end to end: a saved card drawn in a visible same-site frame vouches for its last 4, and nothing else does", async (t) => {
+  const chrome = await startChrome();
+  if (!chrome) return t.skip("no Chrome to drive");
+  const origin = {};
+  const srv = await serve((req, res) => {
+    res.setHeader("content-type", "text/html; charset=utf-8");
+    const u = new URL(req.url, "http://x");
+    const frame = (src, style = "width:500px;height:120px;border:0") => `<iframe src="${src}" style="${style}"></iframe>`;
+    const adHost = `http://ads.thirdparty.test:${origin.port}`;
+    if (u.pathname === "/saved") return res.end(SAVED(u.searchParams.get("extra") || ""));
+    if (u.pathname === "/zip") return res.end(`<html><body>Billing ZIP 8765 · Sun Jan 17 2027</body></html>`);
+    const v = u.searchParams.get("v");
+    const body = {
+      ok: frame("/saved"),
+      two: frame("/saved?extra=" + encodeURIComponent("<div>Mastercard •••• 4242</div>")),
+      nested: `<iframe src="/wrap" style="width:520px;height:160px;border:0"></iframe>`,
+      ad: frame(`${adHost}/saved`),
+      hidden: frame("/saved", "display:none"),
+      zip: frame("/zip"),
+      none: `<p>No frames here. Visa •••• 8765 is only in the page.</p>`,
+    }[v] || "";
+    if (u.pathname === "/wrap") return res.end(`<html><body>${frame("/saved")}</body></html>`);
+    res.end(`<!doctype html><html><body>Checkout ${body}</body></html>`);
+  });
+  origin.port = srv.address().port;
+  t.after(async () => { await chrome.stop(); srv.close(); });
+
+  const open = async (v) => {
+    const tab = await (await fetch(`http://127.0.0.1:${chrome.port}/json/new?${encodeURIComponent(`http://merchant.test:${origin.port}/checkout?v=${v}`)}`, { method: "PUT" })).json();
+    await B.sleep(900);
+    return tab;
+  };
+  const check = async (v, opts = {}) => {
+    const tab = await open(v);
+    const s = await B.connect(tab);
+    try { return await C.cardShownInFrames(s, { site: opts.site || "merchant.test", last4: opts.last4 || "8765", processors: ["processor.test"] }); } finally { s.close(); }
+  };
+
+  assert.deepEqual(await check("ok"), { ok: true, ambiguous: false, frames: 1 });
+  assert.equal((await check("ok", { last4: "4242" })).ok, false, "a different card is not vouched for");
+  assert.equal((await check("ok", { site: "other.test" })).ok, false, "the tab must be on the approved site");
+  assert.equal((await check("nested")).ok, true, "a frame inside a same-site frame is read too");
+  const two = await check("two");
+  assert.deepEqual([two.ok, two.ambiguous], [false, true], "two cards shown: which one the order uses is unknown");
+  assert.equal((await check("ad")).ok, false, "a third-party frame cannot vouch, even showing the same text");
+  assert.equal((await check("hidden")).ok, false, "a hidden frame is not shown");
+  assert.equal((await check("zip")).ok, false, "a bare 8765 in a frame is not a card");
+  assert.equal((await check("none")).ok, false, "the page's own text is the page check's job, not this one's");
+
+  // The shared step: no typed number field here, so the saved card's text carries it.
+  const tab = await open("ok");
+  const via = await C.frameVouchesForCard(() => B.connect(tab), { site: "merchant.test", last4: "8765", processors: ["processor.test"] });
+  assert.deepEqual(via, { ok: true, via: "card-text", detail: null });
+  const tab2 = await open("two");
+  const no = await C.frameVouchesForCard(() => B.connect(tab2), { site: "merchant.test", last4: "8765", processors: ["processor.test"] });
+  assert.equal(no.ok, false);
+  assert.match(no.detail, /more than one card/);
+  const tab3 = await open("zip");
+  const none = await C.frameVouchesForCard(() => B.connect(tab3), { site: "merchant.test", last4: "8765", processors: ["processor.test"] });
+  assert.match(none.detail, /none shows a card ending 8765/);
+});

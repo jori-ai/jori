@@ -34,3 +34,12 @@ test("meal word follows the start-time bucket only", () => {
   assert.equal(mealWord({ time_of_day: "errand_appointment_or_visit" }), null);
   assert.equal(promptFacts({ visit_id: "v", time_of_day: "dinner", candidates: [] }).meal_word, "dinner");
 });
+
+import { ledgerAnsweredRows } from "../lib/location-ask-filter.mjs";
+test("answered: a learnings row keyed by id, or a ledger answered event, settles the ask", () => {
+  assert.equal(alreadyAnswered(e(), [{ answered_at: "t", id: "v1" }]), true);
+  assert.equal(alreadyAnswered(e(), [{ answered_at: "t", id: "v2" }]), false);
+  assert.equal(alreadyAnswered(e(), ledgerAnsweredRows([{ ev: "asked", id: "v1" }, { ev: "answered", id: "v1", at: "t" }])), true);
+  assert.equal(alreadyAnswered(e(), ledgerAnsweredRows([{ ev: "asked", id: "v1" }])), false);
+  assert.deepEqual(ledgerAnsweredRows(null), []);
+});

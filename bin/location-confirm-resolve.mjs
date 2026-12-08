@@ -453,15 +453,24 @@ Reply with ONE LINE of compact JSON, no prose, no markdown fence:
 // Returns {decision, venue?, reasoning, source} or null (centroid missing → defer).
 async function localResolve(centroid, cands, cal, msgs, dwellWindow, ctx = {}) {
   if (!centroid || typeof centroid.lat !== "number") return null;
-  const names = cands.map((c) => c.name);
+  // Tier 1 needs an INDEPENDENT candidate (OSM/Google) that carries the same
+  // name as a past confirmation. A candidate that is only the user's own
+  // history (source "confirmed_history", lib/stop_candidates.py) would match
+  // itself, so it is left to the model below, which sees its history.
+  // And when two different places of the user's own are at this stop
+  // (ask.known_ambiguous, lib/stop_candidates.py), code never picks between
+  // them: tier 1 stands down and the model, holding both histories, decides.
+  const independent = cands.filter((c) => c.source !== "confirmed_history");
+  const names = independent.map((c) => c.name);
   const lc = names.map((n) => String(n).toLowerCase());
+  const memLc = ctx.knownAmbiguous ? [] : lc;
 
   // 1) Favorite/frequent memory: confirmed stops near the centroid whose name is a candidate.
   const near = {};
   for (const s of loadConfirmedStops()) {
     if (!s.centroid || typeof s.centroid.lat !== "number") continue;
     if (haversineM(centroid.lat, centroid.lon, s.centroid.lat, s.centroid.lon) > MEM_RADIUS_M) continue;
-    const i = lc.indexOf(String(s.name || "").toLowerCase());
+    const i = memLc.indexOf(String(s.name || "").toLowerCase());
     if (i >= 0) near[names[i]] = (near[names[i]] || 0) + 1;
   }
   const mem = Object.entries(near).sort((a, b) => b[1] - a[1])[0];
@@ -565,7 +574,7 @@ if (process.argv.includes("--resolve-only")) {
     const r = await localResolve(
       payload.centroid, payload.candidates || [], payload.calendarEvents || [],
       payload.messages || [], payload.dwellWindow || null,
-      payload.stated ? { stated: async () => payload.stated } : {},
+      { ...(payload.stated ? { stated: async () => payload.stated } : {}), knownAmbiguous: payload.known_ambiguous === true },
     );
     process.stdout.write(JSON.stringify(r || { decision: "ask", reasoning: "no_centroid" }));
     process.exit(0);
@@ -766,7 +775,8 @@ if (!existsSync(LOCAL_OFF)) {
     const lv = await localResolve(ask.centroid, topCandidates, calendarEvents, recentMessages, {
       startMs: dwellStart.getTime(),
       endMs: dwellEnd.getTime(),
-    }, { wiki: wikiHits, askId: ask.ask_id || null, durationMin: ask.duration_min, stated: sbKey && statedMod ? stated : null });
+    }, { wiki: wikiHits, askId: ask.ask_id || null, durationMin: ask.duration_min, stated: sbKey && statedMod ? stated : null,
+      knownAmbiguous: ask.known_ambiguous === true });
     if (lv) {
       // Promote BEFORE emitting: emit() calls process.exit(), so anything
       // after it never runs.

@@ -23,7 +23,22 @@
 //                     [--due YYYY-MM-DD] [--who "<name>"] --why "<evidence>"
 //                     [--jori no|autonomous|needs_ok] [--size small|medium|large] [--plan "<how>"] [--by <who>]
 //                                        A task for the user needs --due (it goes on their task list).
-//   projects task update <pt-id> [--title] [--due] [--owner] [--who] [--why] [--jori] [--size] [--plan] [--page-title] [--by]
+//   projects task add --type promise|plan-step|waiting --title "<…>" [--project <id>] [--owner user|jori|other]
+//                     [--who "<name>"] (waiting: who owes it; owner defaults to other)
+//                     [--due YYYY-MM-DD] [--parent <pt-id>] [--source-channel chat|email|…]
+//                     [--source-message <id>] [--quote "<the words it came from>"] [--done-check '<json>']
+//                                        A promise Jori made, or one step of a multi-step request:
+//                                        no project needed; owner defaults to jori for a promise;
+//                                        no --due means tomorrow. The nightly projects job, slip
+//                                        follow-ups and project-work leave these alone.
+//   projects edit <id> [--name "<Name>"] [--description "<one line>"] [--status <…>] [--link <wiki id>]… [--by <who>]
+//                                        Rename a project page, change its one line or status, or add
+//                                        links under `## Related`. The block's sections stay write-section's.
+//
+//   projects task update <pt-id> [--title] [--due] [--owner] [--who] [--why] [--jori] [--size] [--plan] [--page-title] [--project <id>] [--by]
+//                                        --project: move the task to another project page (recorded in
+//                                        the task's `moves`; the same item stays on the user's list and
+//                                        its notes are rewritten to name the new project).
 //                                        --page-title: how the task reads on the wiki page when its own title
 //                                        carries an amount or a health detail (the user's list keeps their words).
 //   projects task done <pt-id> --note "<what shows it is done>" [--by]
@@ -39,9 +54,20 @@
 //   projects task work-budget [--json]   The project-work lane's share of the week so far.
 //   projects task sync [--dry-run]       Two-way sync with Google Tasks. Network: un-sandboxed only.
 //
+// Outside updates (a tracker the project keeps elsewhere, e.g. a quotes board):
+//   projects update add --project <id> --text "<what changed>" [--source "<tracker>"]
+//                       [--subject "<who or what>"] [--ref <key>] [--at <ISO>] [--by <who>]
+//                                        Record it in the ledger, queue the page for the nightly
+//                                        refresh, and show it under `## Just in` now. --ref makes
+//                                        it idempotent (the same change recorded twice is kept once).
+//   projects update list [--project <id>] [--all] [--json]   Pending updates (--all: folded too) and the queue.
+//   projects update fold --project <id> [--through <ISO>] [--by <who>]   The page has caught up: mark its
+//                                        updates folded (with --through, only those recorded by then: the
+//                                        bundle's generated_at), take them off the queue and `## Just in`.
+//
 // The block holds `## Goal` and `## What you might need` (both required) and
-// whatever else the playbook asks for; `## Tasks` is always written by code from
-// the ledger. Everything outside the block is left as it is.
+// whatever else the playbook asks for; `## Tasks` and `## Just in` are always
+// written by code from the ledger. Everything outside the block is left as it is.
 
 "use strict";
 
@@ -97,9 +123,11 @@ function str(name) {
 // the nightly write-section renders it anyway).
 function refresh(projectIds) {
   if (flag("no-refresh")) return [];
+  const ids = new Set(projectIds.filter(Boolean)); // a promise or plan step may have no project page
+  if (!ids.size) return [];
   const ledger = pt.load();
   const done = [];
-  for (const id of new Set(projectIds)) {
+  for (const id of ids) {
     try { if (pr.refreshPageTasks(id, { ws: ws(), ledger, by: str("by") || "projects:tasks" })) done.push(id); }
     catch (e) { console.error(`projects: could not refresh ${id}: ${e.message}`); }
   }
@@ -107,7 +135,7 @@ function refresh(projectIds) {
 }
 
 function brief(t) {
-  return { id: t.id, project: t.project, title: t.title, owner: t.owner, due: t.due, status: t.status, jori: t.jori.mode, state: t.jori.state };
+  return { id: t.id, type: t.type || "task", project: t.project, title: t.title, owner: t.owner, due: t.due, status: t.status, jori: t.jori.mode, state: t.jori.state };
 }
 
 // Make the user's task list and the ledger agree, now.
@@ -187,20 +215,27 @@ function taskCmd(sub) {
   if (sub === "list") {
     const l = pt.load();
     const rows = Object.values(l.tasks).filter((t) => (flag("all") || t.status === "open") && (!str("project") || t.project === str("project")))
-      .sort((a, b) => a.project.localeCompare(b.project) || String(a.due || "9999").localeCompare(String(b.due || "9999")));
+      .sort((a, b) => String(a.project || "").localeCompare(String(b.project || "")) || String(a.due || "9999").localeCompare(String(b.due || "9999")));
     if (flag("json")) { console.log(JSON.stringify(rows, null, 1)); return 0; }
-    for (const t of rows) console.log(`${t.id}  ${t.status.padEnd(7)} ${t.owner.padEnd(5)} ${(t.due || "").padEnd(10)}  ${t.project.padEnd(36)} ${t.title}${t.jori.mode !== "no" ? `  [jori: ${t.jori.mode}/${t.jori.state}]` : ""}`);
+    for (const t of rows) console.log(`${t.id}  ${t.status.padEnd(7)} ${t.owner.padEnd(5)} ${(t.due || "").padEnd(10)}  ${String(t.project || `(${t.type || "task"})`).padEnd(36)} ${t.title}${t.jori.mode !== "no" ? `  [jori: ${t.jori.mode}/${t.jori.state}]` : ""}`);
     return 0;
   }
 
   if (sub === "add") {
     const project = str("project");
-    const row = project && ws().getPage(project);
-    if (!row) die(`no wiki page ${project}`);
-    if (pr.frontmatterOf(row).entity !== "project") die(`${project} is not a project page`);
+    const type = str("type") || "task";
+    // A promise or a plan step needs no project; when one is named it must be real.
+    if (project || type === "task") {
+      const row = project && ws().getPage(project);
+      if (!row) die(`no wiki page ${project}`);
+      if (pr.frontmatterOf(row).entity !== "project") die(`${project} is not a project page`);
+    }
+    const source = (str("source-channel") || str("source-message") || str("quote"))
+      ? { channel: str("source-channel"), message_id: str("source-message"), quote: str("quote") } : null;
     const t = pt.withLock((l) => pt.addTask(l, {
-      project, title: str("title"), owner: str("owner"), due: str("due"), who: str("who"), why: str("why"),
+      type, project, title: str("title"), owner: str("owner"), due: str("due"), who: str("who"), why: str("why"),
       jori: str("jori"), size: str("size"), plan: str("plan"), page_title: str("page-title"), by,
+      parent: str("parent"), source, done_check: str("done-check"),
     }));
     console.log(JSON.stringify({ ...brief(t), refreshed: refresh([project]), google: pushNow(t) }));
     return 0;
@@ -208,11 +243,18 @@ function taskCmd(sub) {
 
   if (sub === "update") {
     if (!id) die("task update needs a task id");
-    const f = { title: str("title"), owner: str("owner"), who: str("who"), why: str("why"), jori: str("jori"), size: str("size"), plan: str("plan"), page_title: str("page-title"), by };
+    const f = { title: str("title"), owner: str("owner"), who: str("who"), why: str("why"), jori: str("jori"), size: str("size"), plan: str("plan"), page_title: str("page-title"), project: str("project"), by };
     if (str("due")) f.due = str("due");
     for (const k of Object.keys(f)) if (f[k] === undefined) delete f[k];
+    if (f.project) {
+      // Moving a task to another project: the target must be a real project page.
+      const row = ws().getPage(f.project);
+      if (!row) die(`no wiki page ${f.project}`);
+      if (pr.frontmatterOf(row).entity !== "project") die(`${f.project} is not a project page`);
+    }
+    const from = f.project ? (pt.load().tasks[id] || {}).project : null;
     const t = pt.withLock((l) => pt.updateTask(l, id, f));
-    console.log(JSON.stringify({ ...brief(t), refreshed: refresh([t.project]), google: pushNow(t) }));
+    console.log(JSON.stringify({ ...brief(t), ...(from && from !== t.project ? { moved_from: from } : {}), refreshed: refresh([from, t.project]), google: pushNow(t) }));
     return 0;
   }
 
@@ -321,7 +363,44 @@ function taskCmd(sub) {
   return 1;
 }
 
+// Outside updates (lib/project-tasks.js § outside updates): a tracker the
+// project keeps elsewhere records its changes here, the page shows them under
+// `## Just in` at once, and the nightly turn folds them in.
+function updateCmd(sub) {
+  const project = str("project");
+  if (sub === "add") {
+    if (!project) die("update add needs --project <page id>");
+    const row = ws().getPage(project);
+    if (!row) die(`no wiki page ${project}`, 3);
+    if (pr.frontmatterOf(row).entity !== "project") die(`${project} is not a project page`, 3);
+    const r = pt.withLock((l) => pt.addUpdate(l, {
+      project, text: str("text"), source: str("source"), subject: str("subject"), ref: str("ref"), at: str("at"), by: str("by"),
+    }));
+    const refreshed = r.duplicate ? [] : refresh([project]);
+    console.log(JSON.stringify({ id: r.update.id, project, duplicate: r.duplicate, queued: !r.duplicate, refreshed }));
+    return 0;
+  }
+  if (sub === "list") {
+    const l = pt.load();
+    const rows = (l.updates || []).filter((u) => (flag("all") || !u.folded_at) && (!project || u.project === project))
+      .sort((a, b) => b.at.localeCompare(a.at));
+    if (flag("json")) { console.log(JSON.stringify({ updates: rows, queue: pt.refreshQueue(l) }, null, 1)); return 0; }
+    for (const u of rows) console.log(`${u.id}  ${u.at.slice(0, 16)}  ${u.folded_at ? "folded " : "pending"}  ${u.project.padEnd(36)} ${u.source}${u.subject ? ` · ${u.subject}` : ""}: ${u.text}`);
+    return 0;
+  }
+  if (sub === "fold") {
+    if (!project) die("update fold needs --project <page id>");
+    const n = pt.withLock((l) => pt.foldUpdates(l, project, { by: str("by"), through: str("through") }));
+    console.log(JSON.stringify({ project, folded: n, refreshed: n ? refresh([project]) : [] }));
+    return 0;
+  }
+  console.error("usage: projects update add|list|fold (see the header of this file)");
+  return 1;
+}
+
 function main() {
+  if (cmd === "update") return updateCmd(args[1]);
+
   if (cmd === "gather") {
     const out = flag("out") || path.join(installTools(), "data", "projects", "bundle.json");
     const b = pr.gather({ deepAll: !!flag("deep-all") });
@@ -373,7 +452,7 @@ function main() {
     if (!row) die(`no wiki page ${id}`);
     if (row.pin_locked) die(`${id} is pin_locked; ask through the hum instead`, 3);
     if (["day", "week", "month"].includes(row.type)) die(`${id} is an episodic page`, 3);
-    const withTasks = pt.injectTasks(section, pt.renderTasksSection(pt.load(), id));
+    const withTasks = pt.injectCode(section, pt.load(), id);
     const withBlock = pr.renderBlock(row.raw_md, { section: withTasks, status });
     const { frontmatterText, body } = store.splitFrontmatter(withBlock);
     const fm = { ...store.parseFrontmatterText(frontmatterText), entity: "project", project_status: status };
@@ -394,11 +473,61 @@ function main() {
       description: flag("description"),
       scope: typeof flag("scope") === "string" ? flag("scope") : null,
       intro: readArg(flag("intro"), "--intro"),
-      section: pt.injectTasks(readArg(flag("section"), "--section"), pt.renderTasksSection(pt.load(), id)),
+      section: pt.injectCode(readArg(flag("section"), "--section"), pt.load(), id),
       status: flag("status"),
     });
     const out = store.savePage(id, raw, { editedBy: flag("by") || "projects" });
     console.log(JSON.stringify({ wiki_id: id, rev: out.rev, created: out.isNew }));
+    return 0;
+  }
+
+  if (cmd === "edit") {
+    // Change a project page's name, one-line description, status or links. The
+    // managed block's sections are write-section's; everything else is kept.
+    const id = args[1] && !args[1].startsWith("--") ? args[1] : null;
+    if (!id) die("edit needs a project id");
+    const store = ws();
+    const row = store.getPage(id);
+    if (!row) die(`no wiki page ${id}`);
+    if (pr.frontmatterOf(row).entity !== "project") die(`${id} is not a project page`, 3);
+    if (row.pin_locked) die(`${id} is pin_locked; ask through the hum instead`, 3);
+    const name = str("name"), description = str("description"), status = str("status");
+    const links = [].concat(...args.map((a, i) => (a === "--link" && args[i + 1] ? [args[i + 1]] : [])));
+    if (!name && !description && !status && !links.length) die("edit needs --name, --description, --status or --link <wiki id>");
+    let raw = row.raw_md;
+    if (status) {
+      const block = pr.currentBlock(raw);
+      if (!block) die(`${id} has no managed block; use write-section`, 3);
+      raw = pr.renderBlock(raw, { section: block, status });
+    }
+    if (name) {
+      // The page's own heading follows the name (the first `# ` line after the frontmatter).
+      const { frontmatterText, body } = store.splitFrontmatter(raw);
+      const lines = body.split("\n");
+      const h = lines.findIndex((l) => l.startsWith("# "));
+      if (h !== -1) lines[h] = `# ${name}`;
+      raw = (frontmatterText ? store.renderFrontmatter(store.parseFrontmatterText(frontmatterText)) : "") + lines.join("\n");
+    }
+    for (const link of links) {
+      if (!store.getPage(link)) die(`no wiki page ${link}`);
+      if (raw.includes(`[[${link}]]`)) continue;
+      const end = raw.indexOf(pr.SECTION_END);
+      const after = end === -1 ? raw : raw.slice(end);
+      const at = after.indexOf("\n## Related\n");
+      if (at !== -1) {
+        const pos = (end === -1 ? 0 : end) + at + "\n## Related\n".length;
+        raw = raw.slice(0, pos) + `- [[${link}]]\n` + raw.slice(pos);
+      } else {
+        raw = `${raw.trimEnd()}\n\n## Related\n- [[${link}]]\n`;
+      }
+    }
+    const { frontmatterText, body } = store.splitFrontmatter(raw);
+    const fm = { ...store.parseFrontmatterText(frontmatterText) };
+    if (name) fm.name = name;
+    if (description) fm.description = description;
+    if (status) fm.project_status = status;
+    const out = store.savePage(row.basename || id, store.renderFrontmatter(fm) + body, { editedBy: str("by") || "projects" });
+    console.log(JSON.stringify({ wiki_id: id, rev: out.rev, changed: out.changed, ...(name ? { name } : {}), ...(description ? { description } : {}), ...(status ? { status } : {}), ...(links.length ? { links } : {}) }));
     return 0;
   }
 
@@ -412,7 +541,7 @@ function main() {
 
   if (cmd === "task") return taskCmd(args[1]);
 
-  console.error("usage: projects gather|list|show|write-section|create (see the header of this file)");
+  console.error("usage: projects gather|list|show|write-section|create|edit (see the header of this file)");
   return 1;
 }
 

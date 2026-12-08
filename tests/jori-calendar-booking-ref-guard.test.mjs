@@ -40,7 +40,7 @@ fs.writeFileSync(FAKE_GOG, [
   "  const fixture = process.env.GOG_FAKE_EVENTS_FILE;",
   '  if (booking && process.env.GOG_FAKE_EVENTS_FAIL) process.exit(1);',
   "  if (booking && fixture) { process.stdout.write(fs.readFileSync(fixture, \"utf8\")); process.exit(0); }",
-  "  process.stdout.write(JSON.stringify({ items: [] }));",
+  "  process.stdout.write(JSON.stringify({ events: [] }));",
   "  process.exit(0);",
   "}",
   "process.exit(0);",
@@ -62,7 +62,7 @@ function run(args, envExtra = {}) {
 
 function fixture(items) {
   const fp = path.join(TMP, `events-${Math.random().toString(36).slice(2)}.json`);
-  fs.writeFileSync(fp, JSON.stringify({ items }));
+  fs.writeFileSync(fp, JSON.stringify({ events: items })); // gog prints {"events": [...]}
   return fp;
 }
 

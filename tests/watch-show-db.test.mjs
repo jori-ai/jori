@@ -81,3 +81,35 @@ test("tmdbSeasons: a running season's finale date, episodes aired and whether th
     assert.equal(s1.fully_dropped, false);
   } finally { globalThis.fetch = realFetch; }
 });
+
+const { catalogLinkPatches } = await import("../lib/watch-db.mjs");
+
+test("catalogLinkPatches: a catalog row that predates its list title gets linked and marked", () => {
+  const titles = [
+    { id: 811, kind: "movie", tmdb_id: 1457866, status: "watched" },
+    { id: 814, kind: "movie", tmdb_id: 1248832, status: "queued" },
+    { id: 77, kind: "movie", tmdb_id: 877817, status: "rejected" },
+    { id: 800, kind: "show", tmdb_id: 241882, status: "queued" },
+  ];
+  const cat = [
+    { id: 1, kind: "movie", tmdb_id: 1457866, title_id: null, seen: null, not_for_us: false },   // watched → linked + seen
+    { id: 2, kind: "movie", tmdb_id: 1248832, title_id: null, seen: null, not_for_us: false },   // queued → linked, not seen
+    { id: 3, kind: "movie", tmdb_id: 877817, title_id: null, seen: null, not_for_us: false },    // rejected → not_for_us
+    { id: 4, kind: "show", tmdb_id: 241882, title_id: null, seen: null, not_for_us: false },     // a show links as a show
+    { id: 5, kind: "movie", tmdb_id: 241882, title_id: null, seen: null, not_for_us: false },    // same TMDB id, other kind: untouched
+    { id: 6, kind: "movie", tmdb_id: 1457866, title_id: 811, seen: true, not_for_us: false },    // already linked: untouched
+    { id: 7, kind: "movie", tmdb_id: 999, title_id: null, seen: null, not_for_us: false },       // not on the list: untouched
+  ];
+  const byId = new Map(catalogLinkPatches(titles, cat).map((p) => [p.id, p.patch]));
+  assert.deepEqual([...byId.keys()].sort(), [1, 2, 3, 4]);
+  assert.deepEqual(byId.get(1), { title_id: 811, seen: true });
+  assert.deepEqual(byId.get(2), { title_id: 814, seen: false });
+  assert.deepEqual(byId.get(3), { title_id: 77, seen: false, not_for_us: true });
+  assert.deepEqual(byId.get(4), { title_id: 800, seen: false });
+});
+
+test("catalogLinkPatches: a mark already on the row is never overwritten", () => {
+  const titles = [{ id: 10, kind: "movie", tmdb_id: 5, status: "watched" }];
+  const cat = [{ id: 1, kind: "movie", tmdb_id: 5, title_id: null, seen: false, not_for_us: false }];
+  assert.deepEqual(catalogLinkPatches(titles, cat), [{ id: 1, patch: { title_id: 10 } }]);
+});

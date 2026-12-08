@@ -1096,3 +1096,166 @@ test("a gap loop the steps do not outrun, and a block the phone traced, keep the
     if (prev === undefined) delete process.env.JORI_GAP_LOOP_STEPS_FLOOR; else process.env.JORI_GAP_LOOP_STEPS_FLOOR = prev;
   }
 });
+
+// A day of one stop has no lines between stops for the header to sum, so it kept the spine's
+// walking legs and said nothing about the walk lines printed under the stop: a loop around
+// the house the phone drew 350 m of read "0.2 miles walked" over "Walk 7:55 to 8:15am · 20 min
+// · 1,420 steps", the same twenty minutes, and the reviewer held the day (2026-11-24).
+function oneStopDay(legSteps = true) {
+  return {
+    date: "2026-03-02", tz: "America/New_York", map_url: "https://example.test/map.png",
+    stops: [
+      { id: "home", start: "00:00", end: "23:00", start_ts_ms: at(0), end_ts_ms: at(23), duration_min: 1380, place: { name: "Home", source: "named_location" } },
+    ],
+    path: { spine: [
+      { type: "leg", id: "l0", mode: "walking", start_ms: at(8, 3), end_ms: at(8, 11), mins: 8,
+        routed_m: 350, straight_m: 227, walked_m: 350, geometry: "map_matched", fixes: 9, streets: [] },
+    ] },
+  };
+}
+const oneStopSteps = () => readings(at(7, 55), at(8, 15), 71);
+
+test("a one-stop day's miles are a floor when a walk line under the stop prints no distance", () => {
+  const d = oneStopDay();
+  annotateDaySteps(d, oneStopSteps(), null, { startMs: at(0), endMs: at(24) });
+  const text = (h) => h.replace(/<[^>]+>/g, "");
+  const html = buildSkeleton(d);
+  assert.match(text(html), /Walk 7:55 to 8:15am · 20 min · 1,4\d\d steps/);
+  assert.doesNotMatch(text(html), /Walk 7:55[^\n]*mi\b/);
+  assert.match(html, /at least 0\.2 miles walked/);
+  const info = {};
+  const m = _internal.oneStopWalkMeters(d, d.stops, 350, info);
+  assert.equal(m, 350);
+  assert.equal(info.unmeasured_walk, true);
+  // JORI_WALK_ONE_STOP_LINES=0 restores the legs' sum alone
+  const old = process.env.JORI_WALK_ONE_STOP_LINES;
+  process.env.JORI_WALK_ONE_STOP_LINES = "0";
+  try {
+    const off = oneStopDay();
+    annotateDaySteps(off, oneStopSteps(), null, { startMs: at(0), endMs: at(24) });
+    assert.doesNotMatch(buildSkeleton(off), /at least 0\.2 miles walked/);
+    assert.match(buildSkeleton(off), />0\.2 miles walked/);
+  } finally {
+    if (old == null) delete process.env.JORI_WALK_ONE_STOP_LINES; else process.env.JORI_WALK_ONE_STOP_LINES = old;
+  }
+});
+
+// A day whose mapped walk gives it a stride prints its step-found walk lines with a distance:
+// the header then says the lines' sum when it outruns the legs (the lines cover the legs'
+// minutes too, so the two are never added), and the legs' own figure when it does not.
+function strideDay(legM) {
+  const d = oneStopDay();
+  d.path.spine = [
+    { type: "leg", id: "l0", mode: "walking", start_ms: at(8, 3), end_ms: at(8, 31), mins: 28, steps: 2000,
+      routed_m: legM, straight_m: legM * 0.7, walked_m: legM, geometry: "map_matched", fixes: 30, streets: [] },
+  ];
+  annotateDaySteps(d, [...readings(at(8, 3), at(8, 31), 71), ...readings(at(15, 0), at(15, 40), 80)], null, { startMs: at(0), endMs: at(24) });
+  return d;
+}
+
+test("a one-stop day whose measured walk lines outrun its legs prints the lines' distance, said about", () => {
+  const d = strideDay(1400);
+  const info = {};
+  const m = _internal.oneStopWalkMeters(d, d.stops, 1400, info);
+  assert.ok(m > 3600 && m < 3700, String(m));      // 1,988 + 3,200 steps at about 0.7 m a step
+  assert.ok(info.estimated_m > 3600, JSON.stringify(info));
+  assert.equal(info.unmeasured_walk, undefined);
+  assert.match(buildSkeleton(d), /about 2\.3 miles walked/);
+});
+
+test("a one-stop day whose legs outrun a day with no stride keeps the legs' figure, said at least", () => {
+  const d = strideDay(4000);                         // 2 m a step: no walker's stride, so no distance on the lines
+  const info = {};
+  assert.equal(_internal.oneStopWalkMeters(d, d.stops, 4000, info), 4000);
+  assert.equal(info.unmeasured_walk, true);
+  assert.match(buildSkeleton(d), /at least 2\.5 miles walked/);
+});
+
+// A drive out and back is headed with its own distance, but the header's "miles walked" is walking
+// only: a short drive's routed length once read as that many miles walked over a day of far fewer
+// steps than that distance takes on foot.
+test("a driving excursion keeps its own distance and is left out of the miles walked", () => {
+  const d = blockDay({ routed_m: 7000, geometry: "matched", steps: 600, mode: "driving" });
+  const block = d.stops[1];
+  assert.deepEqual(excursionDistance(block, d), { m: 7000, estimated: false });
+  assert.match(plain(stopHeaderHtml(block, d)), /4\.3 mi/);
+  assert.equal(Math.round(printedWalkMeters(d, d.stops)), 1200);
+  assert.match(buildSkeleton(d), /0\.7 miles walked/);
+  // the same block walked is counted
+  const walked = blockDay({ routed_m: 7000, geometry: "matched", steps: 600 });
+  assert.equal(Math.round(printedWalkMeters(walked, walked.stops)), 1200 + 7000);
+  // JORI_WALKED_COUNTS_DRIVES=1 counts the drive again
+  process.env.JORI_WALKED_COUNTS_DRIVES = "1";
+  try { assert.equal(Math.round(printedWalkMeters(d, d.stops)), 1200 + 7000); } finally { delete process.env.JORI_WALKED_COUNTS_DRIVES; }
+});
+
+// A daily sum uploaded before the day's later walks reached it is stale: the header
+// total came out below the walks printed under it. Either device's own count of the
+// day, and the walks the readings found, are a floor under it.
+test("a stale daily sum is lifted to what the readings hold", () => {
+  const d = day();
+  const rs = [
+    ...readings(at(0, 5), at(0, 10), 2, "phone"),
+    ...readings(at(8, 30), at(9), 90, "phone"),     // a 2,700-step walk, both devices carry it
+    ...readings(at(8, 30), at(9), 80, "watch"),
+    ...readings(at(12), at(12, 20), 100, "phone"),  // a 2,000-step walk, the phone only
+    ...readings(at(23, 50), at(23, 55), 2, "phone"),
+  ];
+  const st = annotateDaySteps(d, rs, 3000, { startMs: at(0), endMs: at(24) });
+  const inWalks = st.walks.reduce((a, w) => a + w.steps, 0);
+  assert.ok(inWalks >= 4700, "the walks add up to more than the stale sum");
+  assert.equal(st.daily_total_stale, 3000);
+  assert.equal(st.total_source, "readings_floor");
+  assert.ok(st.total >= inWalks, "the day's total is never below its walks");
+  assert.equal(st.total, 4720, "the phone's own count of the day");
+  const html = buildSkeleton(d);
+  assert.match(html, /4,720 steps/);
+});
+
+test("a daily sum at or above what the readings hold stands as Apple Health gave it", () => {
+  const d = day();
+  const st = annotateDaySteps(d, [...readings(at(0, 5), at(0, 10), 2), ...readings(at(8, 30), at(9), 90), ...readings(at(23, 50), at(23, 55), 2)],
+    9000, { startMs: at(0), endMs: at(24) });
+  assert.equal(st.total, 9000);
+  assert.equal(st.total_source, "apple_health_daily");
+  assert.equal(st.daily_total_stale, undefined);
+});
+
+test("JORI_STEPS_STALE_DAILY=0 keeps the daily sum even when the readings exceed it", () => {
+  process.env.JORI_STEPS_STALE_DAILY = "0";
+  try {
+    const st = annotateDaySteps(day(), [...readings(at(0, 5), at(0, 10), 2), ...readings(at(8, 30), at(9), 90), ...readings(at(23, 50), at(23, 55), 2)],
+      1000, { startMs: at(0), endMs: at(24) });
+    assert.equal(st.total, 1000);
+    assert.equal(st.total_source, "apple_health_daily");
+  } finally { delete process.env.JORI_STEPS_STALE_DAILY; }
+});
+
+// Apple Health's de-duplicated sum runs a little either side of the busier device's
+// own count; only a sum well under it, or under the printed walks, is stale.
+test("a daily sum a little under the busier device's count stands as Apple Health gave it", () => {
+  const rs = [
+    ...readings(at(0, 5), at(0, 10), 2, "phone"),
+    ...readings(at(8, 30), at(9), 90, "phone"),     // a 2,700-step walk
+    ...readings(at(11), at(15), 8, "phone"),        // about the house: 1,920 more
+    ...readings(at(23, 50), at(23, 55), 2, "phone"),
+  ];
+  const st = annotateDaySteps(day(), rs, 4500, { startMs: at(0), endMs: at(24) });
+  assert.equal(st.total, 4500, "the phone counted about 4,650; 4,500 is Apple's own figure");
+  assert.equal(st.total_source, "apple_health_daily");
+  assert.equal(st.daily_total_stale, undefined);
+});
+
+test("a daily sum under the walks printed beneath it is lifted to them, however close it is to the device's count", () => {
+  const rs = [
+    ...readings(at(0, 5), at(0, 10), 2, "phone"),
+    ...readings(at(8, 30), at(9), 90, "phone"),     // all of the day's steps are this 2,700-step walk
+    ...readings(at(23, 50), at(23, 55), 2, "phone"),
+  ];
+  const st = annotateDaySteps(day(), rs, 2600, { startMs: at(0), endMs: at(24) });
+  const inWalks = st.walks.reduce((a, w) => a + w.steps, 0);
+  assert.equal(inWalks, 2700);
+  assert.equal(st.total_source, "readings_floor");
+  assert.ok(st.total >= inWalks);
+  assert.equal(st.daily_total_stale, 2600);
+});

@@ -11,7 +11,8 @@
 import { SYNTHETIC } from "./synthetic-instance.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { calendarToday, bucketTasks, render, ymdIn, overnightRows, mailText, senderName } from "../lib/morning-digest.mjs";
+import { calendarToday, bucketTasks, render, ymdIn, overnightRows, mailText, senderName, briefMetro } from "../lib/morning-digest.mjs";
+import { applyReportFixes } from "../lib/report-fixes.mjs";
 
 test("calendar: instants are converted into the user's tz; a stale-offset event lands on the right day", () => {
   const items = [
@@ -144,4 +145,48 @@ test("senderName: display name without the address or quotes", () => {
   assert.equal(senderName("Dana Levi <dana@advisory.example>"), "Dana Levi");
   assert.equal(senderName('"Card Co | Travel" <cardco@notification.cardco.example>'), "Card Co | Travel");
   assert.equal(senderName("no-reply@mailbox.example"), "no-reply@mailbox.example");
+});
+
+test("briefMetro: a real metro stays; between places it is the place being left; none is empty, never \"Transit\"", () => {
+  assert.equal(briefMetro({ metro: "springfield", label: "1 Main St" }, "shelbyville"), "springfield");
+  assert.equal(briefMetro({ metro: "transit", label: "springfield\u2192transit" }, "shelbyville"), "springfield");
+  assert.equal(briefMetro({ metro: "elsewhere", label: "san_diego\u2192elsewhere" }, "shelbyville"), "san_diego");
+  assert.equal(briefMetro({ metro: "transit", label: "AAA\u2192BBB (flight 72)" }, "shelbyville"), "");
+  assert.equal(briefMetro({ metro: "transit", label: "transit\u2192transit" }, "shelbyville"), "");
+  assert.equal(briefMetro({}, "shelbyville"), "shelbyville");
+  assert.equal(briefMetro(undefined, ""), "");
+});
+
+test("render: on a travel day the events section says so instead of naming a city with no venue calendars", () => {
+  const html = render({ ...basePacket([]), travelling: true, city: "Springfield", metro: "springfield" }, { overnight: { items: [], rest: "" }, news: {}, events: [] });
+  assert.ok(html.includes("You're travelling today, so I left out local events."));
+  assert.ok(!html.includes("No venue calendars tracked"));
+});
+
+// 2026-12-06: the final check found a venue line that gave two different times and its correction
+// headed the brief as a note, with the wrong line still in it. The brief marks its events and its
+// overnight lines so a correction lands inside them and a removal takes the whole thing out.
+test("render: a correction to an event lands in the event, and a removal takes the whole event out", () => {
+  const events = [
+    { id: "e1", title: "The Hall Choir", venue: "Springfield Hall", time: "19:30", url: null },
+    { id: "e2", title: "The Pier Brothers", venue: "Pier Theatre", time: "18:00", url: null },
+  ];
+  const picks = { overnight: null, news: {}, events: [{ id: "e1", why: "A winter concert." }, { id: "e2", why: "A holiday comedy show, 7:00 PM." }] };
+  const html = render({ ...basePacket([]), events, events_tracked: true }, picks);
+  const fix = applyReportFixes(html, "The Pier Brothers — Pier Theatre, 18:00. A holiday comedy show, 7:00 PM. → The Pier Brothers — Pier Theatre. A holiday comedy show.", { html: true });
+  assert.equal(fix.applied.length, 1);
+  assert.deepEqual(fix.noted, []);
+  assert.ok(fix.body.includes("<b>The Pier Brothers</b> — Pier Theatre. A holiday comedy show.</div>"));
+  const gone = applyReportFixes(html, "The Pier Brothers — Pier Theatre, 18:00. A holiday comedy show, 7:00 PM. →\nThe Hall Choir — Springfield Hall, 19:30. A winter concert. →", { html: true });
+  assert.equal(gone.removed, 2);
+  assert.ok(!gone.body.includes("Pier Brothers") && !gone.body.includes("Hall Choir"));
+  assert.ok(!gone.body.includes("EVENTS &amp; FESTIVALS"), "a section with every event removed goes with its heading");
+});
+
+test("render: an overnight line is a marked item that a removal takes out whole", () => {
+  const picks = { overnight: { items: [{ who: "Dana Levi", summary: "Sent the invite for tonight's call." }, { who: "Sam Park", summary: "Wants a reply about the quote." }], rest: "" }, news: {}, events: [] };
+  const html = render(basePacket(MAIL), picks);
+  const gone = applyReportFixes(html, "Dana Levi — Sent the invite for tonight's call. →", { html: true });
+  assert.equal(gone.removed, 1);
+  assert.ok(!gone.body.includes("Dana Levi") && gone.body.includes("Sam Park"));
 });

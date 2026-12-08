@@ -110,3 +110,119 @@ test("hum-answer files a late answer to an open question with no slot", () => {
   assert.equal(learn.question, "Learn to sail?");
   fs.rmSync(home, { recursive: true, force: true });
 });
+
+test("stampByQuestionId stamps every chat row carrying the question id, keeping the row's other metadata", async () => {
+  const prev = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  process.env.SUPABASE_SERVICE_ROLE_KEY = "test-key";
+  const calls = [];
+  const rows = { "row-a": { question_id: "dsf:2026-12-06:1", choices: [1] }, "row-b": { question_id: "dsf:2026-12-06:1" } };
+  const fake = async (url, opts = {}) => {
+    calls.push({ url, method: opts.method || "GET", body: opts.body });
+    const u = new URL(url);
+    if (u.searchParams.has("metadata->>question_id")) {
+      assert.equal(u.searchParams.get("metadata->>question_id"), "eq.dsf:2026-12-06:1");
+      return { ok: true, json: async () => Object.keys(rows).map((id) => ({ id })) };
+    }
+    const id = u.searchParams.get("id").replace("eq.", "");
+    if (opts.method === "PATCH") { rows[id] = JSON.parse(opts.body).metadata; return { ok: true }; }
+    return { ok: true, json: async () => [{ metadata: rows[id] }] };
+  };
+  try {
+    assert.equal(await OQ.stampByQuestionId(["dsf:2026-12-06:1"], "answered", fake), 2);
+    assert.equal(rows["row-a"].question_state, "answered");
+    assert.deepEqual(rows["row-a"].choices, [1], "existing metadata survives");
+    assert.equal(rows["row-b"].question_state, "answered");
+    assert.equal(await OQ.stampByQuestionId([], "answered", fake), 0);
+  } finally { if (prev === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY; else process.env.SUPABASE_SERVICE_ROLE_KEY = prev; }
+});
+
+// ── markAnswered: the one place a question's rows are marked answered (2026-12-07) ─────
+
+function fakeChat(rows) {
+  const calls = [];
+  const fetchFn = async (url, opts = {}) => {
+    const u = new URL(url);
+    calls.push({ method: opts.method || "GET", url });
+    if (opts.method === "PATCH") { rows[u.searchParams.get("id").replace("eq.", "")].metadata = JSON.parse(opts.body).metadata; return { ok: true }; }
+    if (u.searchParams.has("id")) { const r = rows[u.searchParams.get("id").replace("eq.", "")]; return { ok: true, json: async () => (r ? [{ metadata: r.metadata }] : []) }; }
+    for (const field of ["question_id", "finding_key", "decision_ref"]) {
+      const v = u.searchParams.get(`metadata->>${field}`);
+      if (v !== null) return { ok: true, json: async () => Object.entries(rows).filter(([, r]) => r.metadata[field] === v.replace("eq.", "")).map(([id]) => ({ id })) };
+    }
+    return { ok: true, json: async () => [] };
+  };
+  return { fetchFn, calls };
+}
+
+test("markAnswered finds the rows by id, question id, finding key and decision ref, marks each once, and leaves a settled row alone", async () => {
+  const prev = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  process.env.SUPABASE_SERVICE_ROLE_KEY = "test-key";
+  try {
+    const rows = {
+      a: { metadata: { question_id: "q-1", choices: "{}" } },       // an earlier ask of the question
+      b: { metadata: { question_id: "q-1" } },                      // its re-ask
+      c: { metadata: { finding_key: "location_ask:v1" } },
+      d: { metadata: { decision_ref: "improvement:7" } },
+      e: { metadata: { question_id: "q-1", question_state: "dismissed" } },
+      f: { metadata: { question_id: "q-other" } },
+      g: { metadata: {} },                                          // named only by its id
+    };
+    const { fetchFn } = fakeChat(rows);
+    const r = await OQ.markAnswered({ msgIds: ["g"], questionIds: ["q-1"], findingKeys: ["location_ask:v1"], decisionRefs: ["improvement:7"] }, { fetchFn });
+    assert.deepEqual(r, { matched: 6, stamped: 5 });
+    for (const id of ["a", "b", "c", "d", "g"]) assert.equal(rows[id].metadata.question_state, "answered", id);
+    assert.equal(rows.a.metadata.choices, "{}", "a card's other metadata survives");
+    assert.equal(rows.e.metadata.question_state, "dismissed", "a row already settled keeps its state");
+    assert.equal(rows.f.metadata.question_state, undefined, "another question is untouched");
+    const again = await OQ.markAnswered({ questionIds: ["q-1"] }, { fetchFn });
+    assert.equal(again.stamped, 0, "idempotent");
+    assert.deepEqual(await OQ.markAnswered({}, { fetchFn }), { matched: 0, stamped: 0 });
+  } finally { if (prev === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY; else process.env.SUPABASE_SERVICE_ROLE_KEY = prev; }
+});
+
+test("markAnswered never throws, and a run with its own data dir never reaches the live rows", async () => {
+  const prev = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  process.env.SUPABASE_SERVICE_ROLE_KEY = "test-key";
+  try {
+    const boom = async () => { throw new Error("network down"); };
+    assert.deepEqual(await OQ.markAnswered({ questionIds: ["q-1"], msgIds: ["x"] }, { fetchFn: boom }), { matched: 1, stamped: 0 });
+    // The real fetch inside this test's sandbox dir (JORI_DATA_DIR is a temp dir): nothing is sent.
+    const r = await OQ.markAnswered({ questionIds: ["q-1"] });
+    assert.equal(r.skipped, "sandbox");
+    process.env.SUPABASE_SERVICE_ROLE_KEY = "";
+    assert.equal((await OQ.markAnswered({ questionIds: ["q-1"] }, { fetchFn: boom })).skipped, "no key");
+  } finally { if (prev === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY; else process.env.SUPABASE_SERVICE_ROLE_KEY = prev; }
+});
+
+test("backfillAnswered marks rows whose ledger or fixer record says answered in the window, and counts them", async () => {
+  reset();
+  const prev = process.env.SUPABASE_SERVICE_ROLE_KEY;
+  process.env.SUPABASE_SERVICE_ROLE_KEY = "test-key";
+  const dsDir = fs.mkdtempSync(path.join(dir, "ds-"));
+  try {
+    const now = Date.parse("2026-12-07T12:00:00Z");
+    const days = (n) => new Date(now - n * 864e5).toISOString();
+    OQ.recordAsked({ id: "q-new", question: "A?", lane: "dream_asks", msg_id: "m-new", at: days(3) });
+    OQ.recordAsked({ id: "q-old", question: "B?", lane: "dream_asks", msg_id: "m-old", at: days(30) });
+    OQ.recordAsked({ id: "q-open", question: "C?", lane: "dream_asks", msg_id: "m-open", at: days(2) });
+    fs.appendFileSync(OQ.LEDGER(), JSON.stringify({ ev: "answered", id: "q-new", at: days(2), via: "hum-answer" }) + "\n");
+    fs.appendFileSync(OQ.LEDGER(), JSON.stringify({ ev: "answered", id: "q-old", at: days(20), via: "hum-answer" }) + "\n");
+    fs.writeFileSync(path.join(dsDir, "2026-12-06.json"), JSON.stringify({ questions: [{ n: 1, answered_at: days(1) }, { n: 2 }] }));
+    fs.writeFileSync(path.join(dsDir, "2026-11-01.json"), JSON.stringify({ questions: [{ n: 1, answered_at: days(36) }] }));
+    const rows = {
+      "m-new": { metadata: { question_id: "q-new" } }, "m-old": { metadata: { question_id: "q-old" } }, "m-open": { metadata: { question_id: "q-open" } },
+      r1: { metadata: { question_id: "dsf:2026-12-06:1" } }, r2: { metadata: { question_id: "dsf:2026-12-06:2" } },
+      r3: { metadata: { question_id: "dsf:2026-11-01:1" } },
+    };
+    const { fetchFn } = fakeChat(rows);
+    const dry = await OQ.backfillAnswered({ days: 14, dsDir, now, fetchFn, dryRun: true });
+    assert.equal(dry.would_stamp, 2);
+    assert.equal(rows["m-new"].metadata.question_state, undefined, "a dry run writes nothing");
+    const r = await OQ.backfillAnswered({ days: 14, dsDir, now, fetchFn });
+    assert.deepEqual({ ledger: r.ledger, dsf: r.dsf, stamped: r.stamped }, { ledger: 1, dsf: 1, stamped: 2 });
+    assert.equal(rows["m-new"].metadata.question_state, "answered");
+    assert.equal(rows.r1.metadata.question_state, "answered");
+    for (const id of ["m-old", "m-open", "r2", "r3"]) assert.equal(rows[id].metadata.question_state, undefined, `${id} is outside the window or not answered`);
+    assert.equal((await OQ.backfillAnswered({ days: 14, dsDir, now, fetchFn })).stamped, 0, "a second run changes nothing");
+  } finally { fs.rmSync(dsDir, { recursive: true, force: true }); if (prev === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY; else process.env.SUPABASE_SERVICE_ROLE_KEY = prev; }
+});

@@ -177,3 +177,18 @@ test("queueDigest writes a held digest the audit skips (live false), and refuses
   assert.equal(r[0].original, "a quiet line for the summary");
   await assert.rejects(() => queueDigest({ text: "   " }));
 });
+
+test("the held list leaves the improvements channel out, in the query, and keeps rows with no channel", async () => {
+  const { heldDigestsPath } = await import("../lib/speak-gate-live.mjs");
+  const path1 = heldDigestsPath("2026-11-30", "2026-12-01T05:00:00.000Z");
+  assert.ok(path1.includes("and=(or(channel.is.null,channel.neq.improvements),or(and(digested_on.is.null,judged_at.lt.2026-12-01T05%3A00%3A00.000Z),digested_on.eq.2026-11-30))"), path1);
+  assert.ok(path1.includes("held=eq.true&verdict=eq.digest") && path1.includes("limit=100"));
+  process.env.JORI_HELD_IMPROVEMENTS = "1";
+  try {
+    const path2 = heldDigestsPath("2026-11-30", "2026-12-01T05:00:00.000Z");
+    assert.ok(!path2.includes("improvements"), path2);
+    assert.ok(path2.includes("&or=(and(digested_on.is.null,judged_at.lt.2026-12-01T05%3A00%3A00.000Z),digested_on.eq.2026-11-30)"), path2);
+  } finally {
+    delete process.env.JORI_HELD_IMPROVEMENTS;
+  }
+});

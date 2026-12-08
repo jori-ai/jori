@@ -18,6 +18,17 @@
 //                   follow-up a week each.
 //   Jori's work     workQueue() and workBudget(): which tasks Jori may work on
 //                   tonight, and how much of the week's allowance that lane spent.
+//   Loose items    Task types with no project of their own (`type`, 2026-12-05):
+//                   `promise` (something Jori said it would do later, in a chat or an
+//                   email), `plan-step` (one step of a multi-step request made in
+//                   chat, under a `parent` task) and `waiting` (something another
+//                   person owes the user: owner "other", `who`). They live in the same ledger so
+//                   "what does Jori owe the user" has one answer (`jori agenda`), but
+//                   the nightly projects job, its slip follow-ups and project-work
+//                   leave them alone (isLoose) until they are switched on.
+//   Outside updates addUpdate() … foldUpdates(): a change in a tracker the project
+//                   keeps elsewhere, recorded in `updates`, shown on the page under
+//                   `## Just in` and queued (`meta.refresh`) for the nightly turn.
 //
 // Deciding what a task is, who owns it, and whether it is done is the model's
 // (Rule #0b); this file only stores, syncs and renders.
@@ -36,6 +47,13 @@ const OWNERS = ["user", "jori", "other"];
 const JORI_MODES = ["no", "autonomous", "needs_ok"];
 const SIZES = ["small", "medium", "large"];
 const WORK_KINDS = ["code", "pr", "doc", "note", "research"];
+// Task types. `task` is a project task (the default, every task before
+// 2026-12-05). `promise` (Jori said it would), `plan-step` (a step of a chat
+// request) and `waiting` (someone else owes the user something: owner "other",
+// with --who) may have no project (isLoose).
+const TYPES = ["task", "promise", "plan-step", "waiting"];
+// What code can check before a task is called done (optional; never required).
+const DONE_CHECKS = ["email-sent", "calendar-event", "pr-merged", "watch-fired", "file-exists"];
 const MARKER = (id) => `[jori:${id}]`;
 const DAY_MS = 864e5;
 
@@ -123,33 +141,75 @@ function withLock(fn, file = ledgerPath(), { waitMs = 30000 } = {}) {
 
 // ── task operations (pure: they change the ledger object they are given) ─────
 
+// A promise or a plan step: not a project task. The nightly projects job, the
+// slip follow-ups and project-work skip these until they are switched on.
+function isLoose(t) {
+  return !!t && (t.type || "task") !== "task";
+}
+
+function tomorrow(now = Date.now()) {
+  return today(now + DAY_MS);
+}
+
+function cleanSource(s) {
+  if (!s || typeof s !== "object") return null;
+  const out = {
+    channel: s.channel ? String(s.channel).slice(0, 40) : null,
+    message_id: s.message_id ? String(s.message_id).slice(0, 120) : null,
+    quote: s.quote ? String(s.quote).trim().slice(0, 500) : null,
+  };
+  return out.channel || out.message_id || out.quote ? out : null;
+}
+
+function cleanDoneCheck(c) {
+  if (c == null || c === "") return null;
+  let v = c;
+  if (typeof v === "string") {
+    try { v = JSON.parse(v); } catch { throw new Error("--done-check must be JSON: {\"kind\": \"…\", …}"); }
+  }
+  if (!v || typeof v !== "object" || !DONE_CHECKS.includes(v.kind)) throw new Error(`--done-check kind must be ${DONE_CHECKS.join("|")}`);
+  return v;
+}
+
 function stamp(t, by, now) {
   t.updated_at = new Date(now).toISOString();
   t.updated_by = by || "projects";
 }
 
 function addTask(ledger, f, { now = Date.now() } = {}) {
-  const owner = f.owner || "user";
+  const type = f.type || "task";
+  if (!TYPES.includes(type)) throw new Error(`--type must be ${TYPES.join("|")}`);
+  // A promise is Jori's by nature; anything else defaults to the user's.
+  const owner = f.owner || (type === "promise" ? "jori" : type === "waiting" ? "other" : "user");
   if (!OWNERS.includes(owner)) throw new Error(`owner must be ${OWNERS.join("|")}`);
-  if (!f.project) throw new Error("--project is required");
+  if (!f.project && type === "task") throw new Error("--project is required");
   if (!f.title || !String(f.title).trim()) throw new Error("--title is required");
+  if (f.parent && !ledger.tasks[f.parent]) throw new Error(`no parent task ${f.parent}`);
   // Every task has a date (the user's rule): when the user does it, when Jori
-  // delivers it, when the other person is expected to.
-  if (!isDay(f.due)) throw new Error("--due YYYY-MM-DD is required: every task has a date");
+  // delivers it, when the other person is expected to. A promise or plan step
+  // said with no time gets the next day, so it can't sit undated.
+  const due = f.due || (type !== "task" ? tomorrow(now) : undefined);
+  if (!isDay(due)) throw new Error("--due YYYY-MM-DD is required: every task has a date");
   if (owner === "other" && !f.who) throw new Error("a task for someone else needs --who");
   const mode = f.jori || (owner === "jori" ? "autonomous" : "no");
   if (!JORI_MODES.includes(mode)) throw new Error(`--jori must be ${JORI_MODES.join("|")}`);
   if (f.size && !SIZES.includes(f.size)) throw new Error(`--size must be ${SIZES.join("|")}`);
   if (owner === "jori" && mode === "no") throw new Error("a task Jori owns needs --jori autonomous or needs_ok");
   // The same title open on the same project is the same task.
-  const dupe = Object.values(ledger.tasks).find((t) => t.project === f.project && t.status === "open"
+  const project = f.project || null;
+  const dupe = Object.values(ledger.tasks).find((t) => (t.project || null) === project && t.status === "open"
+    && (t.type || "task") === type
     && t.title.trim().toLowerCase() === String(f.title).trim().toLowerCase());
   if (dupe) throw new Error(`already open as ${dupe.id}; use task update`);
+  const doneCheck = cleanDoneCheck(f.done_check);
   const id = newId(ledger.tasks);
   const iso = new Date(now).toISOString();
   ledger.tasks[id] = {
-    id, project: f.project, title: String(f.title).trim(), owner,
-    who: f.who || null, due: f.due || null, status: "open",
+    id, type, project, title: String(f.title).trim(), owner,
+    who: f.who || null, due, status: "open",
+    // Where it came from (the message that made it), the parent of a plan
+    // step, and the optional code check run before it is called done.
+    source: cleanSource(f.source), parent: f.parent || null, done_check: doneCheck,
     why: f.why ? String(f.why).trim() : null,
     // How the task reads on the wiki page when its own title (the user's words on
     // their list) carries something a page must not: an amount, a health detail.
@@ -187,7 +247,14 @@ function updateTask(ledger, id, f, { now = Date.now() } = {}) {
   }
   if (t.status === "open" && !isDay(t.due)) throw new Error("every task needs a due date");
   if (f.who != null) t.who = f.who;
-  if (f.why != null) t.why = f.why;
+  if (f.why != null && f.why !== t.why) { t.why = f.why; if (t.gtask) t.gtask.notes_stale = true; }
+  if (f.project != null && f.project !== t.project) {
+    // Moved to another project: the user's list keeps the same item; only its
+    // notes (which name the project) are rewritten on the next push.
+    (t.moves = t.moves || []).push({ from: t.project || null, to: f.project, at: new Date(now).toISOString(), by: f.by || "projects" });
+    t.project = f.project;
+    if (t.gtask) t.gtask.notes_stale = true;
+  }
   if (f.page_title != null) t.page_title = f.page_title || null;
   if (f.jori != null) {
     if (!JORI_MODES.includes(f.jori)) throw new Error(`--jori must be ${JORI_MODES.join("|")}`);
@@ -198,6 +265,7 @@ function updateTask(ledger, id, f, { now = Date.now() } = {}) {
     t.jori.size = f.size;
   }
   if (f.plan != null) t.jori.plan = f.plan;
+  if (f.done_check !== undefined) t.done_check = cleanDoneCheck(f.done_check);
   stamp(t, f.by, now);
   return t;
 }
@@ -232,6 +300,7 @@ function reopenTask(ledger, id, { by, due, now = Date.now() } = {}) {
 function slipped(ledger, { now = Date.now(), nudgeEveryDays = 7 } = {}) {
   const d = today(now);
   return Object.values(ledger.tasks).filter((t) => t.status === "open" && t.owner === "user" && t.due && t.due < d
+    && !isLoose(t)
     && (!t.last_nudged_at || daysBetween(t.last_nudged_at.slice(0, 10), d) >= nudgeEveryDays))
     .map((t) => ({ id: t.id, project: t.project, title: t.title, due: t.due, days_late: daysBetween(t.due, d),
       times_slipped: t.slips.length + 1, last_nudged_at: t.last_nudged_at, why: t.why }));
@@ -258,9 +327,10 @@ function deepReviewList(projects, ledger, { n = 5, now = Date.now() } = {}) {
 
 // Tasks Jori may work on now: open, Jori's to do (or the user said yes), not
 // already handed over for review, and not tried twice without success.
-function workQueue(ledger, { now = Date.now(), maxAttempts = 2 } = {}) {
+function workQueue(ledger, { now = Date.now(), maxAttempts = 2, includeLoose = false } = {}) {
   const d = today(now);
   return Object.values(ledger.tasks).filter((t) => t.status === "open"
+    && (includeLoose || !isLoose(t))
     && (t.jori.mode === "autonomous" || (t.jori.mode === "needs_ok" && t.jori.approved_at))
     && !["review", "working"].includes(t.jori.state)
     && t.jori.attempts < maxAttempts
@@ -376,12 +446,152 @@ function injectTasks(section, tasksMd) {
   return kept.map((c) => c.join("\n").replace(/\n+$/, "")).join("\n\n").trim(); // lang-regex-ok: trailing newlines of a markdown chunk
 }
 
+// ── outside updates: progress recorded in another tracker ─────────────────────
+//
+// A project can have a tracker of its own outside Jori (a quotes board, an
+// issue tracker). When that tracker changes, its tool records the change here
+// (`projects update add`) so the project's record and its page keep up with
+// it: the update goes into the ledger, the project joins the refresh queue,
+// and the page's code-written `## Just in` section shows it at once. The
+// nightly projects turn reads the queue in its bundle, folds each update into
+// the page's own sections (and the tasks it settles), then marks it folded
+// (`projects update fold`), which takes it off `## Just in`. Code only stores
+// and renders; what an update means for the project is the turn's to decide.
+
+const UPDATES_HEADING = "## Just in";
+const UPDATE_KEEP_DAYS = 30;
+const UPDATES_ON_PAGE = 12;
+
+function newUpdateId(updates) {
+  const taken = new Set(updates.map((u) => u.id));
+  for (;;) {
+    const id = `pu-${crypto.randomBytes(3).toString("hex")}`;
+    if (!taken.has(id)) return id;
+  }
+}
+
+function clipText(s, n) {
+  const t = String(s == null ? "" : s).split("\n").map((l) => l.trim()).filter(Boolean).join(" ").trim();
+  return t.length > n ? `${t.slice(0, n - 1)}…` : t;
+}
+
+/**
+ * Record one change from an outside tracker and queue the project's page for
+ * the nightly refresh. Idempotent on `ref`: the same change recorded twice
+ * (the tool's own write, then a later sweep of the tracker) is kept once.
+ */
+function addUpdate(ledger, f, { now = Date.now() } = {}) {
+  if (!f || !f.project) throw new Error("--project is required");
+  const text = clipText(f.text, 400);
+  if (!text) throw new Error("--text is required (what changed)");
+  if (!Array.isArray(ledger.updates)) ledger.updates = [];
+  if (!ledger.meta.refresh) ledger.meta.refresh = {};
+  const ref = f.ref ? String(f.ref) : null;
+  if (ref) {
+    const dup = ledger.updates.find((u) => u.project === f.project && u.ref === ref);
+    if (dup) return { update: dup, duplicate: true };
+  }
+  const recorded = new Date(now).toISOString();
+  const at = f.at && !Number.isNaN(Date.parse(f.at)) ? new Date(f.at).toISOString() : recorded;
+  const u = {
+    id: newUpdateId(ledger.updates), project: f.project, at,
+    source: clipText(f.source || "outside", 60), subject: f.subject ? clipText(f.subject, 120) : null,
+    text, ref, by: f.by || null, recorded_at: recorded, folded_at: null,
+  };
+  ledger.updates.push(u);
+  const q = ledger.meta.refresh[f.project] || { queued_at: recorded, updates: 0 };
+  q.updates += 1;
+  q.last_at = recorded;
+  ledger.meta.refresh[f.project] = q;
+  return { update: u, duplicate: false };
+}
+
+/** A project's updates the nightly turn has not folded into the page yet, oldest first. */
+function pendingUpdates(ledger, projectId) {
+  return (ledger.updates || []).filter((u) => u.project === projectId && !u.folded_at)
+    .sort((a, b) => a.at.localeCompare(b.at) || a.recorded_at.localeCompare(b.recorded_at));
+}
+
+/** The projects waiting for a refresh, with their pending updates (longest waiting first). */
+function refreshQueue(ledger) {
+  const q = (ledger.meta && ledger.meta.refresh) || {};
+  return Object.entries(q)
+    .map(([project, v]) => ({
+      project, queued_at: v.queued_at, last_at: v.last_at || v.queued_at,
+      updates: pendingUpdates(ledger, project).map((u) => ({ id: u.id, at: u.at, source: u.source, subject: u.subject, text: u.text })),
+    }))
+    .sort((a, b) => String(a.queued_at).localeCompare(String(b.queued_at)) || a.project.localeCompare(b.project));
+}
+
+/**
+ * The page has caught up with a project's updates: mark them folded and take
+ * the project off the refresh queue. Folded updates older than a month are
+ * pruned. Returns how many were folded.
+ */
+function foldUpdates(ledger, projectId, { now = Date.now(), by = null, through = null } = {}) {
+  const stampAt = new Date(now).toISOString();
+  // `through`: only the updates recorded by then (the bundle the turn read); a
+  // later one stays pending, on the page and in the queue.
+  const until = through && !Number.isNaN(Date.parse(through)) ? Date.parse(through) : Infinity;
+  let n = 0;
+  for (const u of ledger.updates || []) {
+    if (u.project === projectId && !u.folded_at && Date.parse(u.recorded_at) <= until) { u.folded_at = stampAt; u.folded_by = by || "projects"; n += 1; }
+  }
+  if (ledger.meta && ledger.meta.refresh) {
+    const left = pendingUpdates(ledger, projectId);
+    if (!left.length) delete ledger.meta.refresh[projectId];
+    else ledger.meta.refresh[projectId] = { queued_at: left[0].recorded_at, last_at: left[left.length - 1].recorded_at, updates: left.length };
+  }
+  const cutoff = now - UPDATE_KEEP_DAYS * DAY_MS;
+  if (Array.isArray(ledger.updates)) ledger.updates = ledger.updates.filter((u) => !u.folded_at || Date.parse(u.folded_at) >= cutoff);
+  return n;
+}
+
+/** `## Just in`: the project's pending outside updates, newest first, or null when there are none. */
+function renderUpdatesSection(ledger, projectId, { max = UPDATES_ON_PAGE } = {}) {
+  const pending = pendingUpdates(ledger, projectId).slice().reverse();
+  if (!pending.length) return null;
+  const tz = instanceValue("tz") || "UTC";
+  const day = (iso) => { try { return new Date(iso).toLocaleDateString("en-CA", { timeZone: tz }); } catch { return String(iso).slice(0, 10); } };
+  const lines = [UPDATES_HEADING];
+  for (const u of pending.slice(0, max)) {
+    lines.push(`- ${day(u.at)} · ${u.source}${u.subject ? ` · ${u.subject}` : ""}: ${u.text}`);
+  }
+  if (pending.length > max) lines.push(`- … and ${pending.length - max} earlier`);
+  return lines.join("\n");
+}
+
+// Put the code-written `## Just in` section into a block's sections, right
+// after `## Tasks` (else after `## What you might need`); an older copy is
+// replaced, and with no pending updates it is removed. Markdown structure only.
+function injectUpdates(section, updatesMd) {
+  const chunks = [];
+  for (const line of String(section || "").split("\n")) {
+    if (line.startsWith("## ") || !chunks.length) chunks.push([line]);
+    else chunks[chunks.length - 1].push(line);
+  }
+  const kept = chunks.filter((c) => c[0].trim() !== UPDATES_HEADING);
+  if (updatesMd) {
+    let i = kept.findIndex((c) => c[0].trim() === "## Tasks");
+    if (i === -1) i = kept.findIndex((c) => c[0].trim() === "## What you might need");
+    const at = i === -1 ? kept.length : i + 1;
+    kept.splice(at, 0, [...updatesMd.split("\n"), ""]);
+  }
+  return kept.map((c) => c.join("\n").replace(/\n+$/, "")).join("\n\n").trim(); // lang-regex-ok: trailing newlines of a markdown chunk
+}
+
+/** Every code-written section of a project's block (`## Tasks`, `## Just in`), rendered from the ledger. */
+function injectCode(section, ledger, projectId, { now = Date.now() } = {}) {
+  const withTasks = injectTasks(section, renderTasksSection(ledger, projectId, { now }));
+  return injectUpdates(withTasks, renderUpdatesSection(ledger, projectId));
+}
+
 // ── Google Tasks sync ────────────────────────────────────────────────────────
 
 function gtaskNotes(t, projectName) {
   const parts = [];
   if (t.why) parts.push(t.why);
-  parts.push(`Project: ${projectName || t.project}`);
+  if (projectName || t.project) parts.push(`Project: ${projectName || t.project}`);
   parts.push(MARKER(t.id));
   return parts.join("\n\n");
 }
@@ -444,7 +654,10 @@ function syncGoogle(ledger, gt, { list = "@default", projectNames = {}, now = Da
   const byMarker = new Map();
   for (const r of remote.values()) { const m = markerIn(r.notes); if (m) byMarker.set(m, r); }
   const iso = new Date(now).toISOString();
-  const snap = (t, r) => { t.gtask = { id: r.id, list, synced: { title: r.title, due: remoteDue(r), status: r.status }, synced_at: iso, detached: false }; };
+  const snap = (t, r) => {
+    const stale = !!(t.gtask && t.gtask.notes_stale); // a move or a new why still to push
+    t.gtask = { id: r.id, list, synced: { title: r.title, due: remoteDue(r), status: r.status }, synced_at: iso, detached: false, ...(stale ? { notes_stale: true } : {}) };
+  };
 
   for (const t of Object.values(ledger.tasks)) {
     if (t.owner !== "user") continue;
@@ -515,8 +728,13 @@ function syncGoogle(ledger, gt, { list = "@default", projectNames = {}, now = Da
           if (before.title !== t.title) change(t, "retitled", { from: before.title, to: t.title });
           continue;
         }
-        if (t.title !== s.title || t.due !== s.due) {
-          if (!dryRun) { const u = gt.update(list, r.id, { title: t.title, due: t.due }); snap(t, u || { ...r, title: t.title, due: t.due }); }
+        if (t.title !== s.title || t.due !== s.due || t.gtask.notes_stale) {
+          if (!dryRun) {
+            const notes = t.gtask.notes_stale ? gtaskNotes(t, projectNames[t.project]) : undefined;
+            const u = gt.update(list, r.id, { title: t.title, due: t.due, notes });
+            snap(t, u || { ...r, title: t.title, due: t.due });
+            delete t.gtask.notes_stale;
+          }
           report.pushed.push(t.id);
         }
         continue;
@@ -551,7 +769,7 @@ function gogTasksAdapter(gogJson) {
   return {
     list: (list) => rows(gogJson(["tasks", "list", list, "--show-completed", "--show-hidden", "--max", "100", "--all"])),
     add: (list, { title, due, notes }) => one(gogJson(["tasks", "add", list, "--title", title, ...(due ? ["--due", due] : []), ...(notes ? ["--notes", notes] : [])])),
-    update: (list, id, { title, due }) => one(gogJson(["tasks", "update", list, id, "--title", title, "--due", due || ""])),
+    update: (list, id, { title, due, notes }) => one(gogJson(["tasks", "update", list, id, "--title", title, "--due", due || "", ...(notes !== undefined ? ["--notes", notes] : [])])),
     done: (list, id) => one(gogJson(["tasks", "done", list, id])),
     undo: (list, id) => one(gogJson(["tasks", "undo", list, id])),
     delete: (list, id) => gogJson(["tasks", "delete", list, id, "--force"]),
@@ -561,8 +779,9 @@ function gogTasksAdapter(gogJson) {
 // What the nightly bundle carries about the ledger.
 function bundleView(ledger, projects, { now = Date.now(), cfg = {} } = {}) {
   const d = today(now);
-  const tasks = Object.values(ledger.tasks).filter((t) => t.status === "open"
-    || (t.closed_at && daysBetween(t.closed_at.slice(0, 10), d) <= 14))
+  // Promises and plan steps are not the nightly projects job's (isLoose).
+  const tasks = Object.values(ledger.tasks).filter((t) => !isLoose(t) && (t.status === "open"
+    || (t.closed_at && daysBetween(t.closed_at.slice(0, 10), d) <= 14)))
     .map((t) => ({ id: t.id, project: t.project, title: t.title, page_title: t.page_title || null, owner: t.owner, who: t.who, due: t.due, status: t.status,
       why: t.why, closed_at: t.closed_at, closed_by: t.closed_by, close_note: t.close_note, slips: t.slips.length,
       jori: { mode: t.jori.mode, size: t.jori.size, state: t.jori.state, approved: !!t.jori.approved_at, attempts: t.jori.attempts, result: t.jori.result },
@@ -571,17 +790,19 @@ function bundleView(ledger, projects, { now = Date.now(), cfg = {} } = {}) {
     tasks,
     slipped: slipped(ledger, { now, nudgeEveryDays: cfg.nudge_every_days || 7 }),
     deep_review: deepReviewList(projects, ledger, { n: cfg.deep_reviews_per_night || 5, now }),
+    refresh: refreshQueue(ledger),
     work_budget: workBudget({ now, cap: cfg.work_weekly_share ?? 0.05 }),
   };
 }
 
 module.exports = {
-  OWNERS, JORI_MODES, SIZES, WORK_KINDS, MARKER,
+  OWNERS, JORI_MODES, SIZES, WORK_KINDS, TYPES, DONE_CHECKS, MARKER, isLoose,
   ledgerPath, load, save, withLock, emptyLedger, today, isDay,
   addTask, updateTask, closeTask, reopenTask, getTask,
   slipped, markNudged, deepReviewList,
   workQueue, approveWork, startWork, recordWork, workBudget,
   renderTasksSection, injectTasks,
+  UPDATES_HEADING, addUpdate, pendingUpdates, refreshQueue, foldUpdates, renderUpdatesSection, injectUpdates, injectCode,
   syncGoogle, gogTasksAdapter, markerIn, gtaskNotes, bundleView,
   joriCompletionTest,
 };

@@ -67,6 +67,39 @@ async function finish(row, status, result, message) {
   if (message) tell(message, status === "placed" ? { card: "purchase", status: "placed", purchase_id: row.id } : null);
 }
 
+// When an order does not go through, keep what the page itself showed (its text,
+// its own error message, a screenshot with the card hidden) before the tab is
+// closed, and put the page's message on the queue entry's reason
+// (lib/shop-card.mjs). Best effort: never throws, never blocks the outcome.
+async function keepEvidence(row, s, why) {
+  try {
+    // Hard bound: a stuck page must not hold up the outcome by more than a minute.
+    let timer;
+    const ev = await Promise.race([
+      C.captureEvidence(s, { id: row.id, why }),
+      new Promise((_, rej) => { timer = setTimeout(() => rej(new Error("evidence capture took over 60 s")), 60000); }),
+    ]).finally(() => clearTimeout(timer));
+    log(`${row.id} evidence: message=${JSON.stringify(ev.message)} text=${ev.text_path} shot=${ev.shot_path || ev.shot_error}`);
+    const args = ["attach", "--since", row.created_at, "--site", row.item_json?.site || ""];
+    if (ev.message) args.push("--message", ev.message);
+    if (ev.text_path) args.push("--evidence", ev.text_path);
+    if (ev.shot_path) args.push("--shot", ev.shot_path);
+    try { execFileSync(path.join(ROOT, "bin/purchase-queue"), args, { stdio: "ignore", timeout: 20000 }); }
+    catch (e) { log(`${row.id} queue attach failed: ${e.message}`); }
+    return ev;
+  } catch (e) { log(`${row.id} evidence failed: ${e.message}`); return null; }
+}
+
+// The evidence as fields of the row's result, and as a sentence for the user.
+const evidenceResult = (ev) => !ev ? {} : {
+  ...(ev.message ? { page_message: ev.message } : {}),
+  ...(ev.text_path ? { evidence_text: path.relative(ROOT, ev.text_path) } : {}),
+  ...(ev.shot_path ? { evidence_shot: path.relative(ROOT, ev.shot_path) } : {}),
+};
+const evidenceNote = (ev) => !ev ? "" : ev.message
+  ? ` The page itself said: “${ev.message}”.${ev.text_path || ev.shot_path ? " I kept its text and a screenshot." : ""}`
+  : ev.text_path || ev.shot_path ? " The page showed no message of its own; I kept its text and a screenshot." : "";
+
 async function execute(row) {
   const item = row.item_json;
   const what = `the ${item.merchant} order (${P.formatMoney(item.total_cents, item.currency)})`;
@@ -89,26 +122,29 @@ async function execute(row) {
   try {
     const before = await B.pageState(s);
     if (!P.hostMatchesSite(before.url, item.site)) {
-      return finish(row, "stale", { reason: `tab moved to ${before.url}` },
-        `I didn't place ${what}: the checkout tab had moved off ${item.site}. Nothing was charged.`);
+      const ev = await keepEvidence(row, s, `tab moved to ${C.bareUrl(before.url)}`);
+      return finish(row, "stale", { reason: `tab moved to ${C.bareUrl(before.url)}`, ...evidenceResult(ev) },
+        `I didn't place ${what}: the checkout tab had moved off ${item.site}. Nothing was charged.${evidenceNote(ev)}`);
     }
     let match = P.pageMatchesItem(before.text, item);
-    // A card typed into a processor's frame is not in the page text; the
-    // frame's number field vouches for the last 4 (as at request time).
+    // A card typed into a processor's frame, or a saved card the merchant draws in
+    // a frame, is not in the page text; a visible card frame vouches for the last 4
+    // (as at request time, lib/shop-card.mjs frameVouchesForCard).
     const cardMiss = `card ending ${item.card?.last4}`;
     if (!match.ok && match.missing.includes(cardMiss)) {
-      let inFrame = false;
-      try { const s2 = await B.connect(tab); try { inFrame = await C.cardNumberEndsWith(s2, { site: item.site, last4: item.card.last4 }); } finally { s2.close(); } } catch { inFrame = false; }
-      if (inFrame) { const missing = match.missing.filter((m) => m !== cardMiss); match = { ok: missing.length === 0, missing }; }
+      const vouch = await C.frameVouchesForCard(() => B.connect(tab), { site: item.site, last4: item.card.last4 });
+      if (vouch.ok) { const missing = match.missing.filter((m) => m !== cardMiss); match = { ok: missing.length === 0, missing }; log(`${row.id} card last 4 vouched by ${vouch.via}`); }
     }
     if (!match.ok) {
-      return finish(row, "stale", { reason: "page changed", missing: match.missing },
-        `I didn't place ${what}: the checkout page changed after you approved — it no longer shows ${match.missing.join(", ")}. Nothing was charged. Want me to take another look?`);
+      const ev = await keepEvidence(row, s, `page no longer shows ${match.missing.join(", ")}`);
+      return finish(row, "stale", { reason: "page changed", missing: match.missing, ...evidenceResult(ev) },
+        `I didn't place ${what}: the checkout page changed after you approved — it no longer shows ${match.missing.join(", ")}. Nothing was charged.${evidenceNote(ev)} Want me to take another look?`);
     }
     const btn = await B.describeSelector(s, row.place_selector);
     if (!btn?.ok) {
-      return finish(row, "stale", { reason: "place-order button gone", count: btn?.count ?? 0 },
-        `I didn't place ${what}: the Place Order button is no longer on the page. Nothing was charged.`);
+      const ev = await keepEvidence(row, s, "place-order button gone");
+      return finish(row, "stale", { reason: "place-order button gone", count: btn?.count ?? 0, ...evidenceResult(ev) },
+        `I didn't place ${what}: the Place Order button is no longer on the page. Nothing was charged.${evidenceNote(ev)}`);
     }
 
     await B.click(s, row.place_selector);
@@ -132,8 +168,14 @@ async function execute(row) {
     if (outcome.moved) {
       return finish(row, "placed", result, P.placedMessage(item, after.title));
     }
-    return finish(row, "clicked", result,
-      `I clicked Place Order for ${what}, but the page didn't change, so I can't confirm it went through. Worth a look at your ${item.merchant} orders before I try anything else.`);
+    // The page did not change: read what it says before the tab goes away.
+    const ev = await keepEvidence(row, s, "the page did not change after the Place Order click");
+    return finish(row, "clicked", { ...result, ...evidenceResult(ev) },
+      `I clicked Place Order for ${what}, but the page didn't change, so I can't confirm it went through.${evidenceNote(ev)} Worth a look at your ${item.merchant} orders before I try anything else.`);
+  } catch (e) {
+    // Anything else that broke after the tab was reached: keep the page, then let tick() report it.
+    e.evidence = await keepEvidence(row, s, e.message);
+    throw e;
   } finally { s?.close(); }
 }
 
@@ -148,8 +190,8 @@ async function tick() {
     const claimed = await patch(r.id, { status: "executing" }, "&status=eq.signed");
     if (claimed?.length !== 1) continue;
     try { await execute(claimed[0]); }
-    catch (e) { await finish(claimed[0], "failed", { reason: e.message },
-      `Something went wrong placing the ${claimed[0].item_json?.merchant} order (${e.message}). Check the order page before retrying — I can't tell whether it went through.`); }
+    catch (e) { await finish(claimed[0], "failed", { reason: e.message, ...evidenceResult(e.evidence) },
+      `Something went wrong placing the ${claimed[0].item_json?.merchant} order (${e.message}). Check the order page before retrying — I can't tell whether it went through.${evidenceNote(e.evidence)}`); }
   }
 }
 

@@ -53,7 +53,9 @@ if [ "${N:-0}" -eq 0 ]; then log "nothing Jori can work on tonight"; done_today 
 
 # The allowance governor, decided before the run (lib/allowance-gate.sh).
 source "$KERNEL_TOOLS/agent/scripts/lib/allowance-gate.sh"
-allowance_gate project-work "$TODAY"
+# Sonnet for small and medium work, Opus for a large task (RUN_ARGS below): the
+# governor prices the run, and steps it down, from that family.
+if [ "$LARGE" = "1" ]; then allowance_gate project-work "$TODAY" opus; else allowance_gate project-work "$TODAY" sonnet; fi
 if [ "$BRAKE_RC" -eq 3 ]; then
   log "held by the allowance governor: $BRAKE_REASON"
   # Past the last chance the night is over; the tasks wait for tomorrow.
