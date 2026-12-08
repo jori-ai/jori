@@ -107,6 +107,10 @@ a sweep that finds it held skips (cron starts one every 2 minutes, and a slow
 one used to overlap the next, so both queued the daily section and could email
 a DOWN twice); a lock held 20 minutes is a wedged sweep and is ignored.
 
+A site's `witness` ({name, host, port}) is a second way in that does not go
+through its signal device (a server there with its own VPN address). It tells
+"the router is offline" from "the home's internet is down": see group_by_site.
+
 A site's `maintenance_until` (ISO with offset) turns its failures into "not
 judged" until then, so planned work (a router swap) sends no burst of
 Offline / Back online mail. An entry's `down_note` is printed under its
@@ -966,9 +970,16 @@ def send_email(cfg, events):
     site_ups = [e for e in events if e["kind"] == "site_up"]
     if site_downs or site_ups:
         parts = []
-        if site_downs:
-            parts.append("Internet down at " + ", ".join(e["site"] for e in site_downs))
+        dark = [e for e in site_downs if not e.get("online")]
+        if dark:
+            parts.append("Internet down at " + ", ".join(e["site"] for e in dark))
+        for e in site_downs:
+            if e.get("online"):
+                parts.append(f"{e['site']} is {'back' if e.get('net_back') else 'still'} online, but its {e['cause']} is offline")
         for e in site_ups:
+            if e.get("online"):
+                parts.append(f"Back online: {e['site']} {e['cause']} (offline {fmt_span(_mins(e['since'], e['at']) * 60)})")
+                continue
             parts.append(f"Internet back at {e['site']} (down {fmt_span(_mins(e['since'], e['at']) * 60)})")
         others = len(downs) + len(ups) + len(lows) + len(charged)
         subj = "; ".join(parts) + (f"; {others} other device alert{'s' if others != 1 else ''}" if others else "")
@@ -986,6 +997,15 @@ def send_email(cfg, events):
         subj = subj[:117] + "..."
     causes = {s.get("label", k): s.get("unreachable_cause") for k, s in cfg.get("sites", {}).items()}
     lines = []
+    for e in [e for e in site_downs if e.get("online")]:
+        lines.append("OFFLINE, HOME STILL ONLINE")
+        lines.append(f"  - {e['site']} {e['cause']}: offline since {local_time(e['at'])} ({e['detail']})")
+        lines.append(f"    The internet there {'is back (since ' + local_time(e['net_back']) + ')' if e.get('net_back') else 'is working'}: {e['witness']} answers over its own connection.")
+        if e.get("note"):
+            lines.append(f"    {e['note']}")
+        lines.append(f"    Devices there that go offline meanwhile won't each email: one email when the {e['cause']} is back.")
+        lines.append("")
+    site_downs = [e for e in site_downs if not e.get("online")]
     if site_downs:
         lines.append("INTERNET DOWN")
         for e in site_downs:
@@ -998,6 +1018,13 @@ def send_email(cfg, events):
                 lines.append(f"    {e['note']}")
             lines.append(f"    The devices there go offline with it, so they won't each email: one email when {e['site']}'s internet is back.")
         lines.append("")
+    for e in [e for e in site_ups if e.get("online")]:
+        lines.append("BACK ONLINE")
+        lines.append(f"  - {e['site']} {e['cause']}: back at {local_time(e['at'])}, was offline since {local_time(e['since'])}")
+        if e.get("still_down"):
+            lines.append(f"    Still offline there: {', '.join(e['still_down'])}. Each one emails on its own when it returns.")
+        lines.append("")
+    site_ups = [e for e in site_ups if not e.get("online")]
     if site_ups:
         lines.append("INTERNET BACK")
         for e in site_ups:
@@ -1107,6 +1134,17 @@ def log_outages(rows):
 #     offline; from then on those are watched one by one again.
 #   - A signal that drops again while recovering is the same outage.
 #
+# The signal can be a box that fails on its own (the router we SSH into) while
+# the home stays online. A site may name a `witness`: something else there with
+# its own way in, tried (one TCP connect) in every sweep where the signal fails.
+#   - It answered in every one of them: the email says the signal device is
+#     offline and the home is still online, not "Internet down". A witness that
+#     missed even once on the way down is no proof, so the email stays "Internet
+#     down" (an outage ending just then brings the witness back first).
+#   - While the signal stays down, DOWN_AFTER contrary answers in a row change
+#     the verdict, with one email: the home went offline too, or came back
+#     without the signal device.
+#
 # Every device still gets its own outage-log rows and `status` line; only the
 # email is grouped. The site's state is state["sites"][key].
 
@@ -1117,6 +1155,34 @@ SETTLE_MIN = 10
 def site_signals(cfg, key):
     return [d for d in cfg.get("devices", []) if d.get("site") == key and d.get("tier") != "daily"
             and (d.get("internet") or d.get("anchor") or d.get("check") in ("router", "ttlock_internet"))]
+
+
+def witness_up(w):
+    """Does the site's witness take a TCP connection? Two tries."""
+    for _ in range(2):
+        try:
+            if subprocess.run(["nc", "-z", "-G", "4", w["host"], str(w["port"])], capture_output=True, timeout=8).returncode == 0:
+                return True
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    return False
+
+
+def ask_witness(site, seen, key, t):
+    """Try the site's witness and keep the run of equal answers in seen[key]:
+    {up, n (answers in a row), since (the run's first), always (never missed)}."""
+    w = site.get("witness")
+    if not w:
+        seen.pop(key, None)
+        return None
+    up, r = witness_up(w), seen.get(key)
+    if not r:
+        r = seen[key] = {"up": up, "n": 0, "since": t, "always": up}
+    if r["up"] != up:
+        r.update(up=up, n=0, since=t)
+    r["n"] += 1
+    r["always"] = r["always"] and up
+    return r
 
 
 def _ev_site(e, by_label):
@@ -1133,6 +1199,7 @@ def group_by_site(cfg, state, t):
     devs = state["devices"]
     sstate = state.setdefault("sites", {})
     held = state.setdefault("held", [])
+    seen = state.setdefault("witness", {})
     pending = state["pending"]
     for key, site in sites.items():
         label = site.get("label", key)
@@ -1151,6 +1218,11 @@ def group_by_site(cfg, state, t):
             failing = len(immediate) >= 2 and any(st(d).get("status") == "up" and st(d).get("fails") for d in immediate)
         mine = lambda e: _ev_site(e, by_label) == key and e.get("kind") in ("down", "up")
         s = sstate.get(key)
+        wit = None
+        if signals and (sig_down or failing):
+            wit = ask_witness(site, seen, key, t)
+        else:
+            seen.pop(key, None)
 
         if sig_down and (not s or s.get("status") == "recovering"):
             if s:  # dropped again while recovering: the same outage
@@ -1159,11 +1231,27 @@ def group_by_site(cfg, state, t):
             else:
                 since = min((st(d).get("since") or t) for d in down_sigs)
                 cause = down_sigs[0]
-                s = sstate[key] = {"status": "down", "since": since, "folded": []}
+                online = bool(wit and wit["always"])
+                s = sstate[key] = {"status": "down", "since": since, "folded": [], "cause": cause["name"],
+                                   **({"online": True} if online else {})}
                 pending.append({"kind": "site_down", "site": label, "site_key": key, "at": since,
                                 "cause": cause["name"], "detail": st(cause).get("detail", ""),
                                 "last_seen": st(cause).get("last_seen"),
+                                **({"online": True, "witness": site["witness"]["name"]} if online else {}),
                                 **({"note": cause["down_note"]} if cause.get("down_note") else {})})
+        elif sig_down and wit and wit["n"] >= DOWN_AFTER and wit["up"] != bool(s.get("online")):
+            # The witness has changed its mind: the home went offline too, or
+            # is back online without the signal device.
+            cause, wname = down_sigs[0], site["witness"]["name"]
+            s["online"] = wit["up"]
+            if not wit["up"]:
+                s["net_since"] = wit["since"]
+            pending.append({"kind": "site_down", "site": label, "site_key": key,
+                            "at": s["since"] if wit["up"] else wit["since"], "cause": cause["name"],
+                            "detail": st(cause).get("detail", "") if wit["up"] else f"{wname} stopped answering too",
+                            "last_seen": st(cause).get("last_seen"),
+                            **({"online": True, "witness": wname, "net_back": wit["since"]} if wit["up"] else {}),
+                            **({"note": cause["down_note"]} if cause.get("down_note") else {})})
         if s and s["status"] in ("down", "recovering"):
             # Fold this site's device events (queued, held, or new) into the outage.
             for q in (pending, held):
@@ -1182,8 +1270,10 @@ def group_by_site(cfg, state, t):
             if s["status"] == "recovering":
                 still = [n for n in s["folded"] if devs.get(n, {}).get("status") == "down"]
                 if not still or _mins(s["back_at"], t) >= SETTLE_MIN:
-                    pending.append({"kind": "site_up", "site": label, "site_key": key, "since": s["since"],
-                                    "at": s["back_at"], "still_down": still})
+                    pending.append({"kind": "site_up", "site": label, "site_key": key,
+                                    "since": s["since"] if s.get("online") else s.get("net_since", s["since"]),
+                                    "at": s["back_at"], "still_down": still,
+                                    **({"online": True, "cause": s.get("cause", "the router")} if s.get("online") else {})})
                     del sstate[key]
             continue
 
@@ -1207,6 +1297,10 @@ def group_by_site(cfg, state, t):
         state.pop("held", None)
     if not sstate:
         state.pop("sites", None)
+    for key in [k for k in seen if k not in sites]:
+        del seen[key]
+    if not seen:
+        state.pop("witness", None)
 
 
 # ── The daily tier ─────────────────────────────────────────────────────────
@@ -1574,7 +1668,10 @@ def cmd_status(_args, cfg):
         print(f"  batt {rname:28} {b.get('pct')}%{'  (low-battery alert sent)' if b.get('alerted') else ''}")
     labels = {k: v.get("label", k) for k, v in cfg.get("sites", {}).items()}
     for key, ss in sorted(state.get("sites", {}).items()):
-        what = "internet DOWN" if ss["status"] == "down" else f"internet back {local_time(ss['back_at'])}, waiting for its devices"
+        if ss.get("online"):
+            what = f"online, {ss.get('cause', 'its router')} DOWN" if ss["status"] == "down" else f"{ss.get('cause', 'its router')} back {local_time(ss['back_at'])}, waiting for its devices"
+        else:
+            what = "internet DOWN" if ss["status"] == "down" else f"internet back {local_time(ss['back_at'])}, waiting for its devices"
         print(f"  site {labels.get(key, key)}: {what} (since {local_time(ss['since'])}); folded: {', '.join(ss['folded']) or 'none'}")
     if state.get("held"):
         print(f"held while their home's internet is in doubt: {', '.join(e['name'] for e in state['held'])}")

@@ -22,7 +22,8 @@ changes); a maintenance window; a home's internet judged by its TTLock gateways
 TTLock named as the likelier cause when the whole account is offline); a
 home's internet outage as one email down and one back (devices that trip before
 the anchor held and folded in, devices that lag the return waited for, a home
-with no signal judged by all its devices, two homes in one sweep in one email).
+with no signal judged by all its devices, two homes in one sweep in one email);
+a site's witness telling "the router is offline" from "the internet is down".
 
 Run: python3 tests/home-devices.test.py
 """
@@ -81,6 +82,7 @@ class Fake:
         self.lock = True
         self.gateways = {101: True, 102: True, 201: True}  # TTLock gateway id -> online; None = account unreadable
         self.ssh_ok = True
+        self.witness = True  # the cabin server's own address answers
         self.emails = []
         self.email_envs = []
         self.email_out = ""  # what email-send prints ("Held: not sent ..." when the gate holds it)
@@ -105,7 +107,7 @@ class Fake:
         elif exe == "ping":
             rc = 0 if self.remote_up.get(argv[-1], argv[-1] == "192.0.2.1") else 1
         elif exe == "nc":
-            rc = 1
+            rc = 0 if argv[-2] == "203.0.113.5" and self.witness else 1
         elif exe == "python":
             code = argv[2]
             if "RingClient" in code:
@@ -619,6 +621,78 @@ class HomeDevicesTest(unittest.TestCase):
         self.sweep(mod)
         self.assertEqual(len(self.fake.emails), 2)
         self.assertTrue(self.subjects()[-1].startswith("Internet back at Cabin"))
+
+    # ── a witness: the anchor offline is not always the internet down ──
+
+    def with_witness(self):
+        roster = json.loads(json.dumps(ROSTER))
+        roster["sites"]["cabin"]["witness"] = {"name": "Test server", "host": "203.0.113.5", "port": 22}
+        self.write("config/home-devices.json", roster)
+        return self.load()
+
+    def test_anchor_offline_while_the_witness_answers_is_not_internet_down(self):
+        mod = self.with_witness()
+        self.sweep(mod)
+        self.assertFalse([c for c in self.fake.calls if c[0] == "nc" and "203.0.113.5" in c])  # not asked while all is well
+        self.fake.remote_up["198.51.100.5"] = False
+        self.sweep(mod)
+        self.sweep(mod)
+        self.assertEqual(self.fake.emails, [])
+        for _ in range(4):
+            self.sweep(mod)
+        self.assertEqual(self.subjects(), ["Cabin is still online, but its Test anchor is offline"])
+        self.assertIn("Test server answers over its own connection", self.body())
+        self.assertNotIn("INTERNET DOWN", self.body())
+        self.assertNotIn("Cause is one of", self.body())
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            mod.cmd_status(None, mod.roster_cfg())
+        self.assertNotIn("internet DOWN", out.getvalue())
+        self.assertIn("site Cabin: online, Test anchor DOWN", out.getvalue())
+        self.fake.remote_up["198.51.100.5"] = True
+        self.sweep(mod)
+        self.assertEqual(self.subjects()[1:], ["Back online: Cabin Test anchor (offline 12m)"])
+        self.assertNotIn("INTERNET", self.body())
+        self.assertNotIn("witness", self.state())
+
+    def test_both_silent_is_internet_down(self):
+        mod = self.with_witness()
+        self.fake.remote_up["198.51.100.5"] = self.fake.witness = False
+        for _ in range(5):
+            self.sweep(mod)
+        self.assertEqual(self.subjects(), ["Internet down at Cabin"])
+        self.fake.witness = True  # back a sweep before the anchor: no extra email
+        self.sweep(mod)
+        self.fake.remote_up["198.51.100.5"] = True
+        self.sweep(mod)
+        self.assertEqual(self.subjects()[1:], ["Internet back at Cabin (down 12m)"])
+
+    def test_witness_back_just_as_the_outage_is_called_is_still_internet_down(self):
+        mod = self.with_witness()
+        self.fake.remote_up["198.51.100.5"] = self.fake.witness = False
+        self.sweep(mod)
+        self.sweep(mod)
+        self.fake.witness = True
+        self.sweep(mod)
+        self.assertEqual(self.subjects(), ["Internet down at Cabin"])
+
+    def test_home_that_goes_offline_after_its_anchor_and_returns_without_it(self):
+        mod = self.with_witness()
+        self.fake.remote_up["198.51.100.5"] = False
+        for _ in range(4):
+            self.sweep(mod)
+        self.fake.witness = False
+        self.sweep(mod)
+        self.sweep(mod)
+        self.assertEqual(len(self.fake.emails), 1)
+        self.sweep(mod)
+        self.assertEqual(self.subjects()[1:], ["Internet down at Cabin"])
+        self.assertIn("Test server stopped answering too", self.body())
+        self.fake.witness = True
+        for _ in range(5):
+            self.sweep(mod)
+        self.assertEqual(self.subjects()[2:], ["Cabin is back online, but its Test anchor is offline"])
+        self.assertIn("The internet there is back", self.body())
 
     def test_two_homes_down_in_one_sweep_share_one_email(self):
         mod = self.load()
