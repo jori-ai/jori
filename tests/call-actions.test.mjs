@@ -6,6 +6,9 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -70,36 +73,143 @@ test("a logged call's items go in the ledger once, both sides, with ids", () => 
   assert.equal(store.actions[added[2].id].closed_by, "call");
 });
 
+// The whole day in one step: the tick claims the pick, the turn settles it.
+const raise = (store, plan) => { CA.claimFollowup(store, plan); CA.settleFollowup(store, { date: plan.date, outcome: "sent" }); };
+const at = (d, h = 10) => Date.parse(`${d}T${String(h + 5).padStart(2, "0")}:00:00Z`); // h o'clock in TZ (UTC-5 in November)
+
 test("follow-up pacing: due dates, then day 2/5/10 for the user and 3/6/11 for others, once a day", () => {
   const store = { calls: { [entry.uuid]: entry } };
   CA.recordEntry(store, entry, "next_steps_ann");
-  const at = (d, h = 10) => Date.parse(`${d}T${String(h + 5).padStart(2, "0")}:00:00Z`); // New York, EST
-  assert.equal(CA.followupPlan(store, { tz: TZ, now: at("2026-11-17") }).send, false); // day 1: nothing
+  assert.equal(CA.followupPlan(store, { tz: TZ, now: at("2026-11-17") }).due, false); // day 1: nothing
   const d2 = CA.followupPlan(store, { tz: TZ, now: at("2026-11-18") });
-  assert.equal(d2.send, true);
+  assert.equal(d2.due, true);
+  assert.equal(d2.text, undefined); // code picks; the words are the turn's
   assert.deepEqual(d2.items.map((x) => x.why), ["due today", "from the call on 2026-11-16"]); // NDA hits day 2
-  assert.ok(d2.text.includes("Send Robin the pilot proposal"));
   assert.equal(CA.followupPlan(store, { tz: TZ, now: at("2026-11-18", 7) }).why, "before 9:00");
-  CA.markFollowedUp(store, d2);
-  assert.equal(CA.followupPlan(store, { tz: TZ, now: at("2026-11-18", 15) }).send, false); // one a day
+  raise(store, d2);
+  assert.equal(CA.followupPlan(store, { tz: TZ, now: at("2026-11-18", 15) }).due, false); // one a day
   const d3 = CA.followupPlan(store, { tz: TZ, now: at("2026-11-19") });
   assert.deepEqual(d3.items.map((x) => [x.item.owner, x.why]), [["self", "due 2026-11-18, 1 day ago"], ["other", "from the call on 2026-11-16"]]);
-  assert.ok(d3.text.includes("Robin Day: Share last quarter's numbers"));
-  assert.ok(d3.text.includes("draft a nudge"));
-  CA.markFollowedUp(store, d3);
+  raise(store, d3);
   // a done item is never raised again; a missed mark day is caught up once
   CA.setStatus(store, Object.values(store.actions).find((a) => a.due).id, "done");
   const d9 = CA.followupPlan(store, { tz: TZ, now: at("2026-11-25") });
   assert.deepEqual(d9.items.map((x) => x.item.owner), ["self", "other"]);
-  CA.markFollowedUp(store, d9);
+  raise(store, d9);
   // the last marks: day 10 for the user's, day 11 for Robin's; then quiet for good
   const d10 = CA.followupPlan(store, { tz: TZ, now: at("2026-11-26") });
   assert.deepEqual(d10.items.map((x) => x.item.owner), ["self"]);
-  CA.markFollowedUp(store, d10);
+  raise(store, d10);
   const d11 = CA.followupPlan(store, { tz: TZ, now: at("2026-11-27") });
   assert.deepEqual(d11.items.map((x) => x.item.owner), ["other"]);
-  CA.markFollowedUp(store, d11);
-  assert.equal(CA.followupPlan(store, { tz: TZ, now: at("2026-12-20") }).send, false);
+  raise(store, d11);
+  assert.equal(CA.followupPlan(store, { tz: TZ, now: at("2026-12-20") }).due, false);
+});
+
+test("a claimed day waits for its turn, is retried once, then left for the next day", () => {
+  const store = { calls: { [entry.uuid]: entry } };
+  CA.recordEntry(store, entry, "next_steps_ann");
+  const plan = (h, d = "2026-11-18") => CA.followupPlan(store, { tz: TZ, now: at(d, h) });
+  CA.claimFollowup(store, plan(9), at("2026-11-18", 9));
+  assert.equal(plan(10).why, "a turn already has today's follow-up");
+  // not dispatched after all: the next tick picks again, and it does not count as a turn
+  CA.releaseFollowup(store);
+  assert.equal(plan(10).due, true);
+  CA.claimFollowup(store, plan(10), at("2026-11-18", 10));
+  assert.equal(plan(11).due, false);
+  assert.equal(plan(12).due, true); // the turn never settled the day
+  CA.claimFollowup(store, plan(12), at("2026-11-18", 12));
+  assert.match(plan(16).why, /2 turns did not finish/);
+  assert.equal(plan(9, "2026-11-19").due, true); // nothing was raised, so nothing is lost
+});
+
+test("the turn gets the claimed items with their call, less what was closed or moved since", () => {
+  const store = { calls: { [entry.uuid]: entry } };
+  const [mine, nda] = CA.recordEntry(store, entry, "next_steps_ann").added;
+  assert.deepEqual(CA.followupItems(store, "2026-11-18"), []);
+  assert.match(CA.followupRefusal(store, "2026-11-18"), /no follow-up was picked today/);
+  CA.claimFollowup(store, CA.followupPlan(store, { tz: TZ, now: at("2026-11-18") }));
+  assert.equal(CA.followupRefusal(store, "2026-11-18"), null);
+  assert.match(CA.followupRefusal(store, "2026-11-19"), /no follow-up was picked today/); // a turn that runs past midnight
+  const items = CA.followupItems(store, "2026-11-18");
+  assert.deepEqual(items.map((i) => i.id), [mine.id, nda.id]);
+  assert.deepEqual(items[0].call, { date: "2026-11-16", with: "Robin Day", title: "Pilot scope with Robin", summary: "Ann and Robin agreed the pilot scope." });
+  CA.setStatus(store, mine.id, "done", { by: "followup" });
+  CA.setStatus(store, nda.id, "due", { due: "2026-11-24" });
+  assert.deepEqual(CA.followupItems(store, "2026-11-18"), []);
+  // a moved item counts as raised today, and its new date still gets its own follow-ups
+  CA.settleFollowup(store, { date: "2026-11-18", outcome: "silent" });
+  assert.match(CA.followupRefusal(store, "2026-11-18"), /already done \(silent\)/);
+  assert.equal(CA.followupReason(store.actions[nda.id], "2026-11-24"), "due today");
+});
+
+// bin/call-log end to end, with a stand-in for jori-send-curl that records its arguments.
+function cli(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "call-log-test-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "call-log.json"), sent = path.join(dir, "sent"), stub = path.join(dir, "send");
+  fs.writeFileSync(stub, `#!/bin/bash
+printf '%s\\n' "$@" >> "${sent}"
+cp "${file}" "${dir}/during.json"
+[ -n "$STUB_SLEEP" ] && sleep "$STUB_SLEEP"
+while [ $# -gt 1 ]; do [ "$1" = --capture-id ] && [ -n "$STUB_RESULT" ] && printf '%s' "$STUB_RESULT" > "$2"; shift; done
+exit \${STUB_RC:-0}
+`, { mode: 0o755 });
+  // A zone where it is noon now, so the 9:00 rule never decides the test.
+  const off = 12 - new Date().getUTCHours();
+  const tz = off === 0 ? "Etc/GMT" : `Etc/GMT${off > 0 ? "-" : "+"}${Math.abs(off)}`;
+  const today = CA.localNow(Date.now(), tz).date;
+  const item = { id: "ca-aaaaaa-1", uuid: "U1==", call_date: today, status: "open", nudges: [], owner: "self", who: null, wiki_id: null, step: "Send Robin the pilot proposal", due: today };
+  fs.writeFileSync(file, JSON.stringify({ v: 1, calls: {}, actions: { [item.id]: item } }));
+  const run = (args, { input = "", env = {} } = {}) => spawnSync(process.execPath, [path.join(ROOT, "bin/call-log"), "followup", ...args],
+    { encoding: "utf8", input, env: { ...process.env, CALL_LOG_FILE: file, JORI_SEND_BIN: stub, JORI_TZ: tz, ...env } });
+  return { run, today, id: item.id, store: () => JSON.parse(fs.readFileSync(file, "utf8")), during: () => JSON.parse(fs.readFileSync(path.join(dir, "during.json"), "utf8")),
+    sent: () => (fs.existsSync(sent) ? fs.readFileSync(sent, "utf8") : "") };
+}
+
+test("call-log followup: the tick claims and sends nothing; the turn's message goes out once, gates on", (t) => {
+  const c = cli(t);
+  assert.equal(c.run(["--send"], { input: "Too early" }).status, 5); // nothing picked yet
+  assert.equal(c.run(["--quiet"]).status, 0);
+  assert.equal(c.sent(), "");
+  assert.equal(c.run(["--quiet"]).status, 3); // claimed
+  assert.deepEqual(JSON.parse(c.run(["--items"]).stdout).map((i) => i.id), [c.id]);
+  assert.equal(c.run(["--send", "--checked", "x"]).status, 2); // no message
+  assert.equal(c.run(["--send"], { input: "Hi" }).status, 2);  // nothing checked
+  const r = c.run(["--send", "--checked", "no mail to Robin since the call"], { input: "Did the proposal go to Robin?\n" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(c.sent().startsWith("--intent\ncall-log\n"));
+  assert.ok(c.sent().endsWith("Did the proposal go to Robin?\n"));
+  assert.ok(c.sent().includes("no mail to Robin since the call"));
+  assert.ok(!c.sent().includes("--skip-precheck"));
+  assert.equal(c.during().followup.last_date, c.today); // settled before the send, so a killed caller cannot send twice
+  assert.deepEqual(c.store().actions[c.id].nudges, [c.today]);
+  assert.equal(c.run(["--send"], { input: "Again" }).status, 5);
+  assert.equal(c.run(["--quiet"]).status, 3);
+});
+
+test("call-log followup: a failed send reopens the day, a held one does not, a quiet day sends nothing", (t) => {
+  const c = cli(t);
+  c.run([]);
+  assert.equal(c.run(["--send", "--checked", "x"], { input: "Hi", env: { STUB_RC: "6" } }).status, 1);
+  assert.deepEqual(c.store().actions[c.id].nudges, []);
+  assert.equal(c.store().followup.last_date, undefined);
+  const held = c.run(["--send", "--checked", "x"], { input: "Hi", env: { STUB_RESULT: '{"suppressed":true,"by":"speak-gate","reason":"known"}' } });
+  assert.equal(held.status, 0);
+  assert.match(held.stdout, /held by a gate, do not send it again: known/);
+  assert.equal(c.store().followup.outcome, "held");
+  // a send that outlasts the wait may have gone out: the day stays settled
+  const slow = cli(t);
+  slow.run([]);
+  assert.equal(slow.run(["--send", "--checked", "x"], { input: "Hi", env: { STUB_SLEEP: "2", CALL_LOG_SEND_TIMEOUT_MS: "300" } }).status, 0);
+  assert.equal(slow.store().followup.last_date, slow.today);
+  const q = cli(t);
+  q.run([]);
+  assert.equal(q.run(["--settle"]).status, 2);
+  assert.equal(q.run(["--settle", "already tracked"]).status, 0);
+  assert.equal(q.sent(), "");
+  assert.deepEqual([q.store().followup.outcome, q.store().followup.note], ["silent", "already tracked"]);
+  assert.equal(q.run([]).status, 3);
 });
 
 test("a new date resets its follow-ups; past-due nudges stop after three", () => {

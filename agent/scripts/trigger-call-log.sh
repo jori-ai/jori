@@ -4,8 +4,10 @@
 # No cron line of its own: an installation runs it from a recurring tick (e.g.
 # trigger-context-sync.sh's */30 one, through its _ext/context-sync-tick.sh hook).
 #
-# From cron (no argument): code only. Also sends the day's follow-up of open
-# action items when one is due (`call-log followup`, code only).
+# From cron (no argument): code only. Also picks the day's follow-up of open
+# action items (`call-log followup`) and, only when one is due, dispatches the
+# turn that checks them and writes the message (jobs/call-log.md § The
+# follow-up turn).
 # `call-log pending` reads Zoom's list of
 # the user's room(s) and the Zoom summary emails (keys from secrets and .env,
 # no Claude). Only when a call waits to be logged does it kick the on-demand
@@ -47,8 +49,20 @@ case $rc in
   3) ;;  # nothing waits
   *) log "call-log pending failed (exit $rc); the next tick tries again" ;;
 esac
-# The daily follow-up of open action items (lib/call-actions.mjs): code only, no Claude, so it runs
-# right here. It sends at most one message a day, after 9:00, and only when an item is due one.
-"$TIMEOUT" --kill-after=10s 60s "$JORI_NODE" "$BIN/call-log" followup --quiet >> "$LOG" 2>&1 \
-  || log "call-log followup failed (exit $?); the next tick tries again"
+# The daily follow-up of open action items (lib/call-actions.mjs): code picks what is due and claims
+# the day (at most one, after 9:00); the words are the turn's. call-log has no row in job-routing.json,
+# so it goes to the ops tier, which has the tools to check the records.
+source "$(dirname "$0")/lib/webhook-auth.sh"   # dispatch_or_skip
+"$TIMEOUT" --kill-after=10s 30s "$JORI_NODE" "$BIN/call-log" followup --quiet >> "$LOG" 2>&1
+rc=$?
+case $rc in
+  0) if dispatch_or_skip '{"job": "call-log", "task": "FOLLOW-UP: action items from calls are due a follow-up today. Do § The follow-up turn, nothing else in this playbook."}' call-log; then
+       log "follow-up turn dispatched"
+     else
+       "$JORI_NODE" "$BIN/call-log" followup --release >> "$LOG" 2>&1
+       log "follow-up turn not dispatched (no healthy supervisor); the next tick tries again"
+     fi ;;
+  3) ;;  # none due today
+  *) log "call-log followup failed (exit $rc); the next tick tries again" ;;
+esac
 exit 0

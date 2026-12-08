@@ -25,8 +25,17 @@
 //   call-log due <id> YYYY-MM-DD       a new date
 //   call-log relog [--days 7] [--dry-run]  the last N days' calls written again by the next sync
 //       (from the transcript); items nobody touched yet are replaced by the new log's
-//   call-log followup [--dry-run]      code only: today's follow-up of open items, at most one a
-//       day after 9:00 local, only when an item is due one (run from cron by trigger-call-log.sh)
+//
+// The daily follow-up of open items: code picks them, a dispatched turn checks and writes it
+// (jobs/call-log.md § The follow-up turn). At most one a day, after 9:00 local.
+//   call-log followup [--dry-run]      the cron tick (trigger-call-log.sh): exit 0 when items are due and
+//       today's turn is now claimed (dispatch it), 3 when not today. --dry-run prints the pick, claims nothing
+//   call-log followup --release        the turn could not be dispatched: the next tick picks again
+//   call-log followup --items          the turn: the claimed items still open, with their calls (JSON)
+//   call-log followup --send --checked "<what the records showed>"   the turn: its message, on stdin,
+//       through jori-send-curl and every gate. Exit 0 done (sent, or held by a gate), 1 not sent (fix it,
+//       run it again), 2 no message or no --checked, 5 refused (already done today, or nothing was picked)
+//   call-log followup --settle "<why>" the turn: nothing worth raising today, no message
 //
 // Read-only on Zoom and Gmail. Messages the user only: a recap after each newly
 // logged call (sync, calls that ended in the last 12 h) and the daily follow-up;
@@ -35,6 +44,7 @@
 // "recurring", nothing more. Playbook: agent/ops-agent/jobs/call-log.md.
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
@@ -52,7 +62,8 @@ const LIB = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "lib")
 const GOG = process.env.GOG_BIN || (fs.existsSync("/opt/homebrew/bin/gog") ? "/opt/homebrew/bin/gog" : "gog");
 const ACCOUNT = process.env.JORI_CAL_ACCOUNT || instance().owner_email;
 const LOCK = `${CL.STORE}.lock`;
-const SEND = require("../lib/root.cjs").installTools("bin/jori-send-curl");
+const SEND = process.env.JORI_SEND_BIN || require("../lib/root.cjs").installTools("bin/jori-send-curl");
+const SEND_TIMEOUT_MS = Number(process.env.CALL_LOG_SEND_TIMEOUT_MS) || 9 * 60_000;      // the gates in front of a message take minutes
 const TRANSCRIPTS = path.join(path.dirname(CL.STORE), "call-transcripts");
 const RECAP_MAX_AGE_MS = 12 * 3600_000; // a call logged later than this after it ended gets no recap (a backfill)
 const BACKFILL_MS = 10 * 86400_000;      // calls logged before the ledger: this far back they get their items
@@ -68,7 +79,8 @@ const say = (s) => { if (!QUIET || s.startsWith("ERROR")) process.stdout.write(`
 
 function usage(code = 2) {
   process.stderr.write("usage: call-log pending|sync|list|show [<uuid|date>] [--days N] [--dry-run] [--quiet] [--json]\n"
-    + "       call-log actions [--all] [--json] | done|drop <id> [--note ..] | reopen <id> [--due ..] | due <id> <YYYY-MM-DD> | followup [--dry-run]\n");
+    + "       call-log actions [--all] [--json] | done|drop <id> [--note ..] | reopen <id> [--due ..] | due <id> <YYYY-MM-DD>\n"
+    + "       call-log followup [--dry-run] | --release | --items | --send --checked \"<..>\" < message | --settle \"<why>\"\n");
   process.exit(code);
 }
 
@@ -340,8 +352,11 @@ function keepTranscript(base, who, text) {
 }
 
 /** One message to the user through jori-send-curl (the outbound precheck and push). */
-function send(text, intent) {
-  const r = spawnSync(SEND, ["--intent", intent, text], { encoding: "utf8", timeout: 60_000 });
+function send(text, intent, extra = []) {
+  const r = spawnSync(SEND, ["--intent", intent, ...extra, text], { encoding: "utf8", timeout: SEND_TIMEOUT_MS });
+  // Past its gates' start the sender ignores a kill and finishes on its own, so a message we stopped
+  // waiting for may be in the chat: it counts as sent, never as one to send again.
+  if (r.error && r.error.code === "ETIMEDOUT") { say("ERROR the send outlasted the wait; it may have gone out, so it counts as sent"); return true; }
   if (r.status !== 0) { say(`ERROR send failed (exit ${r.status}): ${String(r.stderr || "").trim().slice(-200)}`); return false; }
   return true;
 }
@@ -375,17 +390,69 @@ function cmdRelog() {
   say(`${DRY ? "would send" : "sent"} ${n} call(s) back to be logged again; the next sync rewrites them`);
 }
 
+/** The cron tick: pick today's items and claim them for the turn the trigger dispatches. Writes no message. */
 function cmdFollowup() {
+  if (has("--items") || has("--send") || has("--settle")) return followupTurn();
   const store = CL.readStore();
-  if (!DRY && backfill(store, Date.now())) { const fresh = CL.readStore(); fresh.actions = { ...store.actions, ...(fresh.actions || {}) }; CL.writeStore(fresh); Object.assign(store, fresh); }
+  if (has("--release")) { CA.releaseFollowup(store); CL.writeStore(store); return; }
+  backfill(store, Date.now());
   const plan = CA.followupPlan(store, { tz: instance().tz });
-  if (!plan.send) { say(`no follow-up: ${plan.why}`); return; }
-  if (DRY) { process.stdout.write(`${plan.text}\n`); say(`dry run: ${plan.items.length} item(s), nothing sent`); return; }
-  if (!send(plan.text, "call-log:followup")) process.exit(1);
+  if (!plan.due) { say(`no follow-up: ${plan.why}`); process.exitCode = 3; return; }
+  const ids = plan.items.map((x) => x.item.id).join(", ");
+  if (DRY) { plan.items.forEach((x) => printItem(x.item)); say(`dry run: ${plan.items.length} item(s) due, nothing claimed`); return; }
+  CA.claimFollowup(store, plan);
+  CL.writeStore(store);
+  process.stdout.write(`${new Date().toISOString()} follow-up picked: ${ids}\n`); // logged even with --quiet
+}
+
+/** The follow-up turn's own commands: read the claimed items, then settle the day with a message or without. */
+function followupTurn() {
+  const { date } = CA.localNow(Date.now(), instance().tz);
+  const store = CL.readStore();
+  const refusal = CA.followupRefusal(store, date);
+  if (refusal) { process.stderr.write(`call-log followup: ${refusal}\n`); process.exitCode = 5; return; }
+  const items = CA.followupItems(store, date);
+  if (has("--items")) { process.stdout.write(`${JSON.stringify(items, null, 1)}\n`); return; }
+  if (has("--settle")) {
+    const note = flag("--settle");
+    if (!note || note.startsWith("--")) usage();
+    CA.settleFollowup(store, { date, outcome: "silent", note });
+    CL.writeStore(store);
+    say(`follow-up settled without a message: ${note}`);
+    return;
+  }
+  const text = fs.readFileSync(0, "utf8").trim();
+  const checked = flag("--checked");
+  if (!text || !checked || checked.startsWith("--")) {
+    process.stderr.write("call-log followup --send: needs the message on stdin and --checked \"<what the records showed, per item>\"\n");
+    process.exitCode = 2;
+    return;
+  }
+  // Settled BEFORE the send: the gates take minutes, and a caller killed while waiting must not
+  // leave the day open for a second message.
+  const before = store.followup;
+  CA.settleFollowup(store, { date, outcome: "sent" });
+  CL.writeStore(store);
+  const facts = { call_items: items.map((i) => `${i.owner === "self" ? instance().owner_name : i.who}: ${i.step} (call with ${i.call.with} on ${i.call.date}; ${i.why})`).join("\n").slice(0, 2500),
+    checked_just_now: checked.slice(0, 2000) };
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "call-log-"));
+  const result = path.join(dir, "sent.json");
+  const ok = send(text, "call-log", ["--evidence-as-of", "live", "--gate-facts-json", JSON.stringify(facts), "--capture-id", result]);
+  let got = {};
+  try { got = JSON.parse(fs.readFileSync(result, "utf8")); } catch {}
+  fs.rmSync(dir, { recursive: true, force: true });
   const fresh = CL.readStore();
-  CA.markFollowedUp(fresh, plan);
-  CL.writeStore(fresh);
-  process.stdout.write(`${new Date().toISOString()} follow-up sent: ${plan.items.map((x) => x.item.id).join(", ")}\n`); // logged even with --quiet
+  if (!ok) {
+    CA.reopenFollowup(fresh, before, date);
+    CL.writeStore(fresh);
+    process.exitCode = 1;
+    return;
+  }
+  if (got.suppressed) {
+    fresh.followup = { ...fresh.followup, outcome: "held", note: String(got.reason || got.by || "").slice(0, 300) };
+    CL.writeStore(fresh);
+  }
+  say(got.suppressed ? `follow-up held by a gate, do not send it again: ${got.reason || got.by}` : "follow-up sent");
 }
 
 function printItem(a) {
