@@ -20,6 +20,8 @@
 // unusable). Only both saying "container" releases; anything else holds.
 
 import { event, shJson, BIN, GOG_ACCOUNT } from "./_common.mjs";
+import { fileURLToPath } from "node:url";
+const ONE_CAL = fileURLToPath(new URL("../../../bin/commitment-calendar-events", import.meta.url));
 
 export const meta = {
   name: "calendar",
@@ -222,9 +224,12 @@ export function refreshVerdicts(events, { memo = {}, nowMs, classify = classifyL
 }
 
 export default async function detect(ctx) {
-  const payload = await shJson(process.env.GOG_BIN || "/opt/homebrew/bin/gog",
-    ["calendar", "list", ...(ACCOUNT ? ["--account", ACCOUNT] : []), "--days", "1", "--max", "30", "--json"],
-    { timeout: 15000 });
+  // Every commitment calendar (primary + the property-work one) is read as one
+  // (bin/commitment-calendar-events; primary failing is still "nothing").
+  const payload = await shJson(process.execPath,
+    [ONE_CAL, process.env.GOG_BIN || "/opt/homebrew/bin/gog",
+      "calendar", "list", ...(ACCOUNT ? ["--account", ACCOUNT] : []), "--days", "1", "--max", "30", "--json"],
+    { timeout: 20000 });
   // A real calendar with nothing on it still returns valid JSON, so an
   // unparseable response means the probe failed (expired gog token, missing
   // GOG_KEYRING_PASSWORD, no network) — not "a quiet day". Throw so the daemon

@@ -227,6 +227,11 @@ class FetchCalendarEventsTest(unittest.TestCase):
         with mock.patch.object(hmc.subprocess, "run", fake):
             hmc.fetch_calendar_events(date(2026, 3, 1), ET)
         args = captured["args"]
+        # Every commitment calendar is read as one: the gog read goes through
+        # bin/commitment-calendar-events when node is there (2026-12-08).
+        if args[0] != hmc.GOG_BIN:
+            self.assertEqual(args[1], hmc.ONE_CAL)
+            args = args[2:]
         self.assertEqual(args[0], hmc.GOG_BIN)
         self.assertEqual(args[1:3], ["calendar", "list"])
         self.assertEqual(args[args.index("--account") + 1], hmc.GOG_CALENDAR_ACCOUNT)

@@ -33,7 +33,7 @@ Built-in tools are disabled (`--tools ""`); `--strict-mcp-config` loads exactly 
 | `wiki_search` / `wiki_read` / `wiki_list` | curated long-term memory | read-only; the answer goes only to the verified sender |
 | `recall` | recent chat + their dated answers + wiki | read-only |
 | `travel_where` / `travel_list` | presence timeline | read-only |
-| `calendar_list` | primary Google Calendar between two timestamps | read-only (`gog calendar list`) |
+| `calendar_list` | the user's Google Calendars, read as one (primary + `conflict_calendars`), between two timestamps | read-only (`gog calendar list`) |
 | `escalate_to_ops` | hand the email to the ops agent | the ONLY route to any action; same path as before 2026-10-04 |
 | `mkt_apply` | approve / edit / decline a marketing draft | fixed task shape `<apply task> <id> <action>` (task name and draft-id prefixes from local config `email-inbound`); the draft id is shape-checked in code |
 

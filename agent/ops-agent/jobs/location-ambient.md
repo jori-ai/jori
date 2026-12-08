@@ -82,7 +82,7 @@ If the file is missing, the gate failed open — proceed on the other signals.
 **Step 2.0 — Exclude anywhere already on today's timeline (do this first, before any tier).**
 
 Before evaluating Tier A/B/C candidates, pull two things:
-- Today's calendar events with a physical location (`gog calendar list`, today's date range, skip transparent/all-day).
+- Today's calendar events with a physical location (`bin/commitment-calendar-events gog calendar list …`, every one of the user's calendars read as one, today's date range, skip transparent/all-day).
 - Today's already-resolved stops (`location-day` / `location_stops` for today).
 
 Build an exclusion set of names/addresses from both. Drop any Tier A/B/C candidate place that matches a name or address already in that set — regardless of whether the matching event/stop is in the past or still upcoming. A place the user already visited today (or is already headed to per the calendar) is not a fresh recommendation, even if it would otherwise be a great one. This closes a real gap: the ambient pulse once recommended a café as a coffee spot to walk to ~90 min *after* the user had already had coffee there — the calendar event was sitting right there and nobody checked it.

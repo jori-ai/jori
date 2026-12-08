@@ -30,6 +30,7 @@ import { ROOT } from "./event-followup.mjs";
 
 const require = createRequire(import.meta.url);
 const { instance } = require(path.join(ROOT, "lib", "instance.cjs"));
+const { commitmentCalendars, merge: mergeCalendars } = require(path.join(ROOT, "lib", "commitment-calendars.cjs"));
 
 const argv = process.argv.slice(2);
 const cmd = argv[0];
@@ -58,11 +59,19 @@ async function check() {
 
   const from = new Date(now - (cfg.max_after_end_h + cfg.max_duration_h) * 3600e3).toISOString();
   const to = new Date(now).toISOString();
-  const events = [];
-  for (const cal of cfg.calendars) {
-    try { for (const raw of gogEvents(cal, from, to)) { const ev = normalizeEvent(raw, cal); if (ev) events.push(ev); } }
-    catch (e) { console.error(`calendar ${cal}: ${e.message}`); if (!events.length && cfg.calendars.length === 1) return out({ asked: false, why: "calendar read failed", error: e.message }), 2; }
+  // The configured calendars plus every commitment calendar (primary + the
+  // property-work one, lib/commitment-calendars.cjs), read as one: the same
+  // meeting on two of them is asked about once.
+  const cals = [...new Set([...(cfg.calendars || []), ...commitmentCalendars().map((c) => c.id)])];
+  const results = [];
+  let lastError = null;
+  for (const cal of cals) {
+    try { results.push({ cal: { id: cal, name: cal }, json: gogEvents(cal, from, to) }); }
+    catch (e) { console.error(`calendar ${cal}: ${e.message}`); lastError = e; }
   }
+  if (!results.length && lastError) return out({ asked: false, why: "calendar read failed", error: lastError.message }), 2;
+  const events = [];
+  for (const raw of mergeCalendars(results)) { const ev = normalizeEvent(raw, raw.calendarId || results[0].cal.id); if (ev) events.push(ev); }
   const adopt = flag("adopt");
   const cands = adopt ? events.filter((ev) => ev.id === adopt) : windowCandidates(events, state, cfg, now);
   if (adopt && !cands.length) return out({ asked: false, why: `event ${adopt} not found in the window` }), 4;

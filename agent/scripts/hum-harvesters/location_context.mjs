@@ -24,6 +24,7 @@
 import { execSync, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { readStdinJson, emit, emitNull, emitNoop, stampRun, insideCadence, GOG_ACCOUNT, HOME_TZ, localConfig } from "./_common.mjs";
 import { peek as peekAsk, drop as dropAsk, askTiming, timedMessage } from "../../../lib/location-ask-queue.mjs";
@@ -45,7 +46,9 @@ const STOP_MAP = path.join(BIN, "stop-map");
 const SUPABASE_URL = process.env.SUPABASE_URL || supabaseUrl();
 // gog: $GOG_BIN, else a package-manager install (launchd's PATH has neither), else PATH.
 const GOG = process.env.GOG_BIN || ["/opt/homebrew/bin/gog", "/usr/local/bin/gog"].find((p) => fs.existsSync(p)) || "gog";
-const CAL_CMD = `${GOG} calendar list${GOG_ACCOUNT ? ` --account ${GOG_ACCOUNT}` : ""} --days 1 --max 40 --json 2>/dev/null`;
+// Every commitment calendar (primary + the property-work one), read as one.
+const ONE_CAL = path.join(path.dirname(fileURLToPath(import.meta.url)), "../../../bin/commitment-calendar-events");
+const CAL_CMD = `"${process.execPath}" "${ONE_CAL}" ${GOG} calendar list${GOG_ACCOUNT ? ` --account ${GOG_ACCOUNT}` : ""} --days 1 --max 40 --json 2>/dev/null`;
 // The phone's self-reported zone (data/user-timezone.json), if fresh.
 const USER_TZ_FILE = installTools("data", "user-timezone.json");
 function readUserTz() {
@@ -282,8 +285,8 @@ if (insideCadence(TOPIC, 18)) {
   emitNoop("inside cadence"); process.exit(0);
 }
 
-function sh(cmd) {
-  try { return execSync(cmd, { encoding: "utf8", timeout: 8000 }); }
+function sh(cmd, timeout = 8000) {
+  try { return execSync(cmd, { encoding: "utf8", timeout }); }
   catch (e) { return e.stdout?.toString() || ""; }
 }
 
@@ -474,7 +477,7 @@ if (!hypothesis && edgeEvent && edgeEvent.kind === "arrived" && edgeEvent.minAgo
 if (!hypothesis && edgeEvent && edgeEvent.kind === "departed" && edgeEvent.minAgo <= 45) {
   // If a calendar event is imminent (<45 min) with a physical location, guess that.
   try {
-    const cal = JSON.parse(sh(CAL_CMD));
+    const cal = JSON.parse(sh(CAL_CMD, 20000));
     const events = cal?.events || cal?.items || cal || [];
     const nowMs = Date.now();
     for (const e of events) {
@@ -534,7 +537,7 @@ if (!hypothesis && walk && walk.inProgress && looksLikeRoutineWalkStart) {
 // B. Calendar event overlap (time + location) — ask by event name
 if (!hypothesis && walk) {
   try {
-    const cal = JSON.parse(sh(CAL_CMD));
+    const cal = JSON.parse(sh(CAL_CMD, 20000));
     const events = cal?.events || cal?.items || cal || [];
     const walkMid = (new Date(startIso).getTime() + new Date(endIso).getTime()) / 2;
     // Accept events whose window overlaps the walk or that start within 45 min

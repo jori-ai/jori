@@ -16,6 +16,8 @@ import { loadTimelineSync, checkClaims } from "../../../lib/claim-facts.mjs";
 import { localityVerdict } from "../../../lib/hum-idea-locality.mjs";
 
 import { installTools } from "../../../lib/root.cjs";
+import { createRequire } from "node:module";
+const { execAcrossSync } = createRequire(import.meta.url)("../../../lib/commitment-calendars.cjs");
 const HOME = os.homedir();
 const RESERVOIR = installTools("data/hum-ideas.jsonl");
 const FEEDBACK = installTools("data/hum-feedback.jsonl");
@@ -315,13 +317,14 @@ function premiseValid(idea) {
   const hasClock = /\b\d{1,2}:\d{2}\b|\b\d{1,2}\s*(am|pm)\b/i.test(idea.subject || "");
   if (!hasClock) return true;
   try {
-    const out = execFileSync(process.env.GOG_BIN || "/opt/homebrew/bin/gog", ["calendar", "events", `--from=${date}`, `--to=${date}`, "-j", ...(GOG_ACCOUNT ? [`--account=${GOG_ACCOUNT}`] : []), "--no-input"], {
+    // Every commitment calendar, read as one (lib/commitment-calendars.cjs).
+    const out = execAcrossSync(process.env.GOG_BIN || "/opt/homebrew/bin/gog", ["calendar", "events", `--from=${date}`, `--to=${date}`, "-j", ...(GOG_ACCOUNT ? [`--account=${GOG_ACCOUNT}`] : []), "--no-input"], {
       encoding: "utf8",
       stdio: ["pipe", "pipe", "ignore"],
       timeout: 5000,
     });
     const parsed = JSON.parse(out);
-    const items = Array.isArray(parsed) ? parsed : (parsed?.items || []);
+    const items = Array.isArray(parsed) ? parsed : (parsed?.items || parsed?.events || []);
     if (!Array.isArray(items) || items.length === 0) return false;
     const haystack = items.map((e) => String(e.summary || e.title || "").toLowerCase()).join(" | ");
     const tokens = String(idea.subject || "")

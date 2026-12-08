@@ -7,6 +7,8 @@ import { readStdinJson, emit, emitNull, stampRun, GOG_ACCOUNT, localConfig } fro
 import { eventPeopleLine } from "../../../lib/meeting-event.mjs";
 
 import { installTools } from "../../../lib/root.cjs";
+import { createRequire } from "node:module";
+const { execAcrossSync } = createRequire(import.meta.url)("../../../lib/commitment-calendars.cjs");
 const HUM_STATE_FILE = installTools("data/hum-state.json");
 
 /**
@@ -192,7 +194,8 @@ if (isMain) {
     // --json returns each event whole, extendedProperties included: the
     // departure stamps (transitTimeUnverified) are read from there, so never
     // narrow this call with --fields / --select without keeping them.
-    const json = execFileSync(
+    // Every commitment calendar (primary + the property-work one), read as one.
+    const json = execAcrossSync(
       process.env.GOG_BIN || "/opt/homebrew/bin/gog",
       ["calendar", "list", ...(GOG_ACCOUNT ? ["--account", GOG_ACCOUNT] : []), "--days", "2", "--max", "30", "--json"],
       { encoding: "utf8", timeout: 10000, stdio: ["pipe", "pipe", "ignore"] },
