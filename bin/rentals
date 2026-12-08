@@ -41,8 +41,9 @@ const { request } = require("../lib/supabase-rest.js");
 // The books' reference data and accounting rules. Shared with the finance
 // reviews so the weekly review and this CLI cannot drift
 // into two different answers for the same question — see the library's header.
+const networksLib = require("../lib/rental-networks.js");
 const {
-  today, has,
+  today, has, ALIASES,
   firestore, registry, resolveProperty, publicSlugOf,
   effectiveCategoryId, effectivePropertyId, countsInReports, contributionsOf,
   loadTransactions, dateRange, statement, config,
@@ -508,6 +509,59 @@ async function cmdReceipts(flags) {
   ]));
 }
 
+// ── Commands: networks and equipment ───────────────────────────────────────
+//
+// Not the books and not the evidence: the portfolio app's per-property outlines
+// of its wiring and Wi-Fi, which it keeps as documentation in its own source
+// (lib/rental-networks.js says where and how it is read). For a question about
+// the user's networks and equipment this is the source of truth. It needs
+// neither Firestore nor Supabase.
+
+async function cmdNetworks(positional, flags) {
+  const cfg = networksLib.config();
+  const query = positional.join(" ").trim() || null;
+  const fresh = networksLib.resolveSource(cfg);
+  const data = networksLib.load(query, cfg, fresh);
+  const freshLine = networksLib.freshnessLine(fresh);
+
+  // One home, or all of them: a search names none, an overview names one.
+  let home = null;
+  if (query) home = networksLib.resolveHome(data.homes, query, { resolved: data.resolved, aliases: ALIASES, registryMap: cfg.homes });
+
+  for (const f of ["search", "box", "section"]) if (flags[f] === true) throw new Error(`--${f} needs a value`);
+
+  if (flags.shared) {
+    if (flags.json) return print({ shared: data.extras, freshness: { source: freshLine } });
+    console.log(networksLib.renderShared(data.extras, cfg));
+    console.log(`\n${freshLine}`);
+    return;
+  }
+
+  if (flags.search) {
+    const hits = networksLib.search(home ? [home] : data.homes, String(flags.search));
+    if (flags.json) return print({ query: flags.search, hits, freshness: { source: freshLine } });
+    console.log(networksLib.renderHits(hits, String(flags.search)));
+    console.log(`\n${freshLine}`);
+    return;
+  }
+
+  if (!home) {
+    if (flags.json) return print({ homes: data.homes.map(({ slug, name, place, checked, provider, summary }) => ({ slug, name, place, checked, provider, summary })), freshness: { source: freshLine } });
+    console.log(networksLib.renderIndex(data.homes));
+    console.log(`\n${freshLine}`);
+    return;
+  }
+
+  if (flags.json) {
+    const { credentials, ...rest } = home;
+    return print({ home: flags.credentials ? home : rest, freshness: { source: freshLine } });
+  }
+  const named = typeof flags.section === "string" ? flags.section : "";
+  const section = flags.credentials ? [named, "credentials"].filter(Boolean).join(",") : named || null;
+  console.log(networksLib.renderHome(home, { section, box: typeof flags.box === "string" ? flags.box : null, settings: Boolean(flags.settings), full: Boolean(flags.full) }));
+  console.log(`\n${freshLine}`);
+}
+
 // ── Commands: the whole picture ─────────────────────────────────────────────
 
 async function cmdOverview(flags) {
@@ -568,6 +622,10 @@ const HELP = `rentals — the rental portfolio's books, read-only.
   orders [--search Q] [--since D] [--until D] [--card 1234] [--min N] [--limit N]
   order <order-id>                        one Amazon order, line by line
   receipts [--search Q] [--vendor V] [--since D] [--card N] [--limit N]
+  networks [home] [--section S[,S]] [--box NAME] [--settings] [--full] [--credentials]
+           [--search TEXT] [--shared]     each home's network and equipment, from the hub's
+                                          outlines (no name = the homes; --search finds a
+                                          box, address or SSID in every home)
   where                                   which store answers which question
 
 Every command takes --json.  Dates are YYYY-MM-DD, shown in the user's zone.
@@ -595,6 +653,12 @@ const WHERE = `Where each answer comes from — two stores, one question.
   receipts when it does not — an unmatched charge, a multi-shipment order, or a
   purchase that never became a charge on a synced card.
 
+  The hub's network outlines (rentals.json networks) — NETWORKS AND EQUIPMENT
+    one outline per home: every box and where it sits, addresses, Wi-Fi networks,
+    devices, remote access, known issues, plans.
+    Kept by the hub as documentation in its own source, read through its own
+    runner; no passwords (references to them only). The networks command reads it.
+
   Not here: nightly bookings and guest messages (the short-term-rental channel
   manager is authoritative), rent collection (the rent-payment provider),
   door codes beyond the tenant record.`;
@@ -617,6 +681,8 @@ async function main() {
     orders: () => cmdOrders(flags),
     order: () => cmdOrder(positional, flags),
     receipts: () => cmdReceipts(flags),
+    networks: () => cmdNetworks(positional, flags),
+    network: () => cmdNetworks(positional, flags),
     where: () => console.log(WHERE),
     help: () => console.log(HELP),
   };
