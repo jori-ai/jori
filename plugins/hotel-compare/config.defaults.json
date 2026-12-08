@@ -1,0 +1,13 @@
+{
+  "_doc": "Hotel comparison (plugins/hotel-compare). Copied to agent/local/config/hotel-compare.json the first time the plugin is turned on. sources: sites to read, in order; each has id, name, url, login (true = needs the user's own sign-in). credits: the user's card credits that a hotel booking can earn: id, card, label, source (the source id it must be booked through), prepaid (true = only a pay-now rate earns it), min_nights, programs (the option must carry one of these tags, e.g. fhr), brands (the hotel brand must be one of these), per_stay (cap for one booking), timing (how the issuer decides which period a charge counts in). credits_command: a command (array, run from the install root) printing JSON [{id, left, ends}], what is left of each credit; with none, every credit counts as 0. expiring_days: a credit ending within this many days counts in full. later_value: what a dollar of any other credit counts for when ranking, since it could pay for a later stay. switch_min: the least saving worth changing an existing booking for. preferences_page: the wiki page with the user's lodging preferences.",
+  "preferences_page": "travel_lodging_preferences",
+  "sources": [
+    { "id": "booking", "name": "Booking.com", "url": "https://www.booking.com", "login": false },
+    { "id": "direct", "name": "The hotel's own site", "url": "", "login": false }
+  ],
+  "credits": [],
+  "credits_command": [],
+  "expiring_days": 45,
+  "later_value": 0.7,
+  "switch_min": 40
+}

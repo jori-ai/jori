@@ -24,7 +24,8 @@
       "cruise-watch",
       "festival-watch",
       "places-saved-refresh",
-      "car-rental"
+      "car-rental",
+      "hotel-compare"
     ],
     "intents": [
       "flights",

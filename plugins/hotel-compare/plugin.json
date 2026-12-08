@@ -1,0 +1,22 @@
+{
+  "name": "hotel-compare",
+  "title": "Hotel prices and card credits",
+  "description": "Compares a hotel stay across booking sites and card travel portals, takes off the card credits you still have, and recommends the cheapest sensible way to book. Also checks whether stays already booked are worth switching. Never books or cancels.",
+  "version": "0.1.0",
+  "default": "disabled",
+  "requires": { "plugins": [], "bins": ["bin/wiki"], "commands": [], "env": [] },
+  "config": { "name": "hotel-compare", "schedules": false },
+  "settings": [],
+  "schedules": [],
+  "provides_bins": ["hotel-compare"],
+  "jobs": {
+    "hotel-compare": {
+      "chrome": true,
+      "routing": { "target": "ops", "model": "sonnet", "effort": "medium" },
+      "task": {
+        "phrases": ["compare hotel prices", "hotel price", "hotel prices", "hotel credit", "best way to book the hotel", "rebook the hotel", "find a hotel"],
+        "description": "Run with `jori tasks run hotel-compare --task \"<hotel or city; check-in; check-out; guests; any current booking>\"`. On request: price a hotel stay (or several, or stays already booked) on the booking site, the card travel portals and the hotel's own site, subtract the card credits still available, and reply with a ranked table and one recommendation. Never books, pays or cancels."
+      }
+    }
+  }
+}
