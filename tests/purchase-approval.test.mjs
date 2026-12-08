@@ -16,6 +16,7 @@ import {
   pageMatchesItem, hostMatchesSite, amountRenderings, summarize, PURCHASE_DOMAIN, EXECUTE_GRACE_MS,
   cleanPageTitle, placedMessage, clickOutcome,
 } from "../lib/purchase-approval.mjs";
+import { pickMessages, redactNumbers, bareUrl, captureEvidence, PAGE_MESSAGES_JS } from "../lib/shop-card.mjs";
 import { itemHash, buildApprovalRequest } from "../agent/core/app-approval.mjs";
 
 function makeDevice() {
@@ -267,4 +268,147 @@ test("placed / denied / expired need no reason and borrow none", (t) => {
     assert.equal(saved.reason, undefined, status);
     assert.equal(r.stderr, "", status);
   }
+});
+
+// ── evidence: a failed step keeps what the page showed ─────────────────────
+// A Place Order that is clicked but changes nothing used to leave only "the
+// page did not change" and a closed tab. Covers lib/shop-card.mjs captureEvidence, `purchase-queue attach`, and what `done`
+// borrows from last-error.json.
+
+test("pickMessages: collapses whitespace, drops duplicates, empties and page-sized wrappers", () => {
+  const raw = ["  Your   payment\n could not be processed ", "Your payment could not be processed", "", "x".repeat(900),
+    "Something went wrong. Your payment could not be processed", "Try a different card"];
+  // the wrapper that merely contains a shorter message is dropped, the long block is dropped
+  assert.equal(pickMessages(raw), "Your payment could not be processed | Try a different card");
+  assert.equal(pickMessages(null), "");
+});
+
+test("pickMessages: at most five messages, 400 characters in all", () => {
+  const raw = Array.from({ length: 9 }, (_, i) => `message number ${i} ${"y".repeat(100)}`);
+  const out = pickMessages(raw);
+  assert.equal(out.split(" | ").length <= 5, true);
+  assert.equal(out.length <= 400, true);
+});
+
+test("redactNumbers hides anything shaped like a card number, keeps a last 4", () => {
+  const t = "Card 4111 1111 1111 1111 and 4111-1111-1111-1111 ending 4321, total $335.36, order 20261207";
+  const r = redactNumbers(t);
+  assert.equal(r.includes("4111"), false);
+  assert.match(r, /ending 4321/);
+  assert.match(r, /\$335\.36/);
+});
+
+test("a number-shaped run is hidden in the page's message too, whatever separates the digits", () => {
+  assert.equal(pickMessages(["Card number 4111 1111 1111 1111 was declined"]), "Card number [number hidden] was declined");
+  assert.equal(redactNumbers("4111\u00a01111\u00a01111\u00a01111").includes("4111"), false);
+  assert.equal(redactNumbers("4111.1111.1111.1111").includes("4111"), false);
+});
+
+test("bareUrl drops the query and fragment (a session token can ride there)", () => {
+  assert.equal(bareUrl("https://www.example-store.com/checkout/review?sid=SECRET#x"), "https://www.example-store.com/checkout/review");
+});
+
+test("the in-page reader looks only for where pages put messages, never at words", () => {
+  assert.match(PAGE_MESSAGES_JS, /role=\\"alert\\"/);
+  assert.match(PAGE_MESSAGES_JS, /error/);
+});
+
+// A fake shop-tab session: the page reads work, the picture cannot be taken.
+function fakeSession({ text, messages }) {
+  return { send: async (method, params) => {
+    if (method === "Runtime.evaluate") {
+      const e = params.expression;
+      if (e.includes("document.body.innerText")) return { result: { value: { url: "https://www.example-store.com/checkout?sid=SECRET", title: "Checkout", text } } };
+      if (e.includes("querySelectorAll")) return { result: { value: messages } };
+    }
+    throw new Error(`${method} unavailable`);
+  } };
+}
+
+test("captureEvidence saves the page text (numbers hidden) and the page's own message, and never an unmasked picture", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pe-test-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const ev = await captureEvidence(fakeSession({
+    text: "Review your order\nVisa 4111 1111 1111 1111\nTotal $335.36",
+    messages: ["Your session timed out. Please sign in again."],
+  }), { id: "pur_test 1", why: "the page did not change", dir });
+  assert.equal(ev.message, "Your session timed out. Please sign in again.");
+  assert.equal(ev.url, "https://www.example-store.com/checkout");
+  const savedText = fs.readFileSync(ev.text_path, "utf8");
+  assert.match(savedText, /why: the page did not change/);
+  assert.match(savedText, /Total \$335\.36/);
+  assert.equal(savedText.includes("4111"), false);
+  assert.equal(savedText.includes("SECRET"), false);
+  assert.equal(ev.shot_path, null);               // no covers possible -> no picture at all
+  assert.match(ev.shot_error, /unavailable/);
+  assert.equal(path.basename(ev.text_path), "pur_test_1.txt");
+});
+
+test("captureEvidence never throws, even when the page cannot be read at all", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pe-test-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const ev = await captureEvidence({ send: async () => { throw new Error("socket closed"); } }, { id: "x", dir });
+  assert.equal(ev.text_path, null);
+  assert.equal(ev.message, "");
+});
+
+// ── purchase-queue attach / done (uses BIN and home() above) ──
+const evRun = (dir, ...args) => spawnSync(process.execPath, [BIN, ...args], { env: { ...process.env, JORI_HOME: dir }, encoding: "utf8" });
+const evSaved = (dir, id) => JSON.parse(fs.readFileSync(path.join(dir, "data/purchases/queue.json"), "utf8")).find((x) => x.id === id);
+const evRec = (id, claimed, extra = {}) => ({ id, asked: "x", site: "example-store.com", status: "in_progress", queued_at: claimed, claimed_at: claimed, ...extra });
+
+test("attach puts the page's message on the request in flight at that time, before or after done", (t) => {
+  const dir = home([evRec("pq_old", "2026-12-07T10:00:00Z", { status: "failed", done_at: "2026-12-07T10:05:00Z" }), evRec("pq_now", "2026-12-07T23:38:51Z")]);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  // the executor clicked at 23:44; the agent has not reported yet
+  let r = evRun(dir, "attach", "--since", "2026-12-07T23:43:00Z", "--site", "example-store.com", "--message", "  Session\n expired ", "--evidence", "/e/x.txt", "--shot", "/e/x.jpg");
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(evSaved(dir, "pq_now").page_message, "Session expired");
+  assert.equal(evSaved(dir, "pq_now").evidence, "/e/x.txt");
+  assert.equal(evSaved(dir, "pq_old").page_message, undefined);
+  // the agent then reports "clicked" with its own reason: both end up in it, once
+  evRun(dir, "done", "pq_now", "--status", "clicked", "--reason", "Place Order was clicked and the page did not change.");
+  assert.equal(evSaved(dir, "pq_now").reason, "Place Order was clicked and the page did not change. The page said: “Session expired”.");
+  evRun(dir, "done", "pq_now", "--status", "clicked", "--reason", evSaved(dir, "pq_now").reason);
+  assert.equal(evSaved(dir, "pq_now").reason.split("The page said").length, 2);
+});
+
+test("attach after done adds the page's message to the recorded reason", (t) => {
+  const dir = home([evRec("pq_a", "2026-12-07T23:38:51Z", { status: "clicked", done_at: "2026-12-07T23:45:57Z", reason: "not confirmed" })]);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const r = evRun(dir, "attach", "--since", "2026-12-07T23:43:00Z", "--site", "example-store.com", "--message", "Card declined");
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(evSaved(dir, "pq_a").reason, "not confirmed The page said: “Card declined”.");
+});
+
+test("attach with no request in flight changes nothing", (t) => {
+  const dir = home([evRec("pq_a", "2026-12-07T23:38:51Z", { status: "failed", done_at: "2026-12-07T23:40:00Z" })]);
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const r = evRun(dir, "attach", "--since", "2026-12-07T23:43:00Z", "--message", "x");
+  assert.equal(r.status, 1);
+  assert.equal(evSaved(dir, "pq_a").page_message, undefined);
+});
+
+test("done after a step that died copies the page's message from last-error with the refusal", (t) => {
+  const dir = home([evRec("pq_a", "2026-12-07T23:38:51Z")], { at: "2026-12-07T23:41:00Z", cmd: "request", code: 3, message: "the review page does not show: card ending 4321", page_message: "Your cart has changed", evidence: "/e/s.txt" });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  evRun(dir, "done", "pq_a", "--status", "failed");
+  const s = evSaved(dir, "pq_a");
+  assert.equal(s.reason, "the review page does not show: card ending 4321 The page said: “Your cart has changed”.");
+  assert.equal(s.evidence, "/e/s.txt");
+});
+
+test("a clicked order does not borrow a message left by an earlier step either", (t) => {
+  const dir = home([evRec("pq_a", "2026-12-07T23:38:51Z")], { at: "2026-12-07T23:41:00Z", cmd: "click", code: 3, message: "retry", page_message: "Please wait" });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  evRun(dir, "done", "pq_a", "--status", "clicked", "--reason", "page did not change");
+  assert.equal(evSaved(dir, "pq_a").reason, "page did not change");
+});
+
+test("a placed order never borrows an earlier step's page message", (t) => {
+  const dir = home([evRec("pq_a", "2026-12-07T23:38:51Z")], { at: "2026-12-07T23:41:00Z", cmd: "click", code: 3, message: "retry", page_message: "Please wait" });
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  evRun(dir, "done", "pq_a", "--status", "placed");
+  assert.equal(evSaved(dir, "pq_a").reason, undefined);
+  assert.equal(evSaved(dir, "pq_a").page_message, undefined);
 });

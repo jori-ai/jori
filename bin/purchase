@@ -23,6 +23,11 @@
 //       printed: it reports which fields took. --add then clicks the form's own
 //       "Add Card"/"Continue" button (never Pay / Place Order). --shot writes a
 //       screenshot with the card hidden.
+//   purchase evidence [--why "<text>"]
+//       Run for you after any step above refuses on a live page: saves the page's text
+//       and a card-hidden screenshot under data/purchases/evidence/ and adds the page's
+//       own message to last-error.json (so `purchase-queue done` records it). The
+//       executor does the same when a Place Order click changes nothing.
 //   purchase shot <png|jpg>
 //       Screenshot of the shop tab with every card field and payment frame
 //       covered. Use it instead of `cdp.py shot` once a card has been typed.
@@ -42,7 +47,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import { createRequire } from "node:module";
 import { installRoot } from "../lib/root.cjs";
 
@@ -68,6 +74,7 @@ const flag = (n, d = null) => { const i = argv.indexOf(`--${n}`); return i > -1 
 const out = (o) => console.log(JSON.stringify(o, null, 2));
 // A refusal is also written to data/purchases/last-error.json, so `purchase-queue
 // done` can record why a request ended even when the agent forgot to say.
+const EVIDENCE_CMDS = new Set(["request", "card", "fill", "click", "type"]);
 const die = (msg, code = 1) => {
   console.error(`purchase: ${msg}`);
   if (code !== 64) try { // 64 is a usage slip, not a reason an order stopped
@@ -77,6 +84,14 @@ const die = (msg, code = 1) => {
     const message = String(msg).replace(/(https?:\/\/[^\s?#]+)[?#]\S*/g, "$1").slice(0, 400);
     fs.writeFileSync(f, JSON.stringify({ at: new Date().toISOString(), cmd, code, message }));
   } catch {}
+  // A step that failed on a live page keeps what the page showed (see `evidence`
+  // below). Best effort, bounded, and never from inside itself.
+  if (EVIDENCE_CMDS.has(cmd) && ![64, 4].includes(code) && !process.env.JORI_PURCHASE_NO_EVIDENCE) {
+    try {
+      spawnSync(process.execPath, [fileURLToPath(import.meta.url), "evidence", "--why", `${cmd}: ${String(msg).slice(0, 200)}`],
+        { env: { ...process.env, JORI_PURCHASE_NO_EVIDENCE: "1" }, stdio: "ignore", timeout: 45000 });
+    } catch {}
+  }
   process.exit(code);
 };
 
@@ -299,6 +314,29 @@ async function shotCmd() {
   } finally { s.close(); }
 }
 
+// ── evidence (what the page showed when a step failed) ─────────────────────
+// Run by die() after a refusal on a live page: saves the page's text and a
+// card-hidden screenshot under data/purchases/evidence/, and adds the page's own
+// message to last-error.json so `purchase-queue done` puts it on the request's
+// reason. Never fails loudly; a missing tab is simply no evidence.
+async function evidenceCmd() {
+  const lastErr = path.join(ROOT, "data/purchases/last-error.json");
+  let s;
+  try {
+    s = await B.connect(await B.workingTab());
+    const ev = await C.captureEvidence(s, { id: `step_${new Date().toISOString().replace(/[:.]/g, "-")}`, why: flag("why", "") });
+    try {
+      const le = JSON.parse(fs.readFileSync(lastErr, "utf8"));
+      if (ev.message) le.page_message = ev.message;
+      if (ev.text_path) le.evidence = ev.text_path;
+      if (ev.shot_path) le.evidence_shot = ev.shot_path;
+      fs.writeFileSync(lastErr, JSON.stringify(le));
+    } catch {}
+    out({ message: ev.message, text: ev.text_path, shot: ev.shot_path, shot_error: ev.shot_error });
+  } catch (e) { out({ evidence: null, reason: e.message }); }
+  finally { s?.close(); }
+}
+
 function cardPass(last4, field) {
   try {
     return execFileSync(path.join(ROOT, "bin/card-pass"), [last4, "--field", field],
@@ -450,7 +488,7 @@ async function typeCmd() {
   out({ typed: selector, chars: [...text].length });
 }
 
-const CMDS = { request, status, wait, cancel, fill, card, shot: shotCmd, otp, pair, session, click: clickCmd, type: typeCmd };
+const CMDS = { request, status, wait, cancel, fill, card, shot: shotCmd, evidence: evidenceCmd, otp, pair, session, click: clickCmd, type: typeCmd };
 if (!CMDS[cmd]) {
   const lines = fs.readFileSync(new URL(import.meta.url), "utf8").split("\n").slice(1);
   console.error(lines.slice(0, lines.findIndex((l) => !l.startsWith("//"))).map((l) => l.replace(/^\/\/ ?/, "")).join("\n"));

@@ -122,6 +122,8 @@ Then `~/Dev/jori/bin/purchase wait <purchase id>` (blocks up to ~11 min). The po
 
 Then `purchase-queue done <queue id> --status <final status> [--reason "<why, one sentence>"]` and stop. **A request that ends anywhere but placed/denied/expired always carries a reason** (the refusal's own words, e.g. `the review page does not show: card ending 4321 (…)`); without `--reason` the CLI copies the last refusal `purchase` logged since you claimed the request, and warns when there is none. Don't touch the shop tab after `request` until `wait` returns — the executor needs it on the review page.
 
+When the order does not go through (the click changed nothing, the page no longer matched, an error), the executor keeps the page's text and a card-hidden screenshot under `data/purchases/evidence/<purchase id>.{txt,jpg}` and reads the page's own message (`purchase wait` shows it as `page_message` in the result, with `evidence_text` / `evidence_shot`). `purchase-queue attach` has already added it to the request's reason ("The page said: …"), so your `--reason` can be short; never paste evidence text back into chat beyond that one quoted message. A refusal from `purchase` itself on a live page does the same through `purchase evidence`.
+
 ## Guardrails
 
 - One purchase in flight at a time (`purchase request` and `purchase-queue` both refuse otherwise).
