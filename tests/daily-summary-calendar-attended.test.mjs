@@ -304,6 +304,64 @@ test("an in-person record with no start, at a place the stop is not, is listed a
   try { assert.equal(attendedEvents(d).byStop["s-1"].length, 1); } finally { delete process.env.JORI_RECORD_PLAN_CLOCK_PLACE; }
 });
 
+// A meeting its record (the user's own correction) puts at another door of the stop's own address, with
+// times of its own, is drawn in the stop under that place: the phone cannot tell the doors apart, so it
+// cannot contradict the user. The stop carried the plan's copy of the event as its own calendar event,
+// and that copy used to keep the unplaced record out of the listing as well: drawn nowhere, listed nowhere.
+test("a record held at another door of the stop's address is drawn there under its own place; one at another address is listed, not lost", () => {
+  const nextDoor = (over = {}) => ({ summary: "Probe visit", calendar: { start: iso("09:30"), end: iso("10:30"), location: "12 Palm Way, Apt 1D, Springfield" },
+    happened: { value: "yes" }, where: { mode: "in_person", place: "Unit 1C, 12 Palm Way (next door to home)", stop_id: null, elsewhere: true },
+    start: iso("10:30"), end: iso("12:00"), participants: { names: ["the technician"] }, what: { text: "The technician cut the probes open." }, ...over });
+  const build = (rec) => {
+    const home = stop("s-1", "00:00", "17:00", "Home", { address: "12 Palm Way, Springfield",
+      calendar_event: { summary: "Probe visit", start: iso("10:30"), end: iso("12:00"), location: "12 Palm Way, Apt 1D, Springfield", location_match: true, physical: true, duration_min: 90, event_share: 1 } });
+    return { date: "2026-11-25", tz: TZ, tzs: [TZ], stops: [home], travel_legs: [], unmatched_calendar_events: [],
+      calendar_busy: [], meeting_records: { status: "ok", records: [rec] } };
+  };
+  const heads = (d) => [...render.assemble(render.buildSkeleton(d, {}), { prose: {} }).matchAll(/<h[34][^>]*>([\s\S]*?)<\/h[34]>/g)]
+    .map(m => m[1].replace(/<[^>]*>/g, "").trim());
+  // the same address: a block of its own, at the place the user named, and nothing listed twice
+  const d = build(nextDoor());
+  assert.equal(attendedEvents(d).byStop["s-1"].length, 1);
+  assert.deepEqual(eventsNotMatched(d), []);
+  const h = heads(d);
+  assert.equal(h.length, 3, h.join(" | "));
+  assert.match(h[1], /^10:30am · Probe visit · 1h 30m · at Unit 1C, 12 Palm Way \(next door to home\) · with the technician/);
+  // another address: not drawn, and listed even though the stop carries the event's plan copy
+  const far = build(nextDoor({ where: { mode: "in_person", place: "Corner Pharmacy, 5 Main St", stop_id: null, elsewhere: true } }));
+  assert.equal(attendedEvents(far).byStop["s-1"], undefined);
+  const listed = eventsNotMatched(far);
+  assert.equal(listed.length, 1);
+  assert.match(listed[0]._note, /took place at Corner Pharmacy, 5 Main St/);
+  // no times of its own: the plan's hour is not a moment the user crossed, so it is listed, not drawn
+  const untimed = build(nextDoor({ start: null, end: null }));
+  assert.equal(attendedEvents(untimed).byStop["s-1"], undefined);
+  assert.equal(eventsNotMatched(untimed).length, 1);
+  // a house number alone is not an address: "12 Elm St" shares only "12" with "12 Palm Way"; a street alone
+  // is not one either (another house number); and a street type, a city or a zip another building shares is not a street word
+  for (const place of ["12 Elm St", "400 Palm Way", "12 Oak Way, Springfield", "99 Palm Way (next door to home)"]) {
+    const other = build(nextDoor({ where: { mode: "in_person", place, stop_id: null, elsewhere: true } }));
+    assert.equal(attendedEvents(other).byStop["s-1"], undefined, place);
+  }
+  const avenue = (home, there) => {
+    const h = stop("s-1", "00:00", "17:00", "Home", { address: home });
+    return { date: "2026-11-25", tz: TZ, tzs: [TZ], stops: [h], travel_legs: [], unmatched_calendar_events: [], calendar_busy: [],
+      meeting_records: { status: "ok", records: [nextDoor({ where: { mode: "in_person", place: there, stop_id: null, elsewhere: true } })] } };
+  };
+  // invented fixture addresses
+  const NEAR = "17 Oak Court, Springfield, ST 00000", FAR = "17 Elm Court, Springfield 00000"; // kernel-guard-ok: invented fixture address
+  assert.equal(attendedEvents(avenue(NEAR, FAR)).byStop["s-1"], undefined, "same house number, street type, city and zip; another street");
+  assert.equal(attendedEvents(avenue(NEAR, "Apt 2B, 17 Oak Court")).byStop["s-1"].length, 1);  // kernel-guard-ok: invented fixture address
+  // the stop must hold at least half of the visit: a window mostly outside it is another place's
+  const mostlyAway = build(nextDoor({ start: iso("16:30"), end: iso("19:30") }));
+  assert.equal(attendedEvents(mostlyAway).byStop["s-1"], undefined);
+  // the switches restore the old behaviour
+  process.env.JORI_RECORD_SAME_ADDRESS = "0";
+  try { assert.equal(attendedEvents(d).byStop["s-1"], undefined); } finally { delete process.env.JORI_RECORD_SAME_ADDRESS; }
+  process.env.JORI_RECORD_UNPLACED_LISTED = "0";
+  try { assert.deepEqual(eventsNotMatched(far), []); } finally { delete process.env.JORI_RECORD_UNPLACED_LISTED; }
+});
+
 // 2026-11-28: the stay after a meeting has a prose slot of its own. A stop a meeting
 // split into blocks (Home, Meeting, Home) kept its prose on the first block only, so the
 // stay after the meeting printed as a bare header (the reviewer read it as the same stay
