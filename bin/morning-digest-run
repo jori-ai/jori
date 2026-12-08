@@ -41,7 +41,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { sendHtmlEmail, labelDigest, pointerAndPush, REPO } from "../lib/digest-deliver.mjs";
-import { ymdIn, shift, calendarToday, bucketTasks, overnightRows, render, longDay, agentSenders, newsSections, briefMetro, isTravelling } from "../lib/morning-digest.mjs";
+import { ymdIn, shift, calendarToday, extraCalendars, bucketTasks, overnightRows, render, longDay, agentSenders, newsSections, briefMetro, isTravelling } from "../lib/morning-digest.mjs";
 import { loadStore, eventsInMetroOn, EVENT_METROS } from "../lib/venue-events/store.mjs";
 
 const require = createRequire(import.meta.url);
@@ -100,7 +100,17 @@ function buildPacket() {
   // says otherwise; `label` can be a street address.
   const city = (CFG.metro_names || {})[metro] || metro.split("_").filter(Boolean).map((w) => w[0].toUpperCase() + w.slice(1)).join(" ") || "your area";
 
-  const cal = runJson(GOG, ["calendar", "events", "--account", ACCOUNT, "--from", shift(today, -1), "--to", shift(today, 1), "--max", "250", "--json", "--results-only"]);
+  const calArgs = ["--account", ACCOUNT, "--from", shift(today, -1), "--to", shift(today, 1), "--max", "250", "--json", "--results-only"];
+  const cal = runJson(GOG, ["calendar", "events", ...calArgs]);
+  // The other calendars that hold the user's commitments (the local `calendar` config's
+  // `conflict_calendars`, e.g. the property-work one) are part of their day too. One that
+  // cannot be read is named in the brief; it never takes the primary calendar down with it.
+  const eventsOf = (r) => (Array.isArray(r) ? r : r?.events || r?.items || []);
+  const extraEvents = [], calendarsUnavailable = [];
+  for (const c of extraCalendars(localConfig("calendar", { conflict_calendars: [] }))) {
+    const r = runJson(GOG, ["calendar", "events", c.id, ...calArgs]);
+    if (r == null) { log(`calendar ${c.name} unreadable`); calendarsUnavailable.push(c.name); } else extraEvents.push(...eventsOf(r));
+  }
   const tasks = runJson(GOG, ["tasks", "list", "@default", "--account", ACCOUNT, "--json", "--results-only"]);
   const news = runJson(process.execPath, [BIN("news-headlines"), ...(metro ? ["--city", city] : [])], { timeout: 120000 });
   const weather = run(process.execPath, [BIN("apple-weather"), "--findme"], { timeout: 60000 });
@@ -111,7 +121,8 @@ function buildPacket() {
 
   return {
     today, tz, city, metro,
-    calendar: cal ? calendarToday(Array.isArray(cal) ? cal : cal.events || cal.items || [], tz, today) : null,
+    calendar: cal ? calendarToday([...eventsOf(cal), ...extraEvents], tz, today, { selfEmails: [ACCOUNT, ...(localConfig("calendar", { self_addresses: [] }).self_addresses || [])] }) : null,
+    calendars_unavailable: calendarsUnavailable,
     tasks: tasks ? bucketTasks(Array.isArray(tasks) ? tasks : tasks.items || tasks.tasks || [], today) : null,
     overnight_mail: overnightMail(midnightUtc, tz),
     news: newsIdx,

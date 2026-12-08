@@ -11,7 +11,7 @@
 import { SYNTHETIC } from "./synthetic-instance.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { calendarToday, bucketTasks, render, ymdIn, overnightRows, mailText, senderName, briefMetro } from "../lib/morning-digest.mjs";
+import { calendarToday, extraCalendars, bucketTasks, render, ymdIn, overnightRows, mailText, senderName, briefMetro } from "../lib/morning-digest.mjs";
 import { applyReportFixes } from "../lib/report-fixes.mjs";
 
 test("calendar: instants are converted into the user's tz; a stale-offset event lands on the right day", () => {
@@ -189,4 +189,38 @@ test("render: an overnight line is a marked item that a removal takes out whole"
   const gone = applyReportFixes(html, "Dana Levi — Sent the invite for tonight's call. →", { html: true });
   assert.equal(gone.removed, 1);
   assert.ok(!gone.body.includes("Dana Levi") && gone.body.includes("Sam Park"));
+});
+
+test("calendar: events from several calendars merge, a booking on two of them is listed once, and the owner's own decline counts without a self flag", () => {
+  const rows = [
+    // primary calendar
+    { summary: "Walkthrough — Acme (1D)", start: { dateTime: "2026-12-08T11:30:00-05:00" }, attendees: [{ email: "me@x.com", self: true, responseStatus: "accepted" }] },
+    // the property-work calendar: the same booking, and two that exist only there
+    { summary: "walkthrough — acme (1D) ", start: { dateTime: "2026-12-08T11:30:00-05:00" } },
+    { summary: "Bid walkthrough — Beta", start: { dateTime: "2026-12-08T14:00:00-05:00" } },
+    { summary: "Lock installation", start: { dateTime: "2026-12-08T10:00:00-05:00" },
+      attendees: [{ email: "tech@x.com", responseStatus: "needsAction" }, { email: "Me@X.com", responseStatus: "declined" }] },
+    // same title at another time is a different event
+    { summary: "Walkthrough — Acme (1D)", start: { dateTime: "2026-12-08T16:00:00-05:00" } },
+  ];
+  const got = calendarToday(rows, "America/New_York", "2026-12-08", { selfEmails: ["me@x.com"] });
+  assert.deepEqual(got.map((e) => [e.time, e.title]), [
+    ["11:30 AM", "Walkthrough — Acme (1D)"], ["2:00 PM", "Bid walkthrough — Beta"], ["4:00 PM", "Walkthrough — Acme (1D)"],
+  ]);
+  // without the owner's address the decline is not recognised (the old behaviour for a secondary calendar)
+  assert.ok(calendarToday(rows, "America/New_York", "2026-12-08").some((e) => e.title === "Lock installation"));
+});
+
+test("calendar: extraCalendars reads ids or {id,name}, skips primary and repeats, and tolerates a missing config", () => {
+  assert.deepEqual(extraCalendars({ conflict_calendars: [{ id: "a@g", name: "Work" }, "b@g", "primary", { id: "a@g" }, "", null] }),
+    [{ id: "a@g", name: "Work" }, { id: "b@g", name: "b@g" }]);
+  assert.deepEqual(extraCalendars(undefined), []);
+  assert.deepEqual(extraCalendars({ conflict_calendars: "nope" }), []);
+});
+
+test("render: a calendar that could not be read is named under CALENDAR; none unreadable adds nothing", () => {
+  const base = { today: "2026-12-08", calendar: [{ time: "9:00 AM", title: "Standup" }], tasks: null, overnight_mail: null, news: {}, events: [], city: "X", events_tracked: false };
+  const html = render({ ...base, calendars_unavailable: ["Real Estate Work"] }, { news: {}, events: [], overnight: { items: [], rest: "" } });
+  assert.match(html, /Could not read the Real Estate Work calendar this morning/);
+  assert.doesNotMatch(render({ ...base, calendars_unavailable: [] }, { news: {}, events: [], overnight: { items: [], rest: "" } }), /Could not read the/);
 });
