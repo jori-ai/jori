@@ -2317,6 +2317,81 @@ _pc_ppid() {
   echo "$p"
 }
 
+# Diagnostics for the duplicate probe: who ARE the copies and who launched them.
+# Read-only, and every helper fails OPEN — an unreadable ps leaves the probe's
+# decisions, log lines and page exactly as they were without these helpers.
+# Machine-generated structure, not language — no model needed (Rule #0b).
+#
+# _pc_clean <max> — stdin to stdout as one printable-ASCII line: control and
+# non-ASCII bytes become spaces, runs of spaces collapse, the ends are trimmed,
+# and the result is cut to <max> characters.
+_pc_clean() {
+  local s
+  s=$(LC_ALL=C tr -c '[:print:]' ' ' | LC_ALL=C tr -s ' ')
+  s=${s# }
+  s=${s% }
+  printf '%s' "${s:0:$1}"
+}
+
+# _pc_cmd <pid> <max> — the sanitized command line of <pid>. Prints nothing and
+# returns 1 when ps can't read it.
+_pc_cmd() {
+  local c
+  c=$(ps -o command= -p "$1" 2>/dev/null | _pc_clean "$2")
+  [ -n "$c" ] || return 1
+  printf '%s' "$c"
+}
+
+# _pc_probe <pid> <max> — sets _PCP_PPID, _PCP_ETIME, _PCP_CMD and _PCP_PARENT
+# (the parent's command line) for <pid>. Returns 1 when ANY of them is
+# unreadable, so a caller reports a copy fully or not at all.
+_pc_probe() {
+  _PCP_PPID=""; _PCP_ETIME=""; _PCP_CMD=""; _PCP_PARENT=""
+  _PCP_PPID=$(_pc_ppid "$1") || return 1
+  _PCP_ETIME=$(ps -o etime= -p "$1" 2>/dev/null | _pc_clean 16)
+  [ -n "$_PCP_ETIME" ] || return 1
+  _PCP_CMD=$(_pc_cmd "$1" "$2") || return 1
+  _PCP_PARENT=$(_pc_cmd "$_PCP_PPID" "$2") || return 1
+}
+
+# _pc_page_table <base-len> <pid>... — a compact per-copy table for the page,
+# at most 4 copies, command lines trimmed to 60 characters and then shrunk until
+# the whole page (the <base-len> characters it is appended to, plus the table)
+# fits ~700. Prints nothing when no copy could be read in full.
+_pc_page_table() {
+  local base=$1 pid shown=0 total=0 w i row out="" more=""
+  local -a pids ppids ups cmds parents
+  shift
+  for pid in "$@"; do
+    total=$((total + 1))
+    [ "$shown" -lt 4 ] || continue
+    _pc_probe "$pid" 120 || continue
+    pids[$shown]=$pid
+    ppids[$shown]=$_PCP_PPID
+    ups[$shown]=$_PCP_ETIME
+    cmds[$shown]=$_PCP_CMD
+    parents[$shown]=$_PCP_PARENT
+    shown=$((shown + 1))
+  done
+  [ "$shown" -gt 0 ] || return 0
+  [ "$total" -gt 4 ] && more=" (+$((total - 4)) more, see the watchdog log)"
+  for w in 60 40 24 0; do
+    out=""
+    i=0
+    while [ "$i" -lt "$shown" ]; do
+      row="pid ${pids[$i]} ppid ${ppids[$i]} up ${ups[$i]}"
+      if [ "$w" -gt 0 ]; then
+        row="$row cmd \"${cmds[$i]:0:$w}\" parent \"${parents[$i]:0:$w}\""
+      fi
+      out="$out${out:+; }$row"
+      i=$((i + 1))
+    done
+    out="$out$more"
+    [ $((base + 9 + ${#out})) -le 700 ] && break
+  done
+  printf '%s' "$out"
+}
+
 PC_PIDS=$(pgrep -f "phone-channel/index.mjs" 2>/dev/null)
 PC_COUNT=$(printf '%s' "$PC_PIDS" | grep -c . 2>/dev/null)
 # Orphans this watchdog already sent SIGTERM on an earlier tick, one "pid <n>"
@@ -2328,6 +2403,16 @@ if [ "${PC_COUNT:-0}" -gt 1 ]; then
   ATTEMPT=$(incident_seen "phone-channel-duplicate")
   log "$PC_COUNT phone-channel processes running (expected 1, attempt $ATTEMPT)"
   ISSUES="$ISSUES phone-channel(duplicate=$PC_COUNT)"
+
+  # One log line per copy, on every tick with a duplicate (the first included,
+  # while the extra copy is still young), so a stray that exits on its own
+  # still leaves a record of who launched it. Diagnostics only: a copy ps can't
+  # read in full is skipped and nothing below depends on this loop.
+  for _pcd_pid in $PC_PIDS; do
+    if _pc_probe "$_pcd_pid" 120; then
+      log "phone-channel copy pid=$_pcd_pid ppid=$_PCP_PPID etime=$_PCP_ETIME cmd=\"$_PCP_CMD\" parent=\"$_PCP_PARENT\""
+    fi
+  done
 
   # ORPHANS are reaped, not paged about.
   # When the turn watchdog SIGKILLs a hung chat `claude -p`, its phone-channel
@@ -2431,7 +2516,13 @@ if [ "${PC_COUNT:-0}" -gt 1 ]; then
   elif [ -n "$PC_MIN_AGE_S" ] && [ "$PC_MIN_AGE_S" -lt "$PC_HANDOVER_GRACE_S" ]; then
     log "phone-channel duplicate: youngest process is ${PC_MIN_AGE_S}s old (grace ${PC_HANDOVER_GRACE_S}s) — chat-supervisor session handover, not paging"
   elif [ "$ATTEMPT" -ge 2 ] && incident_should_alert "phone-channel-duplicate" 3600 3 21600; then
-    notify "⚠️ $PC_COUNT phone-channel processes running (expected 1) for $ATTEMPT consecutive ticks, and the youngest has been up ${PC_MIN_AGE_S:-unknown}s — too long to be a session handover. Likely a rogue duplicate double-processing the channel + Supabase. Kill the non-supervisor one (check for a stray launch / a Claude Desktop MCP entry)."
+    _pcm_msg="⚠️ $PC_COUNT phone-channel processes running (expected 1) for $ATTEMPT consecutive ticks, and the youngest has been up ${PC_MIN_AGE_S:-unknown}s — too long to be a session handover. Likely a rogue duplicate double-processing the channel + Supabase. Kill the non-supervisor one (check for a stray launch / a Claude Desktop MCP entry)."
+    # Name the copies (pid, ppid, age, command, parent command) when ps can
+    # read them; when it can't, the page is the text above, unchanged.
+    # shellcheck disable=SC2086
+    _pcm_tbl=$(_pc_page_table "${#_pcm_msg}" $PC_PIDS)
+    [ -n "$_pcm_tbl" ] && _pcm_msg="$_pcm_msg Copies: $_pcm_tbl"
+    notify "$_pcm_msg"
   fi
 else
   rm -f "$PC_ORPHAN_FILE" 2>/dev/null
