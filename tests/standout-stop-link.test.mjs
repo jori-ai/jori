@@ -142,3 +142,15 @@ test("the charge's statement line goes with its merchant name, without digits", 
   await L.linkStandoutsToStops({ standouts: [{ transaction_id: "t1", merchant: "Sweet", payment_channel: "in store", stop_id: null }] }, shopStops, { cacheFile: file, ask });
   assert.equal(asked.length, 2, "without the line it is a different question");
 });
+
+// A photo someone sent the user (the stop's photo entry says self_captured:false) carries the
+// sender's venue reading, so the businesses beside it say nothing about the stop.
+test("a received photo's businesses are not offered beside a stop", () => {
+  const photoStops = [{ id: "s-l", start: "12:00", end: "13:00", place: { name: "Lulu" },
+    photos: [{ uuid: "mine" }, { uuid: "sent", self_captured: false }] }];
+  const rows = [
+    { uuid: "mine", device_venue: { pois: [{ name: "Corner Deli", distance_m: 9 }] } },
+    { uuid: "sent", device_venue: { pois: [{ name: "Other Bakery", distance_m: 5 }] } },
+  ];
+  assert.deepEqual(L.placesBesidePhotos(photoStops, rows), { "s-l": ["Corner Deli"] });
+});

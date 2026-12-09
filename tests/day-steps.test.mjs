@@ -1259,3 +1259,21 @@ test("a daily sum under the walks printed beneath it is lifted to them, however 
   assert.ok(st.total >= inWalks);
   assert.equal(st.daily_total_stale, 2600);
 });
+
+// A photo someone sent the user (self_captured:false) is shown with a stop but is not evidence
+// of where the user was, so it holds no edge in place and does not keep a drop-off from being
+// read as the walk it is.
+test("a received photo does not hold a stop's edge, and does not keep a drop-off stop from being the walk", () => {
+  const rx = (ms) => ({ uuid: `r${ms}`, ts: iso(ms), self_captured: false });
+  const mine = (ms) => ({ uuid: `m${ms}`, ts: iso(ms), self_captured: true });
+  const hopWith = (photo) => { const d = hopDay(); d.stops[1].photos = [photo]; annotateDaySteps(d, hopSteps(), null, { startMs: at(0), endMs: at(24) }); return d; };
+  assert.equal(hopWith(mine(at(7, 58))).stops[1].start_ts_ms, at(7, 52), "his own photo keeps the start");
+  assert.equal(hopWith(rx(at(7, 58))).stops[1].start_ts_ms, at(8, 4), "a received photo at the same minute does not");
+  const off = { startMs: at(0), endMs: at(24) };
+  const own = dropOffDay({ photos: [mine(at(21, 35))] });
+  annotateDaySteps(own, dropOffSteps(), null, off);
+  assert.ok(!own.stops.find(s => s.id === "drop").is_movement, "his own photo there keeps it a stop");
+  const recv = dropOffDay({ photos: [rx(at(21, 35))] });
+  annotateDaySteps(recv, dropOffSteps(), null, off);
+  assert.equal(recv.stops.find(s => s.id === "drop").is_movement, true, "a received photo does not");
+});
