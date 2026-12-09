@@ -8,7 +8,7 @@ When the user asks Jori in chat to build new functionality or change how Jori be
 
 **Why it exists.** Builds requested through Jori in chat must run on the strongest model tier the change needs. They didn't: the chat agent wrote the code itself on its own model, or POSTed it to the ops supervisor (also Sonnet). Now every chat-requested build runs here, as an ephemeral `claude -p --model $JORI_MODEL_OPUS --effort xhigh` (`claude-opus-5-5`, pinned in `agent/config/models.env`), the same runtime as the rest of the improvement family.
 
-**Runtime.** launchd agent `ai.claude.chat-build` watches `data/build-queue/pending/` (`QueueDirectories`). Its trigger is `agent/scripts/trigger-chat-build.sh`, which takes the oldest request, runs this playbook through `lib/run-ephemeral-opus.sh` with a **120-minute cap**, and posts your report (Step 6) to the chat channel. Builds run one at a time. The request text arrives in the opening message between `----- REQUEST <id> -----` markers.
+**Runtime.** launchd agent `ai.claude.chat-build` watches `data/build-queue/pending/` (`QueueDirectories`). Its trigger is `agent/scripts/trigger-chat-build.sh`, which takes the oldest request, runs this playbook through `lib/run-ephemeral-opus.sh` with a **120-minute cap**, and posts your report (Step 6) to the chat channel. Before the claim it reads the request's size and asks the allowance governor to price the run for the model that size uses (Opus unless small, then Sonnet). Builds run one at a time. The request text arrives in the opening message between `----- REQUEST <id> -----` markers.
 
 ## Critical rules
 

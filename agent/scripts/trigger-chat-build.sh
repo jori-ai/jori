@@ -64,6 +64,15 @@ REQ="$(ls -1 "$Q/held"/*.json 2>/dev/null | sort | head -n1)"
 [ -n "$REQ" ] || exit 0
 ID="$(basename "$REQ" .json)"
 
+# Size, the chat agent's judgment when it queued the request (bin/build-request
+# --size): a small, contained change builds on Sonnet at high effort, anything
+# else on Opus at xhigh (the runner's default). A request with no size is large.
+# Read before the gate: the governor prices a build from the runs on the model
+# this one will use (a large Opus build costs ~6x a small Sonnet one).
+SIZE="$(node -e 'try{process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).size||"large"))}catch{process.stdout.write("large")}' "$REQ" 2>/dev/null)"
+TIER=opus
+[ "$SIZE" = "small" ] && TIER=sonnet
+
 # The allowance governor (bin/allowance-brake via lib/allowance-gate.sh),
 # decided HERE, before the claim: a build is important, so while the week is on
 # pace to run out the user is asked on a decision card (run now, run cheaper,
@@ -71,16 +80,12 @@ ID="$(basename "$REQ" .json)"
 # moves there too: launchd relaunches this agent while pending/ is non-empty,
 # and each relaunch would only hold again.
 source "$SCRIPTS/lib/allowance-gate.sh"
-allowance_gate chat-build "$ID"
+allowance_gate chat-build "$ID" "$TIER"
 if [ "$BRAKE_RC" -eq 3 ]; then
   for f in "$Q/pending"/*.json; do [ -e "$f" ] && mv "$f" "$Q/held/"; done
   log "$ID: held by the allowance governor: $BRAKE_REASON"
   exit 0
 fi
-# Size, the chat agent's judgment when it queued the request (bin/build-request
-# --size): a small, contained change builds on Sonnet at high effort, anything
-# else on Opus at xhigh (the runner's default). A request with no size is large.
-SIZE="$(node -e 'try{process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).size||"large"))}catch{process.stdout.write("large")}' "$REQ" 2>/dev/null)"
 RUN_ARGS=()
 THINK="ultrathink."
 if [ "$SIZE" = "small" ]; then
