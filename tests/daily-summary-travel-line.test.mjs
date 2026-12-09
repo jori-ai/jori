@@ -350,4 +350,35 @@ test("with no step readings the route's distance stands, and the switch restores
   finally { delete process.env.JORI_WALK_STEPS_CEILING; }
 });
 
+// The phone left behind while the user walked: a gap with no leg and no route has only the steps to say
+// how far, so the line says what they measured (times the day's stride, "about") and the header counts it.
+const strideLeg = { type: "leg", id: "l-away", mode: "walking", start_ms: W0 - 5 * 3600000, end_ms: W0 - 4 * 3600000, routed_m: 800, straight_m: 700, walked_m: 770,
+  geometry: "map_matched", holes: [], hole_m: 0, fixes: 40, streets: ["Elsewhere Street"], steps: 1100 };
+const gapDay = (perMin, spine = [strideLeg]) => ({ date: "2026-12-01", tz: "America/Toronto", stops: [from, to], steps: stepsOf(perMin), path: { spine, stats: {} } });
+
+test("a gap no leg or route covers, with a walk's steps in it, says what the steps measured, and the header counts it", () => {
+  const d = gapDay([120, 120, 120, 120, 120, 120, 120]);     // 684 steps in the gap's 5.7 minutes
+  const line = text(movementHtml(d, from, to));
+  assert.match(line, /Walked about 0\.3 miles, about 6 min, 684 steps\./);
+  assert.doesNotMatch(line, /between stops/);
+  const info = {};
+  const m = printedWalkMeters(d, [from, to], info);
+  assert.ok(m > 450 && m < 520, `header metres ${m}`);
+  assert.equal(Math.round(info.estimated_m), Math.round(m), "the total is partly an estimate, so the header says about");
+});
+
+test("a gap with few steps, or a day with no stride to measure them by, keeps the plain line", () => {
+  assert.match(text(movementHtml(gapDay([4, 4, 4, 4, 4, 4, 4]), from, to)), /6 min between stops\./);   // under a walk's pace
+  assert.match(text(movementHtml(gapDay([120, 120, 120, 120, 120, 120, 120], []), from, to)), /6 min between stops\./);   // no stride
+  assert.equal(printedWalkMeters(gapDay([4, 4, 4, 4, 4, 4, 4]), [from, to]), 0);
+});
+
+test("JORI_WALK_GAP_STEPS=0 restores the plain line", () => {
+  process.env.JORI_WALK_GAP_STEPS = "0";
+  try {
+    assert.match(text(movementHtml(gapDay([120, 120, 120, 120, 120, 120, 120]), from, to)), /6 min between stops\./);
+    assert.equal(printedWalkMeters(gapDay([120, 120, 120, 120, 120, 120, 120]), [from, to]), 0);
+  } finally { delete process.env.JORI_WALK_GAP_STEPS; }
+});
+
 }

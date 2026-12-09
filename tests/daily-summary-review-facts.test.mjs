@@ -341,7 +341,10 @@ test("the fact sheet lists the step counter's walks inside a stop as the support
   const pack = (steps) => R.factPack({ date: "2026-03-02", manifest: { stops: [{ id: "home", title: "Home", companions: [] }] }, day: { ...day, steps }, statements: {}, corrections: [] });
   const text = pack(day.steps);
   assert.match(text, /STEP-COUNTER WALKS INSIDE A STOP \(code[^\n]*not GPS[^\n]*\): 8:58pm to 9:08pm, 10 min, 500 steps\./, text);
-  assert.doesNotMatch(text, /6:57pm|7:20pm|1344/, "a walk between stops is a leg's business, not listed here");
+  const inside = text.split("\n").find((l) => l.startsWith("STEP-COUNTER WALKS INSIDE A STOP"));
+  assert.doesNotMatch(inside, /6:57pm|7:20pm|1344/, "a walk between stops is not listed on the inside-a-stop line");
+  // ...it has its own line, the support for the "Walked about N miles" line the report prints for a gap no route covers
+  assert.match(text, /STEP-COUNTER WALKS BETWEEN STOPS \(code[^\n]*not GPS[^\n]*\): 6:57pm to 7:20pm, 23 min, 1344 steps\./, text);
   assert.doesNotMatch(pack({ total: 900, walks: [] }), /STEP-COUNTER WALKS/);
   process.env.JORI_REVIEW_STEP_WALKS = "0";
   try { assert.doesNotMatch(pack(day.steps), /STEP-COUNTER WALKS/); } finally { delete process.env.JORI_REVIEW_STEP_WALKS; }
