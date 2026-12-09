@@ -305,6 +305,13 @@ async function main() {
     fs.writeFileSync(STATE, JSON.stringify({ last_scan_at: nowIso, processed_message_ids: merged, mailboxes: boxState }, null, 2) + "\n");
 
     spawnSync(process.execPath, [BIN("travel"), "sync"], { stdio: "ignore", timeout: 180000 });
+    // Step 6.6 — the trip app's Reservations tab (bin/reservations-push; off
+    // unless agent/local/config/reservations-push.json enables it). Fail-soft:
+    // its one log line goes to our log, a failure or timeout changes nothing here.
+    // RESERVATIONS_PUSH_DRY_RUN=1 (inherited) keeps it a dry run.
+    const rp = spawnSync(process.execPath, [BIN("reservations-push")], { encoding: "utf8", timeout: 60000 });
+    if (rp.error || rp.status !== 0) log(`reservations-push failed (${rp.error?.code || `exit ${rp.status}`}) — continuing`);
+    for (const line of String(rp.stderr || "").trim().split("\n").filter(Boolean)) log(`  ${line.replace(/^\S+ \[reservations-push\] /, "reservations: ")}`); // lang-regex-ok: our own log prefix
 
     const report = scanReport(entries, touched, retimed, zones);
     if (report) {
