@@ -36,7 +36,7 @@ const LLG = (e, n) => { const p = fakeAt(e, n); return { lat: p.lat, lng: p.lon 
 const require = createRequire(import.meta.url);
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const { _internal } = require(path.join(HERE, "..", "lib", "resolve-day.js"));
-const { reclaimMisplacedPhotos, RECLAIM_WINDOW_BUFFER_MS, RECLAIM_RADIUS_M } = _internal;
+const { reclaimMisplacedPhotos, RECLAIM_WINDOW_BUFFER_MS, RECLAIM_RADIUS_M, placeReceivedPhotos, RECEIVED_PHOTO_AT_STOP_M } = _internal;
 
 const MIN = 60_000;
 
@@ -188,4 +188,56 @@ test("a photo on no stop goes to the late stop it fits; a received one, or one o
   assert.deepEqual(reclaimed, [{ uuid: "816CD686", from: null, to: "s-20261016-c4" }]);
   assert.deepEqual(august.photos, [{ uuid: "816CD686", ts: "2026-10-16T15:04:37Z", filename: "IMG_7728.HEIC" }]);
   assert.equal(flat.photos.length, 1);
+});
+
+// A photo someone sent the user carries the sender's GPS, so no pass treats it as
+// evidence of where the user was. It may still be SHOWN with a stop the day already
+// has, when its time falls in the stop's window (the usual edge buffer) AND its own
+// location is at that stop's place. It is stored with self_captured:false so naming
+// and timing passes skip it, and it never creates, moves or resizes a stop.
+test("a received photo is shown with the stop it fits in time and place; one far from it, outside its window, or already placed is not", () => {
+  const stop = (id, from, to, e, n, name) => ({ id, start_ts_ms: Date.parse(from), end_ts_ms: Date.parse(to), ...LL(e, n),
+                                              place: { name, source: "user_confirmed" }, photos: [] });
+  const park = stop("s-park", "2026-12-09T00:39:00Z", "2026-12-09T00:50:00Z", 0, 0, "The Park");
+  const pizza = stop("s-pizza", "2026-12-09T01:01:00Z", "2026-12-09T01:12:00Z", 900, 0, "The Pizzeria");
+  const walk = { ...stop("s-walk", "2026-12-09T00:50:00Z", "2026-12-09T01:01:00Z", 0, 0, "A walk"), is_movement: true };
+  const before = JSON.stringify([park, pizza].map(s => [s.start_ts_ms, s.end_ts_ms, s.lat, s.lon]));
+  const R = (uuid, at, e, n, extra = {}) => ({ uuid, taken_at: at, ...LLR(e, n), self_captured: false, ...extra });
+  const rows = [
+    R("NEAR", "2026-12-09T00:44:00Z", 20, 20, { original_filename: "IMG_1.heic" }),   // 28 m from the park, mid-window
+    R("EDGE", "2026-12-09T01:12:09Z", 905, 3),                                         // seconds past the pizzeria's end, at the place
+    R("FAR", "2026-12-09T00:45:00Z", RECEIVED_PHOTO_AT_STOP_M * 2, 0),                // in the window, a street away: the sender's place
+    R("LATE", "2026-12-09T05:00:00Z", 5, 5),                                           // at the place, hours after the window
+    R("HELD", "2026-12-09T00:45:00Z", 5, 5),                                           // already on a stop
+    { uuid: "OWN", taken_at: "2026-12-09T00:45:00Z", ...LLR(5, 5), self_captured: true }, // his own photo: not this pass's
+    { uuid: "NOGPS", taken_at: "2026-12-09T00:45:00Z", self_captured: false },
+  ];
+  const holder = { ...stop("s-other", "2026-12-09T09:00:00Z", "2026-12-09T10:00:00Z", 5000, 5000, "Elsewhere"), photos: [{ uuid: "HELD", ts: "2026-12-09T00:45:00Z" }] };
+  const placed = placeReceivedPhotos([park, walk, pizza, holder], rows);
+  assert.deepEqual(placed.map(p => [p.uuid, p.to]), [["NEAR", "s-park"], ["EDGE", "s-pizza"]]);
+  assert.deepEqual(park.photos, [{ uuid: "NEAR", ts: "2026-12-09T00:44:00Z", filename: "IMG_1.heic", self_captured: false }]);
+  assert.deepEqual(pizza.photos.map(p => [p.uuid, p.self_captured]), [["EDGE", false]]);
+  assert.equal(walk.photos.length, 0, "a movement window takes no photo");
+  assert.deepEqual(holder.photos.map(p => p.uuid), ["HELD"]);
+  assert.equal(JSON.stringify([park, pizza].map(s => [s.start_ts_ms, s.end_ts_ms, s.lat, s.lon])), before, "no stop moves or resizes");
+});
+
+test("a received photo goes on one stop only: of two whose windows hold it, the one whose place is nearer; and the pass can be switched off", () => {
+  const mk = (id, from, to, e) => ({ id, start_ts_ms: Date.parse(from), end_ts_ms: Date.parse(to), ...LL(e, 0), photos: [] });
+  const a = mk("a", "2026-12-09T00:00:00Z", "2026-12-09T01:00:00Z", 0);
+  const b = mk("b", "2026-12-09T00:30:00Z", "2026-12-09T02:00:00Z", 8);
+  const row = { uuid: "X", taken_at: "2026-12-09T00:45:00Z", ...LLR(3, 0), self_captured: false };
+  const placed = placeReceivedPhotos([a, b], [row]);
+  assert.deepEqual(placed.map(p => [p.uuid, p.to]), [["X", "a"]]);
+  assert.equal(a.photos.length, 1);
+  assert.equal(b.photos.length, 0);
+
+  const c = mk("c", "2026-12-09T00:00:00Z", "2026-12-09T01:00:00Z", 0);
+  process.env.JORI_RECEIVED_PHOTO_RIDE = "0";
+  try {
+    assert.deepEqual(placeReceivedPhotos([c], [row]), []);
+  } finally {
+    delete process.env.JORI_RECEIVED_PHOTO_RIDE;
+  }
+  assert.equal(c.photos.length, 0);
 });
