@@ -101,3 +101,72 @@ test("jori-allowance-coverage prices each transcript request at its own date and
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+// jori-allowance-coverage reads a transcript a chunk at a time. A whole-file
+// utf8 read throws ERR_STRING_TOO_LONG past ~512 MB, and the tool used to drop
+// such a session from the account total without a word (a 1.2 GB interactive
+// session, 2026-12). Synthetic transcripts under a throwaway HOME.
+const covLine = (o) => JSON.stringify(o) + "\n";
+const covUsage = (id, i, o, cw, cr) => covLine({
+  type: "assistant", cwd: "/Users/someone/Dev/trip", timestamp: "2026-12-09T10:00:00.000Z",
+  message: { id, model: "claude-opus-5-5", usage: { input_tokens: i, output_tokens: o, cache_creation_input_tokens: cw, cache_read_input_tokens: cr } },
+});
+function covFixture() {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "cov-test-"));
+  const dir = path.join(home, ".claude/projects/-Users-someone-Dev-trip");
+  fs.mkdirSync(dir, { recursive: true });
+  // a long text line first, so one line is far longer than the small test chunk
+  const body = covLine({ type: "user", cwd: "/Users/someone/Dev/trip", timestamp: "2026-12-09T09:59:00.000Z", message: { role: "user", content: "x".repeat(5000) } })
+    + covUsage("m1", 10, 100, 2000, 300000)
+    + covUsage("m1", 10, 100, 2000, 300000)      // same message id again: counted once
+    + covUsage("m2", 10, 200, 1000, 500000);
+  fs.writeFileSync(path.join(dir, "abcdef12-0000-0000-0000-000000000000.jsonl"), body);
+  return { home, dir };
+}
+function covRun(home, env = {}) {
+  const out = execFileSync("node", [path.join(ROOT, "bin/jori-allowance-coverage"), "--since", "2026-12-01T00:00:00Z", "--json"], {
+    encoding: "utf8", env: { ...process.env, HOME: home, ...env },
+  });
+  return JSON.parse(out);
+}
+
+test("jori-allowance-coverage reads a transcript the same whatever the chunk size, lines longer than a chunk included", () => {
+  const { home } = covFixture();
+  try {
+    const whole = covRun(home);
+    const tiny = covRun(home, { JORI_COVERAGE_CHUNK_BYTES: "7" });
+    assert.equal(whole.account_tokens, tiny.account_tokens);
+    // m1 once (10 + 100 + 2000 + 300000 = 302110) + m2 (10 + 200 + 1000 + 500000)
+    assert.equal(whole.account_tokens, 302110 + 501210);
+    assert.equal(whole.unreadable_transcripts, 0);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("jori-allowance-coverage lists the user's own sessions with their largest context, and no message text", () => {
+  const { home } = covFixture();
+  try {
+    const out = covRun(home);
+    assert.equal(out.interactive_top.length, 1);
+    const s = out.interactive_top[0];
+    assert.equal(s.session, "abcdef12");
+    assert.equal(s.cwd, "/Users/someone/Dev/trip");
+    assert.equal(s.max_context_tokens, 10 + 1000 + 500000);
+    assert.ok(!JSON.stringify(out).includes("xxxxx"), "no transcript text in the output");
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("jori-allowance-coverage counts a transcript it cannot read instead of dropping it silently", () => {
+  const { home, dir } = covFixture();
+  try {
+    fs.mkdirSync(path.join(dir, "broken.jsonl"));   // opens, then fails to read
+    const out = covRun(home);
+    assert.equal(out.unreadable_transcripts, 1);
+    assert.equal(out.interactive_top.length, 1);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

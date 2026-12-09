@@ -158,10 +158,34 @@ function labelWorkload(head) {
 }
 
 const byBucket = new Map();   // label -> {usd, tokens, sessions:Set}
+const interactiveSessions = []; // the user's own sessions: which ones, so the bucket is not one opaque number
 function add(label, usd, tokens, sessionFile) {
   let b = byBucket.get(label);
   if (!b) { b = { usd: 0, tokens: 0, sessions: new Set() }; byBucket.set(label, b); }
   b.usd += usd; b.tokens += tokens; b.sessions.add(sessionFile);
+}
+
+// A transcript is read a chunk at a time. Reading the whole file as one string
+// throws ERR_STRING_TOO_LONG past ~512 MB, and the old whole-file read turned
+// that into "no usage" without a trace: a single long interactive session
+// (1.2 GB) was missing from the account total. CHUNK is overridable only so a
+// test can make lines straddle a chunk boundary.
+const CHUNK = Math.max(1, Number(process.env.JORI_COVERAGE_CHUNK_BYTES) || 8 * 1024 * 1024);
+function forEachLine(p, fn) {
+  const fd = fs.openSync(p, 'r');
+  try {
+    const buf = Buffer.allocUnsafe(CHUNK);
+    let carry = Buffer.alloc(0);
+    for (;;) {
+      const n = fs.readSync(fd, buf, 0, buf.length, null);
+      if (n === 0) break;
+      const chunk = carry.length ? Buffer.concat([carry, buf.subarray(0, n)]) : Buffer.from(buf.subarray(0, n));
+      let start = 0, nl;
+      while ((nl = chunk.indexOf(10, start)) !== -1) { fn(chunk.toString('utf8', start, nl)); start = nl + 1; }
+      carry = chunk.subarray(start);
+    }
+    if (carry.length) fn(carry.toString('utf8'));
+  } finally { fs.closeSync(fd); }
 }
 
 // One transcript's usage inside the window. A reply with several content
@@ -170,36 +194,40 @@ function add(label, usd, tokens, sessionFile) {
 // 2026-10-10 cost-review fork as 41 Mtok / $15.59; its 78 replies were
 // 19.1 Mtok / $7.06, which matches its ledger row (20.8 Mtok). The overcount
 // varies by workload (1x to ~3x) and had doubled account_tokens.
+let unreadableTranscripts = 0;
 function scanTranscript(p) {
-  let content = '';
-  try { content = fs.readFileSync(p, 'utf8'); } catch { return null; }
-  let head = null, usd = 0, tokens = 0, any = false;
+  let head = null, usd = 0, tokens = 0, any = false, maxCtx = 0, cwd = null, last = null;
   const seen = new Set();
-  for (const line of content.split('\n')) {
-    if (!line) continue;
-    let d; try { d = JSON.parse(line); } catch { continue; }
-    const msg = d.message || {};
-    if (head === null && d.type === 'user') {
-      const c = msg.content;
-      if (typeof c === 'string') head = c.slice(0, 300);
-      else if (Array.isArray(c)) {
-        const t = c.find((x) => x && x.type === 'text');
-        if (t) head = String(t.text).slice(0, 300);
+  try {
+    forEachLine(p, (line) => {
+      if (!line) return;
+      let d; try { d = JSON.parse(line); } catch { return; }
+      if (!cwd && d.cwd) cwd = d.cwd;
+      const msg = d.message || {};
+      if (head === null && d.type === 'user') {
+        const c = msg.content;
+        if (typeof c === 'string') head = c.slice(0, 300);
+        else if (Array.isArray(c)) {
+          const t = c.find((x) => x && x.type === 'text');
+          if (t) head = String(t.text).slice(0, 300);
+        }
       }
-    }
-    const u = msg.usage;
-    if (!u || !msg.model || !d.timestamp) continue;
-    if (new Date(d.timestamp) < SINCE) continue;
-    if (!RATES[msg.model]) continue;
-    if (msg.id) { if (seen.has(msg.id)) continue; seen.add(msg.id); }
-    const i = u.input_tokens || 0, o = u.output_tokens || 0;
-    const cr = u.cache_read_input_tokens || 0, cw = u.cache_creation_input_tokens || 0;
-    const r = rateFor(msg.model, d.timestamp, i + cr + cw);
-    usd += (i * r[0] + o * r[1] + cw * r[2] + cr * r[3]) / 1e6;
-    tokens += i + o + cr + cw;
-    any = true;
-  }
-  return { head, usd, tokens, any };
+      const u = msg.usage;
+      if (!u || !msg.model || !d.timestamp) return;
+      if (new Date(d.timestamp) < SINCE) return;
+      if (!RATES[msg.model]) return;
+      if (msg.id) { if (seen.has(msg.id)) return; seen.add(msg.id); }
+      const i = u.input_tokens || 0, o = u.output_tokens || 0;
+      const cr = u.cache_read_input_tokens || 0, cw = u.cache_creation_input_tokens || 0;
+      const r = rateFor(msg.model, d.timestamp, i + cr + cw);
+      usd += (i * r[0] + o * r[1] + cw * r[2] + cr * r[3]) / 1e6;
+      tokens += i + o + cr + cw;
+      if (i + cr + cw > maxCtx) maxCtx = i + cr + cw;
+      if (!last || d.timestamp > last) last = d.timestamp;
+      any = true;
+    });
+  } catch { unreadableTranscripts++; return null; }
+  return { head, usd, tokens, any, maxCtx, cwd, last };
 }
 
 let projectDirs = [];
@@ -225,7 +253,7 @@ for (const dir of projectDirs) {
     // <session-id>/subagents/, which a top-level listing never reaches
     // ($103 list over the 7 days to 2026-10-11, 99% of it in the ops cwd).
     // Their usage belongs to the session that spawned them.
-    let { usd, tokens, any } = s;
+    let { usd, tokens, any, maxCtx } = s;
     const subDir = path.join(full, file.replace(/\.jsonl$/, ''), 'subagents');
     let subFiles = [];
     try { subFiles = fs.readdirSync(subDir).filter((f) => f.endsWith('.jsonl')); } catch { subFiles = []; }
@@ -235,11 +263,19 @@ for (const dir of projectDirs) {
       const ss = scanTranscript(sp);
       if (!ss || !ss.any) continue;
       usd += ss.usd; tokens += ss.tokens; any = true;
+      if (ss.maxCtx > maxCtx) maxCtx = ss.maxCtx;
     }
     if (!any) continue;
     sawAnyTranscript = true;
     const workload = labelWorkload(s.head);
     add(workload ? `${workload} (ephemeral fork)` : project, usd, tokens, p);
+    // No message text is kept: only where the session ran and how big its context got.
+    if (!workload && project === 'interactive/other') {
+      interactiveSessions.push({
+        project: dir.replace(/^-Users-[^-]+-/, ''), session: file.slice(0, 8), cwd: s.cwd,
+        usd: +usd.toFixed(2), tokens, max_context_tokens: maxCtx, last_activity: s.last,
+      });
+    }
   }
 }
 
@@ -272,6 +308,11 @@ const out = {
   off_ledger_usd_list: +offLedgerUsd.toFixed(2),
   off_ledger_pct: totalUsd > 0 ? +(100 * offLedgerUsd / totalUsd).toFixed(1) : null,
   buckets,
+  // Transcripts that could not be read at all: their usage is NOT in the totals above.
+  unreadable_transcripts: unreadableTranscripts,
+  // The user's own sessions, most expensive first (a context past ~500k tokens costs
+  // 4-5x a fresh one per turn).
+  interactive_top: interactiveSessions.sort((a, b) => b.usd - a.usd).slice(0, 8),
 };
 
 if (asJson) { console.log(JSON.stringify(out, null, 2)); process.exit(0); }
@@ -291,4 +332,13 @@ for (const b of buckets) {
   console.log('  ' + b.label.slice(0, 40).padEnd(40)
     + b.usd.toFixed(0).padStart(9) + (b.pct_of_usd + '%').padStart(7)
     + (b.tokens / 1e6).toFixed(1).padStart(9) + '  ' + (b.off_ledger ? 'OFF-LEDGER' : 'counted'));
+}
+if (out.unreadable_transcripts > 0) {
+  console.log(`\n${out.unreadable_transcripts} transcript(s) could not be read: their usage is NOT in the totals above.`);
+}
+if (out.interactive_top.length) {
+  console.log('\nyour own sessions, most expensive first:');
+  for (const x of out.interactive_top) {
+    console.log('  ' + `$${x.usd.toFixed(0)}`.padStart(6) + `  ${(x.tokens / 1e6).toFixed(0)}M tok  max context ${(x.max_context_tokens / 1000).toFixed(0)}k  ${x.session}  ${x.cwd || x.project}`);
+  }
 }
