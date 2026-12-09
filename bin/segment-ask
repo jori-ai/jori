@@ -25,7 +25,8 @@ carrying this `ref` closes the matter whether or not it was answered (and so
 does a card the speak gate held, lib/card_holds.py), because
 re-asking an ignored question is how the old enrich loop produced 46 asks in a
 week with two thirds unanswered. It never asks about a `user-confirmed` row —
-that is settled. And it honours `stop-identify`'s skip verdict rather than
+that is settled, nor about a stop the records already answer (a settled row
+covering it, a booked journey around it: `known_answer`). And it honours `stop-identify`'s skip verdict rather than
 second-guessing it, so the >80% rule lives in exactly one place.
 
 Usage:
@@ -180,6 +181,98 @@ def settled_rows(day, tz):
             if r.get("place_type") in ("user-confirmed", "non-stop", "named")}
 
 
+def settled_windows(day, tz):
+    """Windows of the day's rows that are already settled (named, confirmed, or not a
+    stop), with their names. A duplicate visit row (the client still writes them) has
+    its own id, so `settled_rows` never matches it; its window does."""
+    d0 = datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=tz)
+    d1 = d0 + timedelta(days=1)
+    rows = get("location_history?segment_type=eq.visit"
+               f"&arrived_at=gte.{urllib.parse.quote((d0 - timedelta(hours=12)).astimezone(timezone.utc).isoformat())}"
+               f"&arrived_at=lt.{urllib.parse.quote(d1.astimezone(timezone.utc).isoformat())}"
+               "&select=id,arrived_at,departed_at,place_type,place_name&limit=500") or []
+    out = []
+    for r in rows:
+        if r.get("place_type") not in ("user-confirmed", "non-stop", "named"):
+            continue
+        if not (r.get("arrived_at") and r.get("departed_at")):
+            continue
+        out.append((datetime.fromisoformat(r["arrived_at"].replace("Z", "+00:00")),
+                    datetime.fromisoformat(r["departed_at"].replace("Z", "+00:00")),
+                    r.get("place_name") or "", r.get("place_type")))
+    return out
+
+
+def load_bookings():
+    """Booked travel (data/flights.json: flights, trains, ferries, car rentals). [] on any error."""
+    try:
+        with open(places_local.data_path("flights.json")) as fh:
+            rows = json.load(fh)
+        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def _ts(v):
+    """An aware datetime, or None (a time with no offset is not comparable: skipped)."""
+    try:
+        t = datetime.fromisoformat(str(v).replace("Z", "+00:00")) if v else None
+    except ValueError:
+        return None
+    return t if t is not None and t.tzinfo is not None else None
+
+
+# How far a stop may sit around a booked journey and still be part of it: the
+# gate before boarding and the arrival hall after. Kept tight because the check
+# has no coordinates for the airport: a cafe on the way must still be asked.
+BOOKED_BEFORE = timedelta(hours=1)
+BOOKED_AFTER = timedelta(minutes=45)
+PICKUP_SLACK = timedelta(minutes=15)
+
+
+def known_answer(arr, end, settled_wins, bookings):
+    """What the records already say about this stop, or None (then it may be asked).
+
+    Facts only, compared as times: a settled row covering at least half the stop
+    (a duplicate of a stop he already named), a stop wholly inside a booked flight,
+    train or ferry (from an hour before departure to 45 minutes after arrival), or
+    a stop around a booked car-rental pickup. Read-only: nothing is written to the
+    stop; the answer is only recorded in the card events log."""
+    span = max((end - arr).total_seconds(), 60.0)
+    for s, e, name, ptype in settled_wins:
+        overlap = (min(end, e) - max(arr, s)).total_seconds()
+        if overlap >= 0.5 * span:
+            if ptype == "non-stop":
+                return "overlaps a stretch already marked as not a stop"
+            return f"overlaps a stop already named: {name or ptype}"
+    for b in bookings:
+        if str(b.get("status") or "").lower() in ("cancelled", "canceled"):
+            continue
+        kind = str(b.get("type") or "")
+        dep, arv = _ts(b.get("depart")), _ts(b.get("arrive"))
+        if kind in ("flight", "train", "ferry") and dep and arv:
+            if arr >= dep - BOOKED_BEFORE and end <= arv + BOOKED_AFTER:
+                return f"inside a booked {kind} ({dep:%H:%M} to {arv:%H:%M} local to each end)"
+        elif kind == "car_rental" and dep:
+            if arr - PICKUP_SLACK <= dep <= end + PICKUP_SLACK:
+                return "around the booked car rental pickup"
+    return None
+
+
+def log_known(vid, reason):
+    """One line in the card events log (data/card-events.jsonl, counted by bin/card-stats).
+    Never raises."""
+    row = {"ts": datetime.now(timezone.utc).isoformat(), "kind": "location_stop", "ref": vid,
+           "outcome": "suppressed", "by": "known-answer", "reason": str(reason)[:300]}
+    try:
+        path = os.environ.get("JORI_CARD_EVENTS") or places_local.data_path("card-events.jsonl")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
 def ask_gate(vid, arr, end, apply):
     """bin/ask-gate's verdict: may we ask about this stop yet?
 
@@ -280,6 +373,8 @@ def main():
     asked_windows = windows_for(asked)
     now = datetime.now(timezone.utc)
     sent = 0
+    known_wins = None  # settled rows' windows, read on the first stop that needs them
+    bookings = load_bookings()
     for r in results:
         vid = str(r.get("id") or "")
         # Known from the user's calendar: not asked, but the name has to reach the row
@@ -322,6 +417,26 @@ def main():
             continue
         if any(arr < w_end and w_start < end for w_start, w_end in asked_windows):
             print(f"  skip  {arr.astimezone(tz):%H:%M}  duplicate of a stop already asked about")
+            continue
+        # ALREADY KNOWN (before any map, gate or model): the records answer it.
+        # The speak gate resolved such cards as "already identified" after the
+        # card was built; checking first saves the build and the judge run.
+        if known_wins is None:
+            try:
+                known_wins = settled_windows(day, tz)
+            except Exception as e:  # fail-open: no check, the card is built as before
+                print(f"[segment-ask] settled windows unreadable: {e}", file=sys.stderr)
+                known_wins = []
+        try:
+            known = known_answer(arr, end, known_wins, bookings)
+        except Exception as e:  # fail-open: a bad row or booking never stops the run
+            print(f"[segment-ask] known-answer check skipped: {e}", file=sys.stderr)
+            known = None
+        if known:
+            print(f"  skip  {arr.astimezone(tz):%H:%M}  already known: {known}")
+            if a.apply:
+                log_known(vid, known)
+            asked_windows.append((arr, end))
             continue
         gate = ask_gate(vid, arr, end, a.apply)
         if gate.get("ask") is False:
