@@ -21,7 +21,8 @@ knew about each other:
   `choice send`           puts tappable options in the chat and pushes them.
 
 WHAT IT WILL NOT DO. It never asks twice about the same stop: a prompt already
-carrying this `ref` closes the matter whether or not it was answered, because
+carrying this `ref` closes the matter whether or not it was answered (and so
+does a card the speak gate held, lib/card_holds.py), because
 re-asking an ignored question is how the old enrich loop produced 46 asks in a
 week with two thirds unanswered. It never asks about a `user-confirmed` row —
 that is settled. And it honours `stop-identify`'s skip verdict rather than
@@ -128,7 +129,21 @@ def already_asked(since_h=72):
             continue
         if p.get("ref"):
             refs.add(str(p["ref"]))
-    return refs
+    return refs | held_refs()
+
+
+def held_refs():
+    """Stops whose card the speak gate held (lib/card_holds.py): asked, as far as this
+    file is concerned. A held card is never written to the chat, so `already_asked`
+    alone never saw it and the same stop was built, mapped and judged again every
+    cycle (six times in a row for one stop). Fail-open: no ledger, no refs."""
+    try:
+        import card_holds
+        # The same 72 h as `already_asked`: segment-ask only asks about today's stops.
+        return card_holds.held_refs("location_stop", within_h=72)
+    except Exception as e:
+        print(f"[segment-ask] card holds unreadable: {e}", file=sys.stderr)
+        return set()
 
 
 def windows_for(refs):

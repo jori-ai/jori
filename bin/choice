@@ -31,6 +31,12 @@ the normal reply path, replacing the guess. Other kinds of card are still only
 reported. Replies carrying `metadata.choice_default` come only from the old
 sweep line.
 
+A HELD CARD IS NOT BUILT AGAIN (lib/card_holds.py). When the speak gate holds a
+card (resolve / drop / digest), its key (kind + ref) and a fingerprint of what it
+said are kept; the same card is suppressed before the gate while the hold stands
+(resolve 14 days, drop 3, 14 once held twice), and judged afresh once its facts
+change. Suppressions and holds go to data/card-events.jsonl (bin/card-stats).
+
 Usage:
   choice send --kind location_stop --ref <visit_id> --prompt "Where was this?" \\
               --option "Cafe One|16m · Restaurant" --option "Cafe Two|23m" \\
@@ -38,7 +44,9 @@ Usage:
               [--option-image "2=<url>"] [--no-place-photos]
               (options naming a place with a page near the subject's lat/lon get its
                cover beside them automatically: bin/photo-repo place-covers)
+              [--facts "<what the question rests on>"]   (see the back-off note above)
   choice sweep [--apply]     # reports expired prompts; --apply guesses location_stop defaults
+  choice holds               # cards the speak gate held that are kept back
   choice list
   choice close --ref <visit_id> --answer "<what he said>"   # a stop answered some other way
 """
@@ -205,6 +213,7 @@ def cmd_send(a):
     if getattr(a, "subject_json", None):
         try:
             prompt["subject"] = json.loads(a.subject_json)
+            a.subject_parsed = prompt["subject"]
         except ValueError:
             print("choice: ignoring unparseable --subject-json", file=sys.stderr)
     if a.prompt:
@@ -220,6 +229,26 @@ def cmd_send(a):
     # older build still shows a tappable link. Nothing else to version.
     if getattr(a, "image_url", None):
         body = f"{body}\n\n{a.image_url}"
+
+    # BACK-OFF (lib/card_holds.py). A card the speak gate already held (resolved
+    # from the records, or dropped) is not built and judged again while the hold
+    # stands and its facts are unchanged: one stop went to the gate six times in
+    # a row, each a full judge run and a folded "held" line in the chat.
+    fp = None
+    try:
+        import card_holds
+        fp = card_holds.fingerprint(a.prompt or a.text, opts, getattr(a, "subject_parsed", None),
+                                    getattr(a, "facts", None))
+        h = card_holds.standing(a.kind, a.ref, fp) if a.ref else None
+        if h:
+            card_holds.log_event(a.kind, a.ref, "suppressed", "backoff", verdict=h.get("verdict"),
+                                 reason=h.get("reason"))
+            print(json.dumps({"held": True, "by": "card-backoff", "verdict": h.get("verdict"),
+                              "reason": h.get("reason"), "held_at": h.get("held_at"), "message_id": None},
+                             indent=2, ensure_ascii=False))
+            return
+    except Exception as e:  # the ledger is a saving, never a reason to lose a card
+        print(f"[choice] card back-off skipped: {e}", file=sys.stderr)
 
     # QUESTION HOLD. A card is a question, and a question goes out only while
     # chat is reading (bin/jori-send-curl § Question hold; lib/question-hold.mjs):
@@ -252,6 +281,14 @@ def cmd_send(a):
                 capture_output=True, text=True, timeout=420, env=env)
             g = json.loads((gp.stdout or "").strip().splitlines()[-1])
             if g.get("deliver") is False:
+                try:
+                    import card_holds
+                    card_holds.log_event(a.kind, a.ref, "held", "speak-gate", verdict=g.get("verdict"),
+                                         reason=g.get("reason"))
+                    if a.ref and fp:
+                        card_holds.record_hold(a.kind, a.ref, fp, g.get("verdict"), g.get("reason"))
+                except Exception as e:
+                    print(f"[choice] card hold not recorded: {e}", file=sys.stderr)
                 print(json.dumps({"held": True, "by": "speak-gate", "verdict": g.get("verdict"),
                                   "reason": g.get("reason"), "message_id": None}, indent=2, ensure_ascii=False))
                 return
@@ -484,6 +521,23 @@ def cmd_list(a):
     print(f"\n{len(items)} prompt(s) in the last 72h")
 
 
+def cmd_holds(a):
+    """Every card the speak gate held whose hold still stands (lib/card_holds.py)."""
+    import card_holds
+    data = card_holds.load()
+    rows = []
+    for h in data.get("holds", {}).values():
+        try:
+            if card_holds.standing(h.get("kind"), h.get("ref"), data=data):
+                rows.append(h)
+        except Exception:  # one bad row never hides the rest
+            continue
+    for h in sorted(rows, key=lambda h: h.get("held_at") or "", reverse=True):
+        print(f"{(h.get('held_at') or '')[:16]}  {h.get('kind'):<20} {str(h.get('ref'))[:40]:<40} "
+              f"{h.get('verdict')} x{h.get('times', 1)} for {card_holds.hold_days(h)}d  {h.get('reason') or ''}"[:220])
+    print(f"\n{len(rows)} card(s) kept back")
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -513,6 +567,10 @@ def main():
                    help="insert without notifying (tests, backfills)")
     s.add_argument("--urgent", action="store_true",
                    help="time-sensitive push (always on for a location_* kind)")
+    s.add_argument("--facts", default=None,
+                   help="the facts the question rests on (a date, a state), folded into the card's "
+                        "fingerprint: a card the speak gate held is judged again only when they change "
+                        "(lib/card_holds.py)")
     s.set_defaults(fn=cmd_send)
     w = sub.add_parser("sweep")
     w.add_argument("--apply", action="store_true",
@@ -521,6 +579,8 @@ def main():
     w.set_defaults(fn=cmd_sweep)
     l = sub.add_parser("list")
     l.set_defaults(fn=cmd_list)
+    hd = sub.add_parser("holds", help="cards the speak gate held and that are kept back")
+    hd.set_defaults(fn=cmd_holds)
     c = sub.add_parser("close")
     c.add_argument("--ref", required=True, help="the visit id the cards are about")
     c.add_argument("--answer", default="", help="what the user said, shown on the closed card")
