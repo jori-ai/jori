@@ -936,6 +936,42 @@ test("classifyStopHeadings: a heading names a place only when its stop names a v
   assert.equal(R.isNamedVenueStop({}), false, "no provenance and no name: 'unknown near …'");
 });
 
+// A stop the day drew only as a meeting block has no heading of its own: the block's header is its
+// heading, and its place is the "at <place>" segment (2026-12-09).
+test("classifyMeetingHeadings + quoteShows: a place the report carries only as a meeting block's header is not missing", () => {
+  const day = { tz: "America/New_York", stops: [
+    { id: "c", start: "17:23", duration_min: 10, companions: ["Sam"], provenance: { certainty: "answered", title: "Acme Clinic" }, place: { name: "Acme Clinic" } },
+    { id: "u", start: "19:00", duration_min: 60, provenance: { certainty: "none", title: null } },
+  ], meeting_records: { records: [
+    { where: { mode: "in_person", place: "Acme Clinic, Suite 4", stop_id: "c" } },
+    { where: { mode: "in_person", place: "Nowhere Hall", stop_id: "gone" } },
+  ] } };
+  const own = "5:23pm · Check-up (Acme Clinic) · 10 min · at Acme Clinic · with Sam";
+  const viaRecord = "5:23pm · Check-up · 10 min · at Acme Clinic, Suite 4";
+  const lines = [own, viaRecord,
+    "7:00pm · Dinner · 1h · at Other Place · with Sam",             // another place: not this day's stop
+    "7:00pm · Dinner · 1h · while at Acme Clinic",                  // not held "at" a place
+    "7:00pm · Rehearsal · 1h · at Nowhere Hall"];                   // the record's stop is not a named stop of the day
+  assert.deepEqual(R.classifyMeetingHeadings(day, lines), [own, viaRecord]);
+  assert.deepEqual(R.classifyMeetingHeadings(null, lines), []);
+  assert.deepEqual(R.classifyMeetingHeadings(day, []), []);
+  const mh = R.classifyMeetingHeadings(day, lines);
+  const text = [own, "Some prose about Check-up."].join("\n");
+  assert.equal(R.quoteShows(own, { meetingHeadings: mh, reportText: text }), "named_title", "the whole header names the place");
+  assert.equal(R.quoteShows("at Acme Clinic", { meetingHeadings: mh, reportText: text }), "named_title", "the place segment alone");
+  assert.equal(R.quoteShows("Check-up (Acme Clinic) · 10 min", { meetingHeadings: mh, reportText: text }), "elsewhere",
+    "the meeting's title and length point at no place");
+  assert.equal(R.quoteShows(own, { reportText: text }), "elsewhere", "without the meeting headings it is not a stop heading, as before");
+  const cand = [CAND("c1", "place", "Acme Clinic")];
+  const { findings, record } = R.settleCandidates(cand, [{ id: "c1", verdict: "present", quote: own, where: "the 5:23pm block" }],
+    { judged: true, reportText: text, headings: [], namedHeadings: [], unnamedHeadings: [], meetingHeadings: mh });
+  assert.deepEqual(findings, []);
+  assert.equal(record[0].outcome, "cleared");
+  const again = R.settleCandidates(cand, [{ id: "c1", verdict: "present", quote: own, where: "the 5:23pm block" }],
+    { judged: true, reportText: text, headings: [], namedHeadings: [], unnamedHeadings: [] });
+  assert.equal(again.record[0].outcome, "missing", "with no meeting headings the old verdict stands");
+});
+
 test("settleCandidates: when the model did not run, every candidate is unconfirmed and says why; none vanishes", () => {
   const { findings, record } = R.settleCandidates([CAND("c1", "place", "Milk Bakery")],
     [{ id: "c1", verdict: "present", quote: "7:17pm · The Example home", where: "x" }],
