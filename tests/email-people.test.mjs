@@ -129,6 +129,20 @@ test("renderSection appends once, then replaces in place", () => {
   assert.match(twice, /Updated\.\n<!-- email-people:end -->\n\n## Later\nkept/);
 });
 
+test("renderSection: another household mailbox gets its own block, labelled as theirs", () => {
+  const base = "---\nname: x\n---\n# Dana\n\nFriend.\n";
+  const opts = { threadsWritten: 3, firstAt: Date.parse("2009-03-02"), lastAt: Date.parse("2026-10-12"), today: Date.parse("2026-10-24") };
+  const own = ep.renderSection(base, { ...opts, summary: "The user's thread." });
+  const mb = { name: "partner", owner_name: "Sam" };
+  const both = ep.renderSection(own, { ...opts, summary: "Sam's thread.", mailbox: mb });
+  assert.match(both, /## Email — Sam's mailbox\n<!-- email-people:partner:start -->\n_From Sam's Gmail: Sam's own correspondence, not the user's · 3 threads Sam wrote in · /);
+  assert.match(both, /<!-- email-people:start -->[\s\S]*The user's thread\.\n<!-- email-people:end -->/);
+  const again = ep.renderSection(both, { ...opts, summary: "Sam, updated.", mailbox: mb });
+  assert.equal(again.match(/## Email — Sam's mailbox/g).length, 1);
+  assert.match(again, /Sam, updated\.\n<!-- email-people:partner:end -->/);
+  assert.match(again, /The user's thread\./);
+});
+
 test("recomputeOutbound turns an old self address's messages into the user's", () => {
   const t0 = Date.parse("2015-01-01");
   ep.ingestThread({ id: "t10", messages: [msg("m10", t0, { from: "Owner <owner@oldco.example>", to: "colleague@oldco.example" })] }, { selfEmails: SELF });

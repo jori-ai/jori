@@ -7,6 +7,17 @@ import { setTransport, searchIds, getMessage, header, bodies, htmlToText, storyL
 
 const b64u = (s) => Buffer.from(s, "utf8").toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 
+test("searchIds/getMessage pass another mailbox's token file through", async () => {
+  const seen = [];
+  setTransport(async (p, o) => { seen.push(o && o.tokenFile); return p.startsWith("/messages?") ? { messages: [{ id: "a" }] } : { id: "a" }; });
+  try {
+    await searchIds("q", { tokenFile: "/tmp/other-token.json" });
+    await getMessage("a", { tokenFile: "/tmp/other-token.json" });
+    await searchIds("q");
+    assert.deepEqual(seen, ["/tmp/other-token.json", "/tmp/other-token.json", undefined]);
+  } finally { setTransport(null); }
+});
+
 test("searchIds follows nextPageToken and stops at max", async () => {
   const calls = [];
   setTransport(async (p) => {

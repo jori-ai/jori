@@ -12,6 +12,26 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { spawnSync } = require("node:child_process");
+
+// `--mailbox <name>`: another household member's mailbox, read with its own
+// read-only token file into its own ledger (agent/local/config/email-people.json
+// `mailboxes.<name>`: { address, owner_name, token_file }). Without it: the user's.
+const RAW_ARGS = process.argv.slice(2);
+const MB_AT = RAW_ARGS.indexOf("--mailbox");
+const MAILBOX_NAME = MB_AT === -1 ? null : RAW_ARGS[MB_AT + 1];
+const MAILBOX = (() => {
+  if (MB_AT === -1) return null;
+  const { localConfig } = require("../lib/instance.cjs");
+  const box = (localConfig("email-people", { mailboxes: {} }).mailboxes || {})[MAILBOX_NAME];
+  if (!MAILBOX_NAME || !box || !box.token_file) {
+    console.error(`email-people: no mailbox "${MAILBOX_NAME || ""}" in agent/local/config/email-people.json`);
+    process.exit(2);
+  }
+  const root = path.join(__dirname, "..");
+  if (!process.env.EMAIL_PEOPLE_DB) process.env.EMAIL_PEOPLE_DB = path.join(root, "data", `email-people-${MAILBOX_NAME}.db`);
+  return { name: MAILBOX_NAME, owner_name: box.owner_name || MAILBOX_NAME, address: box.address || null, tokenFile: path.resolve(root, box.token_file) };
+})();
+
 const ep = require("../lib/email-people.js");
 const google = require("../lib/google-auth.js");
 
@@ -21,7 +41,7 @@ const { instance } = require("../lib/instance.cjs");
 const ACCOUNT = instance().owner_email;
 const META_HEADERS = ["From", "To", "Cc", "Subject", "List-Id", "Precedence"];
 
-const args = process.argv.slice(2);
+const args = MB_AT === -1 ? RAW_ARGS : RAW_ARGS.filter((_, i) => i !== MB_AT && i !== MB_AT + 1);
 const cmd = args[0];
 
 function flag(name, def = undefined) {
@@ -72,6 +92,10 @@ Write (used by jobs/people-email.md):
   write-section --person <key> --wiki <id> --summary @file
                                                  replace the page's ## Email block, mark summarized
 
+Any command takes --mailbox <name>: another household member's mailbox
+(agent/local/config/email-people.json), its own ledger and its own
+"## Email — <owner>'s mailbox" block, never the user's.
+
 DB: ${ep.DB_PATH}
 `);
 }
@@ -79,7 +103,7 @@ DB: ${ep.DB_PATH}
 // ── Gmail ──
 
 async function gmail(pathAndQuery, attempt = 1) {
-  const token = await google.getAccessToken();
+  const token = await google.getAccessToken(MAILBOX ? { tokenFile: MAILBOX.tokenFile } : undefined);
   const res = await google.fetchWithRetry(`${GMAIL}${pathAndQuery}`, {
     headers: { Authorization: `Bearer ${token}` },
   });
@@ -111,6 +135,8 @@ async function selfEmails() {
   const r = await gmail("/settings/sendAs");
   const list = (r.sendAs || []).map((s) => s.sendAsEmail.toLowerCase());
   ep.setMeta("self_emails", JSON.stringify(list));
+  // In another member's mailbox the user is a correspondent, not a person to page.
+  if (MAILBOX && ACCOUNT) ep.ignore(String(ACCOUNT).toLowerCase(), "the user (their own page is not built from this mailbox)");
   return list;
 }
 
@@ -264,6 +290,8 @@ async function sync() {
 }
 
 function contactsRefresh() {
+  // Google Contacts are the user's; another mailbox's ledger uses the 2-thread rule.
+  if (MAILBOX) return console.log(JSON.stringify({ skipped: `mailbox ${MAILBOX.name}: contacts are the user's` }));
   const env = { ...process.env, GOG_KEYRING_PASSWORD: envValue("GOG_KEYRING_PASSWORD") || "" };
   let page = null;
   let total = 0;
@@ -329,6 +357,7 @@ function writeSection() {
       firstAt: c.first_at,
       lastAt: c.last_at,
       summary,
+      mailbox: MAILBOX ? { name: MAILBOX.name, owner_name: MAILBOX.owner_name } : null,
     });
     const out = ws.savePage(wikiId, next, { editedBy: "people-email" });
     ep.link(key, wikiId, { summarizedLastAt: c.last_at });

@@ -53,6 +53,19 @@ fi
 
 PENDING=$(node -e 'try{console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).length)}catch{console.log(0)}' "$DATA/people-email-pending.json")
 
+# Other household mailboxes (agent/local/config/email-people.json `mailboxes`),
+# each its own read-only ledger and pending file (Part D).
+MB_LIMIT=15
+MB_PENDING=0
+for MB in $(node -e 'const {localConfig}=require(process.argv[1]);console.log(Object.keys(localConfig("email-people",{mailboxes:{}}).mailboxes||{}).join(" "))' "$ROOT/lib/instance.cjs" 2>>"$JOBLOG"); do
+  MB_SYNC=$("$ROOT/bin/email-people" sync --mailbox "$MB" 2>>"$JOBLOG") || log "sync failed (mailbox $MB)"
+  [ -n "$MB_SYNC" ] && log "sync $MB: $MB_SYNC"
+  "$ROOT/bin/email-people" candidates --mailbox "$MB" --stale --limit "$MB_LIMIT" --json \
+    > "$DATA/people-email-$MB-pending.json" 2>>"$JOBLOG" || echo '[]' > "$DATA/people-email-$MB-pending.json"
+  N=$(node -e 'try{console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).length)}catch{console.log(0)}' "$DATA/people-email-$MB-pending.json")
+  MB_PENDING=$((MB_PENDING + ${N:-0}))
+done
+
 # Texts half: people who already have a page and a message history.
 CHAT_SYNC=$("$ROOT/bin/chat-people" sync 2>>"$JOBLOG") || log "chat-people sync failed (the agent turn retries it)"
 [ -n "$CHAT_SYNC" ] && log "chat-people: $CHAT_SYNC"
@@ -82,8 +95,8 @@ try {
 } catch (e) { process.stderr.write(String(e.message) + "\n"); console.log(0); } finally { cal.closeDb(); }
 ' "$ROOT/lib/calendar-people.js" "$DATA/people-meetings-pending.json" "$TITLE_BATCH_LIMIT" "$GUEST_BATCH_LIMIT" "$MEET_BATCH_LIMIT" "$VERIFY_BATCH_LIMIT" 2>>"$JOBLOG")
 
-if [ "${PENDING:-0}" -eq 0 ] && [ "${CHAT_PENDING:-0}" -eq 0 ] && [ "${MEET_PENDING:-0}" -eq 0 ]; then
-  log "skip: no stale correspondents, text partners or meetings"
+if [ "${PENDING:-0}" -eq 0 ] && [ "${CHAT_PENDING:-0}" -eq 0 ] && [ "${MEET_PENDING:-0}" -eq 0 ] && [ "${MB_PENDING:-0}" -eq 0 ]; then
+  log "skip: no stale correspondents, text partners, meetings or household-mailbox correspondents"
   exit 0
 fi
 
@@ -102,13 +115,13 @@ dispatch() {
 }
 
 if is_healthy && dispatch; then
-  log "Dispatched people-email ($PENDING by email, $CHAT_PENDING by texts, $MEET_PENDING calendar items)"
+  log "Dispatched people-email ($PENDING by email, $CHAT_PENDING by texts, $MEET_PENDING calendar items, $MB_PENDING from household mailboxes)"
   exit 0
 fi
 
 sleep 60
 if is_healthy && dispatch; then
-  log "Dispatched people-email (retry, $PENDING by email, $CHAT_PENDING by texts, $MEET_PENDING calendar items)"
+  log "Dispatched people-email (retry, $PENDING by email, $CHAT_PENDING by texts, $MEET_PENDING calendar items, $MB_PENDING from household mailboxes)"
   exit 0
 fi
 

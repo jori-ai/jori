@@ -24,6 +24,8 @@ this turn (local only — the ledgers and the wiki are local SQLite):
   Part B (texts): B1 sync + read the batch → B2 per person: is the number theirs → B3 the summary + write-section
   Part C (meetings): C1 read the batch → C2 titles: who each one names → C3 guests with no page
     → C3b did it happen (day record) → C4 the summary + write-section
+  Part D (other household mailboxes, read-only, if configured): Part A's steps with --mailbox <name>,
+    written as that member's correspondence in its own block
   → Step 5 questions to the hum → Step 6 the run email (both parts)
 ```
 
@@ -264,6 +266,21 @@ bin/calendar-people write-section --person <wiki_id> --summary @"$TMPDIR/meeting
 ```
 
 `write-section` replaces the page's `## Meetings` block between its markers (or appends one), writes the facts line (meetings; in person, video, group; first, last, next; today), your summary, then the log, and marks the page summarized. A change in its meeting count (new meetings, older ones found when their titles are read, or ones ruled out) makes it due again after 14 days, or at once when the count moved by 3 or more.
+
+## Part D — Other household mailboxes (read-only)
+
+An installation may list other household members' mailboxes in `agent/local/config/email-people.json` (`mailboxes.<name>`: `address`, `owner_name`, a read-only `token_file`). Each has **its own ledger** (`data/email-people-<name>.db`), synced by the trigger into `data/people-email-<name>-pending.json`. Its rows have the same shape as Part A's. Skip a mailbox whose file is missing or `[]`.
+
+**This is that person's correspondence, not the user's.** Every page block it writes is that person's, and it never adds to or changes the user's own `## Email` block.
+
+Run Part A's Steps 2–4 for each row, with these differences:
+
+- **Every `bin/email-people` command takes `--mailbox <name>`** (`person`, `merge`, `ignore`, `self-add`, `link`, `write-section`). Without it you are writing to the user's ledger.
+- **Step 2, who is this:** the same disambiguation rules. The user is already set aside in this ledger. Another household member's own other addresses are `self-add --mailbox <name>`.
+- **Step 3, the page:** prefer an existing page; that is the usual case for family, friends and the household's vendors. Create a page only for someone who is clearly in the household's life (family, a friend, a person who works for the household). Its description says how the household knows them, e.g. "<owner_name>'s friend from …", and it gets a Relations line to the mailbox owner's page. For anyone else, `ignore --mailbox <name> --note "<owner_name>'s contact, not the household's"`.
+- **Step 4, the summary:** what **<owner_name>** and this person email about, and when, in third person with their names. Never write that the user did it. Part A's privacy rules apply in full. `write-section --mailbox <name>` writes a separate block headed `## Email — <owner_name>'s mailbox`, whose facts line says it is <owner_name>'s own correspondence, not the user's. Never edit it into the `## Email` block.
+- **The run email:** a person covered here is listed under "From <owner_name>'s email" with its summary, marked as their correspondence. A person also covered in Part A is one entry, with the user's summary first.
+- **Limit:** at most 15 rows per mailbox a night, newest first. The trigger caps the file.
 
 ## Step 5 — Questions you couldn't settle (≤3 a night)
 
