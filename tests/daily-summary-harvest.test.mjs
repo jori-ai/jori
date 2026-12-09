@@ -401,3 +401,49 @@ test("harvestDay carries links sent before the day, with page titles, unanchored
   H.harvestDay({ date: "2026-07-15", chatRows: [], stops, sources, cached: h._cache });
   assert.equal(calls, 1);
 });
+
+// The dream reads a day's commit summaries (subject + opening of the body) instead of scanning
+// Claude Code transcripts. Throwaway repos with synthetic commits.
+import os from "node:os";
+test("commitSummaries: reads each repo under a root once, in the window, merges left out, long bodies cut", () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "commit-summaries-"));
+  const git = (dir, args, env = {}) => {
+    const r = spawnSync("git", ["-C", dir, ...args], { encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", ...env } });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+  const commit = (dir, subject, body, iso, file) => {
+    fs.writeFileSync(path.join(dir, file), `${subject}\n`);
+    git(dir, ["add", file]);
+    git(dir, ["-c", "user.name=T", "-c", "user.email=t@example.test", "commit", "-q", "-m", subject, ...(body ? ["-m", body] : [])],
+      { GIT_AUTHOR_DATE: iso, GIT_COMMITTER_DATE: iso });
+  };
+  try {
+    const mk = (name) => { const d = path.join(base, "repos", name); fs.mkdirSync(d, { recursive: true }); git(d, ["init", "-q", "-b", "main"]); return d; };
+    const a = mk("alpha"), b = mk("beta");
+    fs.mkdirSync(path.join(base, "repos", "not-a-repo"));
+    commit(a, "Yesterday's work", "", "2026-07-14T14:00:00Z", "a0.txt");
+    commit(a, "Add the widget", "Why: the widget was missing.\n\nHow: a new file.", "2026-07-15T14:00:00Z", "a1.txt");
+    commit(b, "Tune the thing", "x".repeat(2000), "2026-07-15T16:30:00Z", "b1.txt");
+    // a merge commit summarises nothing
+    git(a, ["checkout", "-q", "-b", "side"]);
+    commit(a, "Side work", "", "2026-07-15T15:00:00Z", "s1.txt");
+    git(a, ["checkout", "-q", "main"]);
+    commit(a, "Main work", "", "2026-07-15T15:10:00Z", "a2.txt");
+    git(a, ["-c", "user.name=T", "-c", "user.email=t@example.test", "merge", "-q", "--no-ff", "-m", "Merge side", "side"],
+      { GIT_AUTHOR_DATE: "2026-07-15T15:20:00Z", GIT_COMMITTER_DATE: "2026-07-15T15:20:00Z" });
+    // the same checkout reached through a link is read once
+    fs.symlinkSync(a, path.join(base, "alias"));
+    const w = H.dayWindow("2026-07-15");
+    const r = H.commitSummaries(w, [path.join(base, "repos"), path.join(base, "alias"), path.join(base, "missing")], { bodyMax: 100 });
+    assert.deepEqual(r.errors, {});
+    assert.deepEqual(r.commits.map((c) => `${c.repo}: ${c.subject}`),
+      ["alpha: Add the widget", "alpha: Side work", "alpha: Main work", "beta: Tune the thing"], "in the window, oldest first, no merge, no other day, each repo once");
+    assert.equal(r.commits[0].body, "Why: the widget was missing.\n\nHow: a new file.");
+    assert.ok(r.commits[3].body.length <= 101 && r.commits[3].body.endsWith("…"), "a long body is cut");
+    assert.ok(!("body" in r.commits[1]), "no body, no field");
+    assert.equal(H.commitSummaries(w, [path.join(base, "repos")], { perRepo: 1 }).commits.filter((c) => c.repo === "alpha").length, 1, "per-repo cap");
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});
