@@ -529,6 +529,9 @@ async function judgeItem(c, accountInfo) {
       amount: c.mag,
       date: t.date,
       query: t.merchant_name || t.name || "",
+      // The hub's payee match reads both (lib/rental-ledger.js paysProvider).
+      description: t.name || "",
+      merchant_name: t.merchant_name || null,
     },
     account: acctFacts(accountInfo[t.account_id] || { institution_name: c.institution }),
     transaction: {

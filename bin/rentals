@@ -47,6 +47,7 @@ const {
   firestore, registry, resolveProperty, publicSlugOf,
   effectiveCategoryId, effectivePropertyId, countsInReports, contributionsOf,
   loadTransactions, dateRange, statement, config,
+  providersForPayee, paysProvider, vendorContext, vendorSummary,
 } = require("../lib/rental-ledger.js");
 loadEnv();
 
@@ -599,6 +600,100 @@ async function cmdOverview(flags) {
   }
 }
 
+// ── Commands: who a charge paid, and what explains it ───────────────────────
+//
+// The hub keeps the portfolio's service providers (payee aliases, trades,
+// regions, notes), the work orders that name them and the property, and the
+// mail it filed for them. A money question in chat ("what was the $540 charge
+// on the card?") is answered from these first, the way the unusual-charge alert
+// is (lib/bank-alert-research.mjs): a charge that pays one of the hub's
+// providers is the portfolio's, whatever card paid it.
+
+async function cmdVendor(positional, flags) {
+  const q = positional.join(" ").trim() || (typeof flags.search === "string" ? flags.search : "");
+  if (!q) return fail("Usage: rentals vendor <name or bank payee> [--json]");
+  const db = firestore();
+  const [providers, reg] = await Promise.all([db.list("service-providers"), registry()]);
+  // A bank payee matches by the hub's own alias rule; a name typed in a question by substring.
+  const byPayee = providersForPayee(providers, { description: q, merchantName: q });
+  const byName = providers.filter((p) => [p.name, p.company, ...(p.payeeAliases || [])].some((v) => has(v, q)));
+  const found = [...new Map([...byPayee, ...byName].map((p) => [p.id, p])).values()];
+  const out = [];
+  for (const p of found.slice(0, 5)) {
+    const values = [...new Set([p.name, ...(p.payeeAliases || [])].filter(Boolean))].slice(0, 6);
+    const [rows, tickets, inbound] = await Promise.all([
+      Promise.all(values.flatMap((v) => [
+        db.query("financial-transactions", { where: [["source.description", "EQUAL", v]], limit: 100 }).catch(() => []),
+        db.query("financial-transactions", { where: [["source.merchantName", "EQUAL", v]], limit: 100 }).catch(() => []),
+      ])).then((x) => x.flat()),
+      db.query("tickets", { where: [["providerId", "EQUAL", p.id]], limit: 30 }).catch(() => []),
+      db.query("ticket-inbound", { where: [["providerId", "EQUAL", p.id]], limit: 20 }).catch(() => []),
+    ]);
+    const vc = vendorContext({
+      source: { description: (p.payeeAliases || [])[0] || p.name, merchantName: null, date: today() },
+      providers: [p], history: rows.filter((r) => r.source && paysProvider(r.source, p)), tickets, inbound,
+      properties: reg.properties, categories: reg.categoryById, regions: config().provider_regions || {},
+    });
+    out.push({ id: p.id, name: p.name, company: p.company || null, trades: p.trades || [], regions: p.regions || [], phone: p.phone || null, email: p.email || null, payee_aliases: p.payeeAliases || [], notes: p.notes || null, active: p.active !== false, summary: vendorSummary(vc), properties: vc.properties, possible_properties: vc.possible_properties, charges: vc.history, tickets: vc.tickets, hub_mail: vc.hub_mail });
+  }
+  if (flags.json) return print(out);
+  if (!out.length) return console.log(`No provider in the hub's directory matches "${q}".`);
+  for (const v of out) {
+    console.log(`${v.name}${v.company && v.company !== v.name ? ` (${v.company})` : ""}${v.active ? "" : " · inactive"}`);
+    console.log(`  ${v.summary || "in the hub's directory"}`);
+    if (v.notes) console.log(`  Notes: ${v.notes}`);
+    if (v.phone || v.email) console.log(`  Contact: ${[v.phone, v.email].filter(Boolean).join(" · ")}`);
+    if (v.payee_aliases.length) console.log(`  Pays as: ${v.payee_aliases.join(" · ")}`);
+    if (v.charges.length) {
+      console.log(`  Charges in the books:`);
+      console.log(table(v.charges, [
+        { header: "date", value: (c) => c.date },
+        { header: "amount", value: (c) => usd(c.amount), right: true },
+        { header: "category", value: (c) => c.category || "—" },
+        { header: "property", value: (c) => c.property || "—" },
+        { header: "filed by", value: (c) => c.filed_by || "—" },
+      ]));
+    }
+    for (const t of v.tickets) console.log(`  Work order #${t.number} · ${t.property || "—"} · ${t.title} · ${t.status}`);
+    console.log("");
+  }
+}
+
+async function cmdCharge(flags) {
+  const amount = Number(flags.amount);
+  if (!flags.payee || !Number.isFinite(amount) || !flags.date) return fail("Usage: rentals charge --payee \"<bank payee or merchant>\" --amount N --date YYYY-MM-DD [--merchant M] [--card 1234] [--json]");
+  const R = await import("../lib/bank-alert-research.mjs");
+  const ref = {
+    transaction_id: typeof flags.transaction === "string" ? flags.transaction : null,
+    pending_transaction_id: null,
+    account_id: typeof flags.account === "string" ? flags.account : null,
+    account_mask: typeof flags.card === "string" ? flags.card : null,
+    amount: Math.abs(amount),
+    date: String(flags.date).slice(0, 10),
+    query: typeof flags.merchant === "string" ? flags.merchant : String(flags.payee),
+    description: String(flags.payee),
+    merchant_name: typeof flags.merchant === "string" ? flags.merchant : null,
+  };
+  const r = await R.researchCandidate(ref, { deadlineMs: 15000 });
+  if (flags.json) return print(r);
+  const summary = vendorSummary(r.hub);
+  console.log(`${usd(ref.amount)} to "${ref.description}" on ${ref.date}\n`);
+  console.log(summary ? `The hub: ${summary}.` : "The hub: no provider, work order or earlier filed charge ties this payee to the portfolio.");
+  if (r.hub?.providers?.[0]?.notes) console.log(`  Its notes: ${r.hub.providers[0].notes}`);
+  if (r.hub?.history?.length) console.log(`  Earlier charges: ${r.hub.history.map((h) => `${h.date} ${usd(h.amount)} (${h.category || "—"}, ${h.property || "—"})`).join("; ")}`);
+  if (r.books) console.log(`The books' entry: ${r.books.category || "—"}, ${r.books.property || "—"}${r.books.reviewed ? ", reviewed" : ""}.`);
+  if (r.receipts?.length) console.log(`Receipts with this total: ${r.receipts.map((x) => `${x.vendor} ${x.date} (${x.from_mailbox})`).join("; ")}`);
+  if (r.email?.length) console.log(`Your mail: ${r.email.map((e) => `"${e.subject}" from ${e.from}`).join("; ")}`);
+  const hm = r.household_mail;
+  if (hm) {
+    if (hm.hits.length) console.log(`Household mail: ${hm.hits.map((e) => `${e.mailbox}: "${e.subject}" from ${e.from}`).join("; ")}`);
+    else if (hm.searched.length) console.log(`Household mail: nothing in ${hm.searched.join(", ")}'s mailbox.`);
+    for (const n of hm.not_connected) console.log(`Not checked: ${n.mailbox}'s mailbox (${n.reason}).`);
+  }
+  if (r.memory?.length) console.log(`Memory: ${r.memory.slice(0, 3).map((m) => m.title || m.text).join(" · ")}`);
+  for (const n of r.notes || []) console.log(`(${n})`);
+}
+
 // ── Plumbing ────────────────────────────────────────────────────────────────
 
 const print = (v) => console.log(JSON.stringify(v, null, 2));
@@ -622,6 +717,12 @@ const HELP = `rentals — the rental portfolio's books, read-only.
   orders [--search Q] [--since D] [--until D] [--card 1234] [--min N] [--limit N]
   order <order-id>                        one Amazon order, line by line
   receipts [--search Q] [--vendor V] [--since D] [--card N] [--limit N]
+  vendor <name or bank payee>             a provider in the hub's directory: what it does,
+                                          which property, its charges and work orders
+  charge --payee P --amount N --date D [--merchant M] [--card 1234]
+                                          what explains one charge: the hub's vendor records,
+                                          the books, receipts, memory and every household
+                                          mailbox this machine can read (and which it can't)
   networks [home] [--section S[,S]] [--box NAME] [--settings] [--full] [--credentials]
            [--search TEXT] [--shared]     each home's network and equipment, from the hub's
                                           outlines (no name = the homes; --search finds a
@@ -641,6 +742,8 @@ const WHERE = `Where each answer comes from — two stores, one question.
     financial-transactions the ledger: source / classification / override / receipt
     tenants, leases        who lives where, on what terms, until when
     unit-availability      units, asking rent, when each next comes free
+    service-providers      the portfolio's vendors: payee aliases, trades, regions, notes
+    tickets, ticket-inbound work orders (property, provider, money) and vendor mail filed to them
   Written ONLY by the hub (sync, classifier, admin). This tool never writes.
 
   jori Supabase — THE EVIDENCE
@@ -681,6 +784,9 @@ async function main() {
     orders: () => cmdOrders(flags),
     order: () => cmdOrder(positional, flags),
     receipts: () => cmdReceipts(flags),
+    vendor: () => cmdVendor(positional, flags),
+    vendors: () => cmdVendor(positional, flags),
+    charge: () => cmdCharge(flags),
     networks: () => cmdNetworks(positional, flags),
     network: () => cmdNetworks(positional, flags),
     where: () => console.log(WHERE),

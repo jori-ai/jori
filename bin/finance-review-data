@@ -140,19 +140,48 @@ async function main() {
 
   // ── Records kept in the rental hub (Firestore) ──────────────────────────
   let reg = null, ledgerTxns = [], unitAvailability = [], tenants = [], leases = [], recurring = [], invoices = [], payouts = [];
+  let providers = [], tickets = [], hubMail = [];
   let ledgerError = null;
   try {
     const db = ledger.firestore();
     reg = await ledger.registry();
     const ledgerSince = [`${today.slice(0, 4)}-01-01`, dayAdd(today, -200)].sort()[0];
-    [ledgerTxns, unitAvailability, tenants, leases, recurring, invoices, payouts] = await Promise.all([
+    [ledgerTxns, unitAvailability, tenants, leases, recurring, invoices, payouts, providers, tickets, hubMail] = await Promise.all([
       ledger.loadTransactions({ since: ledgerSince, until: today }),
       db.list("unit-availability"), db.list("tenants"), db.list("leases"),
       db.list("expense-recurring"), db.list("billing-invoices"),
       // Only the not-yet-linked fallback needs these; without them the hub's own links still count.
       db.list("billing-payouts").catch(() => []),
+      // Who a charge paid, as the hub knows it: its provider directory, work
+      // orders and filed vendor mail (lib/rental-ledger.js vendorContext).
+      db.list("service-providers").catch(() => []),
+      db.list("tickets").catch(() => []),
+      db.list("ticket-inbound").catch(() => []),
     ]);
   } catch (e) { ledgerError = e.message; }
+  // The hub's records about a charge's payee, read once per charge. A charge
+  // paid to a provider in the hub's directory is the portfolio's, whatever
+  // card paid it (a contractor's charges on a personal card were once
+  // reported as unexplained).
+  const payeeIdx = ledger.indexByPayee(ledgerTxns);
+  const vendorMemo = new Map();
+  const vendorOf = (t) => {
+    if (!reg) return null;
+    if (!vendorMemo.has(t.transaction_id)) {
+      const source = { description: t.name || "", merchantName: t.merchant_name || null, date: t.date };
+      let vc = null;
+      try {
+        vc = ledger.vendorContext({ source, transactionIds: [t.transaction_id], providers, history: ledger.payeeRows(payeeIdx, source, providers), tickets, inbound: hubMail, tenants, properties: reg.properties, categories: reg.categoryById, regions: ledger.config().provider_regions || {}, accounts: reg.accounts, mask: acct(t.account_id).mask });
+      } catch { vc = null; }
+      vendorMemo.set(t.transaction_id, vc);
+    }
+    return vendorMemo.get(t.transaction_id);
+  };
+  // Only a record about the payee itself is worth a line; the paying card's
+  // owner is already how the review files a property card's charge.
+  const PAYEE_BASES = new Set(["provider_directory", "work_orders", "tenant"]);
+  const knowsPayee = (vc) => Boolean(vc && (vc.lane_basis || []).some((b) => PAYEE_BASES.has(b)));
+  const vendorLine = (t) => { const vc = vendorOf(t); const s = knowsPayee(vc) ? ledger.vendorSummary(vc) : null; return s ? ` The hub knows the payee: ${s}.` : ""; };
 
   // ── Bank facts + recorded facts (Supabase) ──────────────────────────────
   const T = BROKER.tables;
@@ -472,7 +501,7 @@ async function main() {
   // are kept out of spending, baselines and runway until answered — and said so.
   const unreviewed = posted.filter((t) => kindOf(t) === "unreviewed_large").sort((a, b) => amt(b) - amt(a));
   for (const t of unreviewed) {
-    const text = `${usd(amt(t))} left ${label(t.account_id)} on ${fmtD(t.date)} ("${who(t)}") and has not been classified; it is kept out of spending and runway until it is.`;
+    const text = `${usd(amt(t))} left ${label(t.account_id)} on ${fmtD(t.date)} ("${who(t)}") and has not been classified; it is kept out of spending and runway until it is.${vendorLine(t)}`;
     flag(inWin(t, wkStart) ? 86 : 52, "unreviewed-large", text, "Say what it was in the Questions tab.");
     ask(`txn:${t.transaction_id}`, `What was the ${usd(amt(t))} on ${fmtD(t.date)} from ${label(t.account_id)} ("${who(t)}")? (capital = an asset purchase or investment; expense = spending)`, `finance-facts txn ${t.transaction_id} --kind capital|expense|tax|transfer_external --note "..."`, [
       { label: "Capital: an asset purchase or investment", key: "capital" }, { label: "Expense: ordinary spending", key: "expense" }, { label: "Tax", key: "tax" }, { label: "A transfer to an account of mine that isn't linked", key: "transfer_external" }]);
@@ -801,10 +830,10 @@ async function main() {
       flag(75, "duplicate", `Two charges of about ${usd(a)} at ${who(t)} on ${fmtD(t.date)} and ${fmtD(dup.date)}.`);
     } else if (st && st.count >= 3 && a >= 200 && a > Math.max(3 * st.median, st.median + 3 * st.stdev)) {
       anomalies.unusual.push({ who: who(t), amount_fmt: usd(a), median_fmt: usd0(st.median), count: st.count, account: label(t.account_id) });
-      flag(72, "unusual", `${usd(a)} to ${who(t)} from ${label(t.account_id)} on ${fmtD(t.date)}; the median of its ${st.count} earlier charges is ${usd0(st.median)}.`);
+      flag(72, "unusual", `${usd(a)} to ${who(t)} from ${label(t.account_id)} on ${fmtD(t.date)}; the median of its ${st.count} earlier charges is ${usd0(st.median)}.${vendorLine(t)}`);
     } else if (!st && a >= 750 && t.category_primary !== "GOVERNMENT_AND_NON_PROFIT") {
       anomalies.new_merchant_large.push({ who: who(t), amount_fmt: usd0(a), date_fmt: fmtD(t.date), account: label(t.account_id) });
-      flag(65, "new-merchant", `${usd0(a)} to ${who(t)} (${fmtD(t.date)}, ${label(t.account_id)}) is the first charge from this merchant.`);
+      flag(65, "new-merchant", `${usd0(a)} to ${who(t)} (${fmtD(t.date)}, ${label(t.account_id)}) is the first charge from this merchant.${vendorLine(t)}`);
     }
   }
 
@@ -827,8 +856,13 @@ async function main() {
   const repayBusiness = [];
   for (const t of wk.filter((t) => out(t) && kindOf(t) === "expense")) {
     const g = gAt(t);
+    // A personal-card charge to a payee the hub ties to the portfolio is a
+    // candidate whatever Plaid called it: the hub's directory, not Plaid's
+    // category, says an HVAC contractor is property work.
+    const hubVendor = g.group === "personal" && amt(t) >= 50 ? vendorOf(t) : null;
     const candidate = ((g.group === "property" || g.group === "business") && PERSONAL_CATS.has(t.category_primary) && amt(t) >= 50)
-      || (g.group === "personal" && PROPERTY_CATS.has(t.category_primary) && amt(t) >= 100);
+      || (g.group === "personal" && PROPERTY_CATS.has(t.category_primary) && amt(t) >= 100)
+      || knowsPayee(hubVendor);
     if (!candidate) continue;
     // A person's verdict on this charge (finance-facts txn, recorded from their
     // answer) settles it; asking again put a question they had answered back in
@@ -851,6 +885,17 @@ async function main() {
         leakage.push({ ...row, direction: `filed to ${owner} in the books, paid from a ${g.group} account` });
         flag(50, "leakage", `${who(t)} ${usd(amt(t))} (${fmtD(t.date)}) was paid from ${label(t.account_id)} (${g.group}) but the books file it as ${owner}.`, `Move ${usd(amt(t))} to ${label(t.account_id)} from the ${owner} account that should have paid it.`);
       }
+      continue;
+    }
+    // The hub already knows the payee as the portfolio's (a provider in its
+    // directory, a work order, a tenant): not a question, a filing to-do, with
+    // the property its records name.
+    const vc = hubVendor;
+    if (knowsPayee(vc) && g.group === "personal") {
+      const prop = ledger.vendorProperty(vc);
+      leakage.push({ ...row, direction: `portfolio work paid from a personal account (${ledger.vendorSummary(vc)})` });
+      flag(58, "vendor-property", `${who(t)} ${usd(amt(t))} (${fmtD(t.date)}) on ${label(t.account_id)} paid ${ledger.vendorSummary(vc)}.`,
+        `File it in the hub (Financials → Transactions) under ${prop ? prop.name : "the property it was for"}: the hub leaves a personal card's charges as personal.`);
       continue;
     }
     // A personal card has no property of its own: say "one of the properties",
