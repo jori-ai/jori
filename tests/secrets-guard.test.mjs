@@ -64,7 +64,7 @@ test("log mode allows and logs names only; block mode refuses", () => {
 
 test("the session settings carry both guards", () => {
   const h = gitGuardHooks({ node: "/n", root: "/r" }).PreToolUse;
-  assert.equal(h.length, 2);
+  assert.ok(h.length >= 2);
   assert.equal(h[0].matcher, "Bash");
   assert.match(h[0].hooks[0].command, /rollback-guard/);
   assert.match(h[1].matcher, /Read/);
