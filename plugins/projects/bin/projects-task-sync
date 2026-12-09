@@ -5,7 +5,8 @@
 # Code only, no model. Un-sandboxed cron, because Google Tasks needs the network
 # and gog's keychain. The user's side wins: a task they tick off or delete
 # closes the project task, a title or date they change is adopted; a task Jori
-# added since the last run goes onto their list with its date.
+# added since the last run goes onto their list with its date. The user's own
+# changes are queued for the task-change turn, which this dispatches when some wait.
 
 PLUGIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 KERNEL_TOOLS="$(cd "$PLUGIN_DIR/../.." && pwd)"
@@ -17,5 +18,25 @@ RC=$?
 # Quiet when nothing moved: a line only when something changed or failed.
 if [ "$RC" -ne 0 ] || ! echo "$OUT" | grep -q '"created":0,"closed_by_user":0,"reopened_by_user":0,"adopted_edits":0,"pushed":0,"completed":0,"deleted":0,"detached":0,"relinked":0'; then
   echo "$(date '+%Y-%m-%d %H:%M:%S') [projects-task-sync] rc $RC: $OUT" >> "$JOBLOG"
+fi
+# The user's own task changes wait in data/projects/change-asks.json (lib/change-asks.js).
+# Code claims what is due; only then is the projects job's task-change turn dispatched, which
+# checks each change against the records and settles it or writes the question
+# (jobs/projects.md § The task-change turn). No healthy supervisor: the claim is released and
+# the next run tries again.
+if [ "$RC" -eq 0 ]; then
+  source "$KERNEL_TOOLS/agent/scripts/lib/webhook-auth.sh"   # dispatch_or_skip
+  "$JORI_NODE" "$PLUGIN_DIR/bin/projects" change-asks claim >/dev/null 2>>"$JOBLOG"
+  CRC=$?
+  if [ "$CRC" -eq 0 ]; then
+    if dispatch_or_skip '{"job": "projects", "task": "TASK CHANGES: the user changed tasks on their own list. Do § The task-change turn, nothing else in this playbook."}' projects; then
+      echo "$(date '+%Y-%m-%d %H:%M:%S') [projects-task-sync] task-change turn dispatched" >> "$JOBLOG"
+    else
+      "$JORI_NODE" "$PLUGIN_DIR/bin/projects" change-asks release >/dev/null 2>>"$JOBLOG"
+      echo "$(date '+%Y-%m-%d %H:%M:%S') [projects-task-sync] task-change turn not dispatched (no healthy supervisor); next run retries" >> "$JOBLOG"
+    fi
+  elif [ "$CRC" -ne 3 ]; then
+    echo "$(date '+%Y-%m-%d %H:%M:%S') [projects-task-sync] change-asks claim failed (exit $CRC)" >> "$JOBLOG"
+  fi
 fi
 exit "$RC"

@@ -53,6 +53,19 @@
 //   projects task work-result <pt-id> --kind code|pr|doc|note|research --summary "<…>" [--link <url>] [--failed]
 //   projects task work-budget [--json]   The project-work lane's share of the week so far.
 //   projects task sync [--dry-run]       Two-way sync with Google Tasks. Network: un-sandboxed only.
+//                                        The user's own ticks, deletions and re-dates are queued for
+//                                        the task-change turn (lib/change-asks.js), never asked at once.
+//
+// The task-change turn (jobs/projects.md § The task-change turn):
+//   projects change-asks claim           Code: claim what is due. Exit 0 some (dispatch the turn), 3 none.
+//   projects change-asks release         Put claimed items back (the dispatch failed).
+//   projects change-asks items           The claimed items (JSON) for the turn to check.
+//   projects change-asks settle <ref> --as done|dropped|reason --note "<what shows it>"
+//                                        The records answer it: recorded on the task, not asked.
+//   projects change-asks skip <ref> --note "<why>"    Not worth asking, nothing to record.
+//   projects change-asks send <ref> --text "<the question>"   Asked in the turn's words, with the
+//                                        code's options, through `choice send` and its gates.
+//   projects change-asks list            The latest items and what became of them.
 //
 // Outside updates (a tracker the project keeps elsewhere, e.g. a quotes board):
 //   projects update add --project <id> --text "<what changed>" [--source "<tracker>"]
@@ -163,29 +176,102 @@ function syncNow({ dryRun = false } = {}) {
 
 const fmtDay = (d) => { try { return new Date(`${d}T12:00:00Z`).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", timeZone: "UTC" }); } catch { return d; } };
 
+// The user's own task changes are queued, not asked at once (lib/change-asks.js):
+// the task-change turn checks each against the records, settles what they answer
+// and writes the question for the rest (jobs/projects.md § The task-change turn).
+// projects-task-sync dispatches that turn when something is waiting.
 function askAboutChanges(changes, names) {
-  const { spawnSync } = require("node:child_process");
-  const choice = installTools("bin", "choice");
-  for (const c of changes) {
-    const proj = names[c.project] ? ` (${names[c.project]})` : "";
-    let prompt, options;
-    if (c.kind === "completed") {
-      prompt = `You ticked off "${c.title}"${proj}. Did you finish it, or don't you need it any more?`;
-      options = ["Finished it", "Don't need it any more", "Something else|type it"];
-    } else if (c.kind === "deleted") {
-      prompt = `You took "${c.title}"${proj} off your list. Not needed any more, or already done?`;
-      options = ["Not needed any more", "Already done", "Keep it, that was a mistake"];
-    } else if (c.kind === "rescheduled") {
-      prompt = `You moved "${c.title}"${proj} from ${c.from ? fmtDay(c.from) : "no date"} to ${c.to ? fmtDay(c.to) : "no date"}. What changed?`;
-      options = ["Waiting on someone", "Ran out of time", "Plans changed", "Not a priority right now", "Something else|type it"];
-    } else continue;
-    const args = [choice, "send", "--kind", "project_task_change", "--ref", `${c.id}:${c.kind}`,
-      "--prompt", prompt, "--text", `${prompt}\n(project task · ${c.id} · ${c.kind})`,
-      "--channel", "questions", "--no-push", "--expires-h", String(30 * 24)];
-    for (const o of options) args.push("--option", o);
-    const r = spawnSync("python3", args, { encoding: "utf8", timeout: 60000 });
-    if (r.status !== 0) console.error(`projects: question for ${c.id} not sent: ${String(r.stderr || "").slice(0, 200)}`);
+  const ca = require(path.join(__dirname, "..", "lib", "change-asks.js"));
+  const s = ca.load();
+  const r = ca.queue(s, changes, names);
+  ca.save(s);
+  for (const k of r.known) console.error(`projects: not asking again about ${k.ref}: ${k.why}`);
+  return r;
+}
+
+// `projects change-asks …` — the task-change turn's commands.
+function changeAsksCmd(sub) {
+  const ca = require(path.join(__dirname, "..", "lib", "change-asks.js"));
+  const ref = args[2] && !args[2].startsWith("--") ? args[2] : null;
+  if (sub === "claim") {
+    // Code: claim what is due for one turn. Exit 0 = some claimed (dispatch the turn), 3 = none.
+    const s = ca.load(); const items = ca.claim(s); ca.save(s);
+    console.log(JSON.stringify({ claimed: items.length }));
+    return items.length ? 0 : 3;
   }
+  if (sub === "release") {
+    const s = ca.load(); const n = ca.release(s); ca.save(s);
+    console.log(JSON.stringify({ released: n }));
+    return 0;
+  }
+  if (sub === "items") {
+    const items = Object.values(ca.load().items).filter((it) => it.status === "claimed").map(ca.brief);
+    console.log(JSON.stringify(items, null, 1));
+    return 0;
+  }
+  if (sub === "list") {
+    for (const it of Object.values(ca.load().items).sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at))).slice(0, 40)) {
+      console.log(`${String(it.updated_at).slice(0, 16)}  ${it.status.padEnd(8)} ${it.ref.padEnd(28)} ${it.title}${it.note ? `  — ${it.note}` : ""}`.slice(0, 200));
+    }
+    return 0;
+  }
+  if (sub === "settle") {
+    // The records answer it: record that on the task (the same writes the chat agent makes
+    // for a tapped answer), and close the item. --as done|dropped|reason
+    const how = str("as"); const note = str("note");
+    if (!ref || !["done", "dropped", "reason"].includes(how) || !note) die("change-asks settle <ref> --as done|dropped|reason --note \"<what shows it, and when>\"");
+    const it = ca.load().items[ref];
+    if (!it || it.status !== "claimed") die(`${ref} is not waiting for this turn`);
+    // A re-date only gets its reason; a tick or deletion is done or dropped. Never close a task the user just moved.
+    if (it.kind === "rescheduled" ? how !== "reason" : how === "reason") die(`a ${it.kind} change is settled with --as ${it.kind === "rescheduled" ? "reason" : "done or dropped"}`);
+    const { spawnSync } = require("node:child_process");
+    const self = path.join(__dirname, "projects");
+    const sub2 = how === "done" ? ["task", "done", it.id, "--note", note] : how === "dropped" ? ["task", "drop", it.id, "--note", note] : ["task", "reason", it.id, "--kind", it.kind, "--text", note];
+    const r = spawnSync(process.execPath, [self, ...sub2, "--by", "change-asks"], { encoding: "utf8", timeout: 120000 });
+    if (r.status !== 0) die(`could not record it on the task: ${String(r.stderr || r.stdout).slice(0, 300)}`);
+    // Re-read after the child: the sync it ran may have queued other changes meanwhile.
+    const fresh = ca.load(); if (fresh.items[ref]) ca.mark(fresh.items[ref], "settled", { settled_as: how, note: note.slice(0, 300) });
+    ca.save(fresh);
+    console.log(JSON.stringify({ settled: ref, as: how }));
+    return 0;
+  }
+  if (sub === "skip") {
+    // Nothing worth asking and nothing to record (a routine one-day move).
+    const note = str("note");
+    if (!ref || !note) die("change-asks skip <ref> --note \"<why it is not worth asking>\"");
+    const s = ca.load(); const it = s.items[ref];
+    if (!it || it.status !== "claimed") die(`${ref} is not waiting for this turn`);
+    ca.mark(it, "skipped", { note: note.slice(0, 300) }); ca.save(s);
+    console.log(JSON.stringify({ skipped: ref }));
+    return 0;
+  }
+  if (sub === "send") {
+    // Ask it: the turn's own words, the code's options, the card's footer. Through `choice send`,
+    // so the question hold and the speak gate still judge it.
+    const text = str("text");
+    if (!ref || !text) die("change-asks send <ref> --text \"<the question, in your words>\"");
+    const it = ca.load().items[ref];
+    if (!it || it.status !== "claimed") die(`${ref} is not waiting for this turn`);
+    const { spawnSync } = require("node:child_process");
+    const choice = installTools("bin", "choice");
+    const argv = [choice, "send", "--kind", "project_task_change", "--ref", ref,
+      "--prompt", text, "--text", `${text}\n${ca.footer(it)}`,
+      "--channel", "questions", "--no-push", "--expires-h", String(30 * 24)];
+    for (const o of ca.optionsFor(it.kind)) argv.push("--option", o);
+    // Under the playbook's 600 s Bash limit, so the outcome is always written.
+    const r = spawnSync("python3", argv, { encoding: "utf8", timeout: 540000 });
+    if (r.status !== 0) die(`not sent: ${String(r.stderr || "").slice(-300)}`);
+    let out = {};
+    try { out = JSON.parse(String(r.stdout || "").trim() || "{}"); } catch { out = {}; }
+    const fresh = ca.load(); const cur = fresh.items[ref] || it; fresh.items[ref] = cur;
+    if (out.held) ca.mark(cur, "held", { held_by: out.by || null, verdict: out.verdict || null, note: String(out.reason || "").slice(0, 300) });
+    else ca.mark(cur, "asked", { message_id: out.message_id || null });
+    ca.save(fresh);
+    console.log(JSON.stringify({ ref, status: cur.status, ...(out.held ? { held_by: out.by, verdict: out.verdict, reason: out.reason } : { message_id: out.message_id || null }) }));
+    return 0;
+  }
+  die("usage: projects change-asks claim|release|items|list|settle <ref> --as done|dropped|reason --note …|skip <ref> --note …|send <ref> --text …");
+  return 1;
 }
 
 // A change to one of the user's tasks reaches their task list right away,
@@ -540,6 +626,7 @@ function main() {
   }
 
   if (cmd === "task") return taskCmd(args[1]);
+  if (cmd === "change-asks") return changeAsksCmd(args[1]);
 
   console.error("usage: projects gather|list|show|write-section|create|edit (see the header of this file)");
   return 1;
