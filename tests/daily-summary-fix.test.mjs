@@ -9,6 +9,9 @@
 //
 // Run: node --test tests/daily-summary-fix.test.mjs
 
+// Run against a made-up installation: the CLI names its waiting status awaiting_<owner_id>, and an
+// agent session carries the real JORI_OWNER_ID in its environment.
+import "./synthetic-instance.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
