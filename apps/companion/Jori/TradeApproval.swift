@@ -217,8 +217,27 @@ enum TradeApproval {
         return sig
     }
 
+    /// Thrown when the Touch ID / Face ID prompt was dismissed (Cancel, Esc,
+    /// or the system took it away). Nothing was signed, so nothing was placed.
+    static let canceled = NSError(domain: "TradeApproval", code: 4990, userInfo: [
+        NSLocalizedDescriptionKey: "\(biometryName) was canceled, so nothing was signed or placed."
+    ])
+
+    static var biometryName: String {
+        #if os(macOS)
+        return "Touch ID"
+        #else
+        return "Face ID"
+        #endif
+    }
+
     private static func error(_ what: String, _ e: Unmanaged<CFError>?) -> Error {
         let underlying = e?.takeRetainedValue()
+        if let ns = underlying.map({ $0 as Error as NSError }),
+           ns.domain == LAErrorDomain,
+           [LAError.userCancel.rawValue, LAError.systemCancel.rawValue, LAError.appCancel.rawValue].contains(ns.code) {
+            return canceled
+        }
         return NSError(domain: "TradeApproval", code: -1, userInfo: [
             NSLocalizedDescriptionKey: "\(what) failed: \(underlying.map(String.init(describing:)) ?? "unknown")"
         ])
@@ -424,12 +443,38 @@ enum TradeApproval {
         let (data, resp) = try await URLSession.shared.data(for: req)
         let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-            let msg = (json["error"] as? String) ?? "HTTP error"
+            // A 409 from /api/orders/approve may carry only {status: "already_executed"}.
+            let msg = (json["error"] as? String)
+                ?? (json["status"] as? String).map { "Already \($0.replacingOccurrences(of: "already_", with: ""))" }
+                ?? "HTTP error"
             let status = (resp as? HTTPURLResponse)?.statusCode ?? -1
             throw NSError(domain: "TradeApproval", code: status, userInfo: [NSLocalizedDescriptionKey: msg])
         }
         return json
     }
+}
+
+/// Approvals this app already settled or set aside in this run, so a late
+/// push or the "still waiting?" check on foreground never brings one back.
+///
+/// 2026-12-10: after a trade was approved with Touch ID, the Touch ID panel
+/// made the app inactive → active, which started the waiting-approvals check.
+/// It read the list while the trade was still pending, and finished after the
+/// sheet had closed, so the same (already approved) trade popped up again.
+/// Keys are "trade-<id>", "purchase-<id>", "action-<id>".
+@MainActor
+enum ApprovalMemory {
+    /// Approved or denied here: never surface again, hide from lists.
+    private static var settled: Set<String> = []
+    /// Closed without a decision: don't pop it up again by itself, but keep
+    /// it in Approvals › Pending approvals.
+    private static var closed: Set<String> = []
+
+    static func settle(_ key: String) { settled.insert(key); closed.remove(key) }
+    static func close(_ key: String) { closed.insert(key) }
+    static func isSettled(_ key: String) -> Bool { settled.contains(key) }
+    /// Whether opening it automatically (push, foreground check) is wrong.
+    static func shouldSkipAutoOpen(_ key: String) -> Bool { settled.contains(key) || closed.contains(key) }
 }
 
 extension Notification.Name {

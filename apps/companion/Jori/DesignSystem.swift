@@ -456,8 +456,11 @@ struct ApprovalButtons: View {
     let expired: Bool
     let onDeny: () -> Void
     let onApprove: () -> Void
+    /// Close without deciding (the request stays waiting). Nil hides it.
+    var onClose: (() -> Void)? = nil
 
     var body: some View {
+        VStack(spacing: 10) {
         HStack(spacing: 12) {
             Button(role: .destructive, action: onDeny) {
                 Text("Deny")
@@ -490,6 +493,15 @@ struct ApprovalButtons: View {
             .tint(expired ? Color.gray : JoriTheme.confirmed)
             .disabled(working || expired)
             .keyboardShortcut(.defaultAction)
+        }
+        if let onClose {
+            Button("Close without deciding", action: onClose)
+                .font(.subheadline)
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+                .disabled(working)
+                .keyboardShortcut(.cancelAction)
+        }
         }
         .animation(.snappy, value: working)
     }

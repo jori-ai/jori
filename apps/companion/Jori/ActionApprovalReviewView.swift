@@ -127,7 +127,11 @@ struct ActionApprovalReviewView: View {
                 working: working,
                 expired: expired,
                 onDeny: { Task { await resolve(r, approve: false) } },
-                onApprove: { Task { await resolve(r, approve: true) } }
+                onApprove: { Task { await resolve(r, approve: true) } },
+                onClose: {
+                    ApprovalMemory.close("action-\(approvalId)")
+                    onDone()
+                }
             )
             .padding(20)
         }
@@ -149,6 +153,7 @@ struct ActionApprovalReviewView: View {
         error = nil
         do {
             if approve { try await ActionApproval.approve(r) } else { try await ActionApproval.deny(r) }
+            ApprovalMemory.settle("action-\(approvalId)")
             onDone()
         } catch {
             self.error = error.localizedDescription

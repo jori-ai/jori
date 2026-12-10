@@ -1821,9 +1821,15 @@ struct ContentView: View {
         @MainActor
         private func checkWaitingApprovals() async {
             view.pendingApprovalCount = await PendingApprovals.count()
+            // Skip anything settled or closed in this run. Checked again after
+            // the fetch: the Touch ID panel itself makes the app inactive →
+            // active, so this check can read a trade as still pending and
+            // finish just after it was approved (2026-12-10: an approved trade popped back up).
             guard TradeApproval.isRegistered, view.pendingApproval == nil, !view.showPendingApprovals,
-                  let waiting = try? await TradeApproval.fetchPending(interactive: false).first,
-                  view.pendingApproval == nil
+                  let list = try? await TradeApproval.fetchPending(interactive: false),
+                  let waiting = list.first(where: { !ApprovalMemory.shouldSkipAutoOpen("trade-\($0.executionId)") }),
+                  view.pendingApproval == nil, !view.showPendingApprovals,
+                  !ApprovalMemory.shouldSkipAutoOpen("trade-\(waiting.executionId)")
             else { return }
             view.pendingApproval = waiting
         }
@@ -1846,7 +1852,13 @@ struct ContentView: View {
                 }
                 .onReceive(NotificationCenter.default.publisher(for: .openTradeApproval)) { note in
                     AppDelegate.pendingApprovalRequest = nil
-                    view.pendingApproval = note.object as? TradeApproval.Request
+                    // A push for a trade already approved or denied here never
+                    // reopens it; a closed one does (the person tapped it).
+                    guard let r = note.object as? TradeApproval.Request,
+                          !ApprovalMemory.isSettled("trade-\(r.executionId)"),
+                          view.pendingApproval?.id != r.id
+                    else { return }
+                    view.pendingApproval = r
                 }
                 // Don't depend on the push (2026-11-06): on launch and whenever
                 // the app comes forward, ask the trading web app for approvals
@@ -1904,14 +1916,15 @@ struct ContentView: View {
                 }
                 .onReceive(NotificationCenter.default.publisher(for: .openPurchaseApproval)) { note in
                     AppDelegate.pendingPurchaseId = nil
-                    if let id = note.object as? String { view.pendingPurchase = PurchaseApproval.Ref(id: id) }
+                    if let id = note.object as? String, !ApprovalMemory.isSettled("purchase-\(id)") { view.pendingPurchase = PurchaseApproval.Ref(id: id) }
                 }
                 // A push can be missed (Focus, swiped away). Whenever the app comes
                 // forward, surface any purchase still waiting on approval.
                 .onReceive(NotificationCenter.default.publisher(for: PurchaseApproval.didBecomeActive)) { _ in
                     guard view.pendingPurchase == nil, PurchaseApproval.isRegistered else { return }
                     Task {
-                        if let id = try? await PurchaseApproval.fetchPendingId(), view.pendingPurchase == nil {
+                        if let id = try? await PurchaseApproval.fetchPendingId(), view.pendingPurchase == nil,
+                           !ApprovalMemory.shouldSkipAutoOpen("purchase-\(id)") {
                             view.pendingPurchase = PurchaseApproval.Ref(id: id)
                         }
                     }
@@ -1919,12 +1932,13 @@ struct ContentView: View {
                 // Plugin-action approval: same shape as purchases (ActionApproval.swift).
                 .onReceive(NotificationCenter.default.publisher(for: .openActionApproval)) { note in
                     AppDelegate.pendingActionApprovalId = nil
-                    if let id = note.object as? String { view.pendingAction = ActionApproval.Ref(id: id) }
+                    if let id = note.object as? String, !ApprovalMemory.isSettled("action-\(id)") { view.pendingAction = ActionApproval.Ref(id: id) }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: PurchaseApproval.didBecomeActive)) { _ in
                     guard view.pendingAction == nil, ActionApproval.isRegistered else { return }
                     Task {
-                        if let id = try? await ActionApproval.fetchPendingId(), view.pendingAction == nil {
+                        if let id = try? await ActionApproval.fetchPendingId(), view.pendingAction == nil,
+                           !ApprovalMemory.shouldSkipAutoOpen("action-\(id)") {
                             view.pendingAction = ActionApproval.Ref(id: id)
                         }
                     }
