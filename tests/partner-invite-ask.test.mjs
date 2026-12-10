@@ -107,3 +107,109 @@ test("CLI: ask with no partner configured sends nothing (exit 5)", () => {
   assert.equal(r.status, 5, r.stderr);
   assert.match(r.stderr, /no partner configured/);
 });
+
+test("the partner counts as already invited only when one of our configured addresses is a guest on the event", () => {
+  const cfg = { ...L.config(), invite_email: "robin@example.com", partner_emails: ["robin@example.com", "robin.work@example.com"] };
+  assert.equal(L.partnerOnEvent({ event: { attendees: [{ email: "Robin@Example.com" }] } }, cfg), true);
+  assert.equal(L.partnerOnEvent({ attendees: [{ email: "robin.work@example.com", responseStatus: "declined" }] }, cfg), true);
+  assert.equal(L.partnerOnEvent({ event: { attendees: [{ email: "someone@example.com" }] } }, cfg), false);
+  assert.equal(L.partnerOnEvent({ event: {} }, cfg), false);
+  assert.equal(L.partnerOnEvent(null, cfg), null);
+  assert.equal(L.partnerOnEvent({ event: { attendees: [{ email: "robin@example.com" }] } }, { ...cfg, invite_email: "", partner_emails: [] }), false);
+  assert.deepEqual(L.cardRowIds({ message_id: "m1" }), ["m1"]);
+  assert.deepEqual(L.cardRowIds({}), []);
+});
+
+// The answer path against a calendar writer that refuses (as gog does when the
+// write would change nothing) and a gog stub that prints the event.
+function failingCalendarEnv(name, asksList) {
+  const dir = fs.mkdtempSync(path.join(tmp, `${name}-`));
+  const bin = path.join(dir, "bin");
+  fs.mkdirSync(bin, { recursive: true });
+  const calLog = path.join(dir, "cal.log");
+  fs.writeFileSync(path.join(bin, "jori-calendar"), `#!/bin/sh\nprintf '%s\\n' "$@" >> ${calLog}\necho "no updates provided" >&2\nexit 2\n`, { mode: 0o755 });
+  const gog = path.join(dir, "gog");
+  fs.writeFileSync(gog, [
+    "#!/bin/sh",
+    `printf '%s\\n' "$4" >> ${path.join(dir, "gog.log")}`,
+    'case "$4" in',
+    '  evOn) echo \'{"event":{"id":"evOn","attendees":[{"email":"robin@example.com","responseStatus":"needsAction"}]}}\' ;;',
+    '  evOff) echo \'{"event":{"id":"evOff","attendees":[{"email":"someone@example.com"}]}}\' ;;',
+    "  *) echo 'not found' >&2; exit 1 ;;",
+    "esac",
+  ].join("\n") + "\n", { mode: 0o755 });
+  const asks = path.join(dir, "asks.json");
+  fs.writeFileSync(asks, JSON.stringify({ asks: asksList }));
+  // An empty key keeps the card-closing step offline (lib/open-questions.mjs).
+  const env = { ...process.env, PARTNER_INVITE_ASKS_FILE: asks, PARTNER_INVITE_BIN_DIR: bin, PARTNER_INVITE_GOG_BIN: gog, SUPABASE_SERVICE_ROLE_KEY: "" };
+  return { env, asks, calLog, gogLog: path.join(dir, "gog.log") };
+}
+const future = () => new Date(Date.now() + 7 * 86400e3).toISOString();
+const openAsk = (ref, extra = {}) => ({ ref, event_id: ref, calendar: "primary", title: `Place ${ref}`, start: future(), when: "soon", asked_at: new Date().toISOString(), message_id: `msg-${ref}`, status: "asked", ...extra });
+const cliPath = path.join(here, "../bin/partner-invite-ask");
+const saved = (file) => Object.fromEntries(JSON.parse(fs.readFileSync(file, "utf8")).asks.map((a) => [a.ref, a]));
+
+test("CLI: a yes whose write changes nothing because the partner is already a guest is filed as invited", () => {
+  const t = failingCalendarEnv("on-event", [openAsk("evOn")]);
+  const r = spawnSync(process.execPath, [cliPath, "answer", "--ref", "evOn", "--yes", "--words", "yes. invite them"], { env: t.env, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.recorded, true);
+  assert.equal(out.invited, true);
+  assert.equal(out.already_on_event, true);
+  assert.equal(out.card_closed, 0); // offline here; live it marks the card's row answered
+  const a = saved(t.asks).evOn;
+  assert.equal(a.status, "answered");
+  assert.equal(a.answer, "yes");
+  assert.equal(a.answered_via, "on-event");
+  assert.ok(a.invited_at);
+  // It tried the guarded write first, with the user's words as the quote.
+  assert.match(fs.readFileSync(t.calLog, "utf8"), /--attendee-authorized\nAlex answered "yes\. invite them"/);
+});
+
+test("CLI: a failed write leaves the ask open when the partner is not on the event, or the event cannot be read", () => {
+  const t = failingCalendarEnv("off-event", [openAsk("evOff"), openAsk("evGone")]);
+  const off = spawnSync(process.execPath, [cliPath, "answer", "--ref", "evOff", "--yes"], { env: t.env, encoding: "utf8" });
+  assert.equal(off.status, 4);
+  assert.match(off.stderr, /calendar update failed \(exit 2\)/);
+  const gone = spawnSync(process.execPath, [cliPath, "answer", "--ref", "evGone", "--yes"], { env: t.env, encoding: "utf8" });
+  assert.equal(gone.status, 4);
+  const s = saved(t.asks);
+  assert.equal(s.evOff.status, "asked");
+  assert.equal(s.evGone.status, "asked");
+  assert.equal(s.evOff.invited_at, undefined);
+});
+
+test("CLI: a late answer to an ask already answered keeps the first answer and reports it settled", () => {
+  const t = failingCalendarEnv("late", [openAsk("evDone", { status: "answered", answer: "no", answered_at: new Date().toISOString() })]);
+  const r = spawnSync(process.execPath, [cliPath, "answer", "--ref", "evDone", "--yes"], { env: t.env, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.already_answered, true);
+  assert.equal(out.answer, "no");
+  assert.equal(fs.existsSync(t.calLog), false); // no calendar write at all
+  assert.equal(saved(t.asks).evDone.answer, "no");
+});
+
+test("CLI: reconcile files a waiting ask whose event already lists the partner, and nothing else; it never writes the calendar", () => {
+  const past = { start: new Date(Date.now() - 3600e3).toISOString() };
+  const t = failingCalendarEnv("reconcile", [openAsk("evOn"), openAsk("evOff"), openAsk("evGone"), { ...openAsk("evPast"), ...past, ref: "evPast" }]);
+  const dry = spawnSync(process.execPath, [cliPath, "reconcile", "--dry-run"], { env: t.env, encoding: "utf8" });
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.deepEqual(JSON.parse(dry.stdout).filed, ["evOn"]);
+  assert.equal(saved(t.asks).evOn.status, "asked");
+  const r = spawnSync(process.execPath, [cliPath, "reconcile"], { env: t.env, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  const out = JSON.parse(r.stdout);
+  assert.deepEqual(out.filed, ["evOn"]);
+  assert.equal(out.read_failed, 1);
+  const s = saved(t.asks);
+  assert.equal(s.evOn.status, "answered");
+  assert.equal(s.evOn.answered_via, "reconcile");
+  assert.equal(s.evOff.status, "asked");
+  assert.equal(s.evGone.status, "asked");
+  assert.equal(s.evPast.status, "asked");
+  assert.equal(fs.existsSync(t.calLog), false);
+  // The past reservation's event is never read.
+  assert.doesNotMatch(fs.readFileSync(t.gogLog, "utf8"), /evPast/);
+});
