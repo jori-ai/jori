@@ -50,7 +50,7 @@ struct JoriApp: App {
                     // turned the session down, not when the network failed.
                     #if os(macOS)
                     // A Mac has no lock screen, so the splash is the one
-                    // opening screen: hold it long enough to see the orb roll.
+                    // opening screen: hold it long enough to see the orb turn.
                     try? await Task.sleep(for: .seconds(1.6))
                     #endif
                     if SupabaseManager.hasStoredSession {

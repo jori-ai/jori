@@ -340,8 +340,8 @@ struct JoriCommands: Commands {
 /// holds still under Reduce Motion.
 struct JoriMark: View {
     var size: CGFloat = 132
-    /// How far the orb has rolled. Only the splash rolls it; everywhere else
-    /// it sits upright.
+    /// How far the orb has turned. Only `SpinningOrb` turns it; everywhere
+    /// else it sits upright.
     var roll: Angle = .zero
     /// 0...1: a highlight at the top-left that stays put while the orb turns
     /// under it, the way light sits on glass. The art has its own highlight
@@ -410,7 +410,7 @@ struct JoriBackdrop: View {
 /// The launch splash, while the session is read from the Keychain. The orb
 /// starts exactly where the launch screen drew it (centred, 160 pt), so launch,
 /// splash and sign-in read as one moment; the name rises in underneath, and
-/// the orb starts rolling at once (see `RollingOrb`).
+/// the orb starts turning at once (see `SpinningOrb`).
 struct SplashView: View {
     static let markSize: CGFloat = 160
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -419,8 +419,7 @@ struct SplashView: View {
     var body: some View {
         ZStack {
             JoriBackdrop()
-            RollingOrb(size: Self.markSize)
-            // The name keeps its place under the centre while the orb rolls.
+            SpinningOrb(size: Self.markSize)
             Color.clear
                 .frame(width: Self.markSize, height: Self.markSize)
                 .overlay(alignment: .bottom) {
@@ -445,29 +444,29 @@ struct SplashView: View {
     }
 }
 
-/// The Jori orb rolling like a glass marble in a shallow dish, seen from the
-/// side: it eases out of rest, rocks from side to side with a slow wander,
-/// climbs a little as it leaves the middle, and turns by exactly the distance
-/// it has travelled, so the face tips over as it goes. A contact shadow
-/// follows it along the dish. It starts at rest in the middle of its frame, so
-/// it takes over from a still mark without a jump, and gets moving within half
-/// a second: the opening screens are often up for only a moment. Under Reduce
-/// Motion it stays where it started.
-struct RollingOrb: View {
+/// The Jori orb turning slowly on its own axis, in place, like a glass marble
+/// spun on a table: it eases from rest into a steady spin (one turn every 6 s),
+/// so it takes over from a still mark without a jump, and is visibly turning
+/// within half a second because the opening screens are often up only briefly.
+/// The light on the glass stays put while the orb turns under it. Under Reduce
+/// Motion it holds still.
+struct SpinningOrb: View {
     var size: CGFloat = 132
-    /// The orb's radius in the art, as a share of the image's width (the
-    /// image has a transparent margin around the orb).
-    fileprivate static let orbRadius: CGFloat = 0.449
+    /// Seconds per full turn once up to speed.
+    private static let period: Double = 6
+    /// Seconds to come up to speed from rest.
+    private static let rampUp: Double = 0.5
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var started: Date?
 
     var body: some View {
         Group {
             if reduceMotion {
-                orb(Roll())
+                JoriMark(size: size)
             } else {
                 TimelineView(.animation) { ctx in
-                    orb(Roll(after: started.map { ctx.date.timeIntervalSince($0) } ?? 0, size: size))
+                    let t = started.map { ctx.date.timeIntervalSince($0) } ?? 0
+                    JoriMark(size: size, roll: Self.angle(after: t), glint: Self.glint(after: t))
                 }
             }
         }
@@ -475,53 +474,18 @@ struct RollingOrb: View {
         .onAppear { if started == nil { started = Date() } }
     }
 
-    private func orb(_ roll: Roll) -> some View {
-        ZStack {
-            // Where the orb touches the dish. It fades in as the orb starts
-            // to move: the launch image has no shadow to match.
-            Ellipse()
-                .fill(Color.black.opacity(0.45))
-                .frame(width: size * 0.5, height: size * 0.055)
-                .blur(radius: size * 0.03)
-                .offset(x: roll.x, y: size * (Self.orbRadius + 0.012) - roll.lift)
-                .opacity(roll.ease)
-            JoriMark(size: size, roll: roll.angle, glint: roll.glint)
-                .offset(x: roll.x, y: -roll.lift)
-        }
+    /// Turns travelled after `t` seconds: speeds up evenly over `rampUp`
+    /// (no jolt at the start), then turns at a steady rate.
+    private static func angle(after t: TimeInterval) -> Angle {
+        let t = max(0, t)
+        let speed = 2 * Double.pi / period
+        let radians = t < rampUp ? speed * t * t / (2 * rampUp) : speed * (t - rampUp / 2)
+        return .radians(radians)
     }
 
-    /// Where the orb is at one moment. The default is at rest in the centre,
-    /// which is also where every roll starts.
-    private struct Roll {
-        var x: CGFloat = 0
-        var lift: CGFloat = 0
-        var angle: Angle = .zero
-        var glint: Double = 0
-        var ease: Double = 0
-
-        init() {}
-
-        init(after seconds: TimeInterval, size: CGFloat) {
-            let t = max(0, seconds)
-            // Out of rest over the first 0.4 s, with no jump in position or
-            // speed, however soon the screen goes.
-            let u = min(1, t / 0.4)
-            ease = u * u * (3 - 2 * u)
-            // Two swings that never line up the same way twice: a pendulum's
-            // rock, with a slower drift on top. Together they stay within 1.
-            let swing = 0.72 * sin(t * 2 * .pi / 2.6) + 0.28 * sin(t * 2 * .pi / 4.1)
-            // The farthest it rolls from the centre, and the radius of the
-            // dish (the larger, the flatter), both in proportion to the orb.
-            let reach = size * 0.4
-            let dishRadius = size * 2.6
-            x = reach * CGFloat(ease * swing)
-            lift = x * x / (2 * dishRadius)
-            // Rolling without slipping: angle = distance / radius. Rolling
-            // right turns it clockwise.
-            let radians = Double(x / (size * RollingOrb.orbRadius))
-            angle = .radians(radians)
-            glint = min(1, abs(radians) / 0.45)
-        }
+    /// The fixed highlight fades in as the art's own highlight turns away.
+    private static func glint(after t: TimeInterval) -> Double {
+        min(1, max(0, t) / 1.2)
     }
 }
 
