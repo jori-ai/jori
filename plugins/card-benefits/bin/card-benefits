@@ -1,0 +1,124 @@
+#!/usr/bin/env node
+// card-benefits — the card benefits tracker (plugins/card-benefits).
+//
+// Usage:
+//   card-benefits sync [--dry-run] [--if-changed] [--today YYYY-MM-DD]
+//                                    rebuild usage and period status from the bank rows
+//   card-benefits status [--json]    every card: score, open credits, fees
+//   card-benefits open [--json]      what is open now, by last safe day
+//   card-benefits credits            [{id, left, ends}] for tools that know credits by alias (hotel-compare, hum)
+//   card-benefits review [--json]    unmatched credits, credits that never posted, possible clawbacks, proposals
+//   card-benefits report [--month YYYY-MM]   the monthly summary (text)
+//   card-benefits used <account> <benefit-slug> [--amount N] [--date YYYY-MM-DD] [--note "…"]
+//   card-benefits decide <transaction_id|fingerprint> assign <account> <benefit-slug> [--learn]
+//   card-benefits decide <transaction_id|fingerprint> dismiss [--note "…"]
+//   card-benefits catalog load <file>        write a catalog (products, benefits, rules)
+//   card-benefits catalog propose <file>     file it as proposals instead
+//   card-benefits accounts load <file>       write this installation's cards (see lib/catalog.mjs)
+//
+// Deterministic: no model is called. READ-ONLY on the bank tables; writes only cb_*.
+"use strict";
+const path = require("node:path");
+const fs = require("node:fs");
+const ROOT = path.join(__dirname, "..", "..", "..");
+require(path.join(ROOT, "lib", "load-env.js")).loadEnv();
+
+function args(argv) {
+  const pos = [];
+  const o = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith("--")) {
+      const k = a.slice(2);
+      const nx = argv[i + 1];
+      if (nx !== undefined && !nx.startsWith("--") && !["dry-run", "if-changed", "json", "learn"].includes(k)) { o[k] = nx; i++; } else o[k] = true;
+    } else pos.push(a);
+  }
+  return { pos, o };
+}
+
+const usd = (n) => `$${Number(n).toLocaleString("en-US", { minimumFractionDigits: Number(n) % 1 ? 2 : 0, maximumFractionDigits: 2 })}`;
+const fmtDay = (s) => new Date(`${s}T12:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+
+async function main() {
+  const { pos, o } = args(process.argv.slice(2));
+  const cmd = pos[0];
+  if (!cmd || o.help || cmd === "help") {
+    process.stdout.write(fs.readFileSync(__filename, "utf8").split("\n").filter((l) => l.startsWith("//")).slice(0, 22).map((l) => l.slice(3)).join("\n") + "\n");
+    return 0;
+  }
+  const E = await import(path.join(__dirname, "..", "lib", "engine.mjs"));
+  const C = await import(path.join(__dirname, "..", "lib", "catalog.mjs"));
+  const supa = require(path.join(ROOT, "lib", "supabase-rest.js"));
+  const today = o.today || new Date().toLocaleDateString("en-CA", { timeZone: require(path.join(ROOT, "lib", "instance.cjs")).instanceValue("home_timezone") || undefined });
+
+  if (cmd === "sync") {
+    const cfg = require(path.join(ROOT, "lib", "instance.cjs")).localConfig("card-benefits", require(path.join(__dirname, "..", "config.defaults.json")));
+    const r = await E.sync({ today, historyMonths: Number(cfg.history_months) || 24, dryRun: !!o["dry-run"], ifChanged: !!o["if-changed"], log: (s) => console.error(s) });
+    console.log(JSON.stringify(r.summary || r, null, 1));
+    return 0;
+  }
+  if (cmd === "catalog") {
+    const file = pos[2];
+    if (!file) throw new Error("catalog load|propose <file>");
+    const c = JSON.parse(fs.readFileSync(file, "utf8"));
+    const r = pos[1] === "propose" ? await C.proposeCatalog(c, { request: supa.request }) : pos[1] === "load" ? await C.loadCatalog(c, { request: supa.request }) : null;
+    if (!r) throw new Error("catalog load|propose <file>");
+    console.log(JSON.stringify(r));
+    return 0;
+  }
+  if (cmd === "accounts" && pos[1] === "load") {
+    const r = await C.loadAccounts(JSON.parse(fs.readFileSync(pos[2], "utf8")), { request: supa.request });
+    console.log(JSON.stringify(r, null, 1));
+    return r.missing_masks.length || r.unknown_benefits?.length ? 2 : 0;
+  }
+  if (cmd === "used") {
+    const A = await import(path.join(__dirname, "..", "lib", "actions.mjs"));
+    const [, account, slug] = pos;
+    if (!account || !slug) throw new Error("used <account> <benefit-slug>");
+    await A.markUsed({ account, benefit: slug, amount: o.amount ?? 0, date: o.date || today, note: o.note || null, by: o.by || "owner", today });
+    console.log(`Recorded ${slug} on ${account} (${o.date || today}).`);
+    return 0;
+  }
+  if (cmd === "decide") {
+    const A = await import(path.join(__dirname, "..", "lib", "actions.mjs"));
+    const [, ref, decision, account, slug] = pos;
+    const v = await E.view({ today });
+    const row = v.unmatched.find((u) => u.transaction_id === ref || u.fingerprint === ref);
+    if (!row) throw new Error(`${ref} is not an unmatched credit from the last run`);
+    await A.decide({ row, decision, account: account || row.account_id, benefit: slug, learn: !!o.learn, note: o.note || null, by: o.by || "owner", today });
+    console.log(`Decided: ${decision}${slug ? ` → ${slug}` : ""}.`);
+    return 0;
+  }
+
+  const v = await E.view({ today });
+  if (cmd === "credits") { console.log(JSON.stringify(E.legacyCredits(v))); return 0; }
+  if (cmd === "status") {
+    if (o.json) { console.log(JSON.stringify({ today, totals: v.totals, cards: v.cards.map((c) => ({ id: c.id, nickname: c.nickname, product: c.product?.name, score: c.score, fees: c.fees })) }, null, 1)); return 0; }
+    console.log(`Card benefits, ${today}: ${v.totals.pct ?? "–"}% used this year (${usd(v.totals.captured)} of ${usd(v.totals.entitled)}), ${usd(v.totals.lost)} lost, ${usd(v.totals.open)} open.`);
+    for (const c of v.cards) console.log(`  ${c.nickname.padEnd(22)} ${String(c.score.pct ?? "–").padStart(5)}%  ${usd(c.score.captured)} of ${usd(c.score.entitled)}`);
+    return 0;
+  }
+  if (cmd === "open") {
+    const rows = v.open.filter((r) => r.counts && r.remaining > 0);
+    if (o.json) { console.log(JSON.stringify(rows.map((r) => ({ card: r.card.nickname, benefit: r.benefit?.title, remaining: r.remaining, last_safe_day: r.last_safe_day, ends: r.period_end, usage_plan: r.settings.usage_plan || null, state: r.state })), null, 1)); return 0; }
+    for (const r of rows) console.log(`${fmtDay(r.last_safe_day)}  ${usd(r.remaining).padStart(7)}  ${r.card.nickname}: ${r.benefit?.title}${r.state === "not_enrolled" ? " (enroll first)" : ""}`);
+    return 0;
+  }
+  if (cmd === "review") {
+    const out = { unmatched: v.unmatched, flags: v.flags, proposals: v.proposals.map((p) => ({ id: p.id, kind: p.kind, title: p.title, found_by: p.found_by })) };
+    if (o.json) { console.log(JSON.stringify(out, null, 1)); return 0; }
+    for (const u of v.unmatched) console.log(`unmatched  ${u.date} ${usd(u.amount)} ${u.mask || ""} ${u.name}  [${u.transaction_id}]`);
+    for (const f of v.flags) console.log(`${f.kind}  ${f.date} ${usd(f.amount)} ${f.benefit_id} ${f.merchant || ""}`);
+    for (const p of out.proposals) console.log(`proposal #${p.id}  ${p.kind}  ${p.title}`);
+    return 0;
+  }
+  if (cmd === "report") {
+    const R = await import(path.join(__dirname, "..", "lib", "report.mjs"));
+    console.log(R.monthlyReport(v, { month: o.month || null }));
+    return 0;
+  }
+  throw new Error(`unknown command ${cmd}`);
+}
+
+main().then((code) => process.exit(code || 0), (err) => { console.error(`card-benefits: ${err.message}`); process.exit(1); });

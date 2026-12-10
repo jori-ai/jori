@@ -1,0 +1,722 @@
+{
+ "_doc": "Starter catalog of common US cards for the card-benefits plugin. Terms as of the verified_at date; the plugin files these as proposals on a new install, and the pre-fee review and card news keep them current. Amounts are per period.",
+ "products": [
+  {
+   "id": "chase-sapphire-reserve",
+   "issuer": "Chase",
+   "name": "Sapphire Reserve",
+   "network": "Visa",
+   "source_url": "https://creditcards.chase.com/rewards-credit-cards/sapphire/reserve",
+   "fees": [
+    {
+     "from": "2016-08-01",
+     "to": "2025-10-25",
+     "fee": 550
+    },
+    {
+     "from": "2025-10-26",
+     "fee": 795
+    }
+   ],
+   "benefits": [
+    {
+     "slug": "travel",
+     "title": "Travel credit",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2016-08-01",
+       "amount": 300,
+       "period_type": "cardmember_year",
+       "verified_at": "2026-12-10",
+       "terms": "Any travel purchase; posts automatically"
+      }
+     ],
+     "rules": [
+      {
+       "side": "credit",
+       "pattern": "travel credit"
+      }
+     ]
+    },
+    {
+     "slug": "edit",
+     "title": "The Edit hotels (prepaid, 2+ nights)",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2025-06-23",
+       "amount": 500,
+       "period_type": "annual_calendar",
+       "verified_at": "2026-12-10",
+       "attribution": "purchase_date",
+       "safe_use_days": 7,
+       "terms": "Prepaid 2+ night stays booked through The Edit by Chase Travel"
+      }
+     ],
+     "rules": [
+      {
+       "side": "credit",
+       "pattern": "\\bedit\\b.*credit|credit.*\\bedit\\b"
+      }
+     ],
+     "aw_label": "Hotel Credit for The Edit"
+    },
+    {
+     "slug": "chase-travel-hotels",
+     "title": "Select Chase Travel hotels",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2026-01-01",
+       "amount": 250,
+       "period_type": "annual_calendar",
+       "verified_at": "2026-12-10",
+       "attribution": "purchase_date",
+       "safe_use_days": 7,
+       "terms": "Prepaid 2+ nights at select hotels (IHG and others) through Chase Travel"
+      }
+     ],
+     "rules": [],
+     "aw_label": "Credit for select Chase Travel hotels"
+    },
+    {
+     "slug": "dining",
+     "title": "Exclusive Tables dining (OpenTable)",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2025-06-23",
+       "amount": 150,
+       "period_type": "semiannual",
+       "verified_at": "2026-12-10",
+       "terms": "Sapphire Reserve Exclusive Tables restaurants on OpenTable"
+      }
+     ],
+     "rules": [
+      {
+       "side": "credit",
+       "pattern": "dining credit"
+      }
+     ],
+     "aw_label": "Annual Dining Credit"
+    },
+    {
+     "slug": "stubhub",
+     "title": "StubHub and viagogo",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2025-06-23",
+       "amount": 150,
+       "period_type": "semiannual",
+       "verified_at": "2026-12-10",
+       "enrollment_required": true,
+       "terms": "Tickets on StubHub or viagogo; activation required"
+      }
+     ],
+     "rules": [
+      {
+       "side": "credit",
+       "pattern": "stubhub credit|viagogo credit"
+      }
+     ],
+     "aw_label": "Stubhub Credit"
+    },
+    {
+     "slug": "southwest",
+     "title": "Southwest flights via Chase Travel (2026 award)",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2026-01-01",
+       "amount": 500,
+       "period_type": "one_time",
+       "verified_at": "2026-12-10",
+       "to": "2027-12-31",
+       "terms": "Earned with $75k spend in 2025; valid through Dec 31 2027"
+      }
+     ],
+     "rules": [],
+     "aw_label": "Statement Credit for SWA"
+    },
+    {
+     "slug": "shops",
+     "title": "The Shops at Chase (2026 award)",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2026-01-01",
+       "amount": 250,
+       "period_type": "one_time",
+       "verified_at": "2026-12-10",
+       "to": "2027-12-31",
+       "terms": "Earned with $75k spend; valid through Dec 31 2027"
+      }
+     ],
+     "rules": [],
+     "aw_label": "Statement Credit for Shops at Chase"
+    },
+    {
+     "slug": "doordash",
+     "title": "DoorDash promos ($5 + two $10 a month)",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2025-06-23",
+       "amount": 25,
+       "period_type": "monthly",
+       "verified_at": "2026-12-10",
+       "safe_use_days": 1,
+       "terms": "DashPass promos applied at checkout"
+      }
+     ],
+     "rules": [
+      {
+       "side": "use",
+       "pattern": "doordash"
+      }
+     ]
+    },
+    {
+     "slug": "lyft",
+     "title": "Lyft in-app credit",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2025-06-23",
+       "amount": 10,
+       "period_type": "monthly",
+       "verified_at": "2026-12-10",
+       "safe_use_days": 1,
+       "terms": "Card added in the Lyft app"
+      }
+     ],
+     "rules": [
+      {
+       "side": "use",
+       "pattern": "\\blyft\\b"
+      }
+     ]
+    },
+    {
+     "slug": "peloton",
+     "title": "Peloton membership",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2025-06-23",
+       "amount": 10,
+       "period_type": "monthly",
+       "verified_at": "2026-12-10",
+       "enrollment_required": true
+      }
+     ],
+     "rules": [
+      {
+       "side": "credit",
+       "pattern": "peloton"
+      }
+     ]
+    },
+    {
+     "slug": "global-entry",
+     "title": "Global Entry / TSA PreCheck / NEXUS",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2016-08-01",
+       "amount": 120,
+       "period_type": "every_n_years",
+       "verified_at": "2026-12-10",
+       "period_n": 4
+      }
+     ],
+     "rules": [
+      {
+       "side": "credit",
+       "pattern": "global entry|tsa pre|nexus"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "chase-sapphire-preferred",
+   "issuer": "Chase",
+   "name": "Sapphire Preferred",
+   "network": "Visa",
+   "source_url": "https://creditcards.chase.com/rewards-credit-cards/sapphire/preferred",
+   "fees": [
+    {
+     "from": "2009-01-01",
+     "fee": 95
+    }
+   ],
+   "benefits": [
+    {
+     "slug": "hotel",
+     "title": "Chase Travel hotel credit",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2020-01-01",
+       "amount": 100,
+       "period_type": "cardmember_year",
+       "verified_at": "2026-12-10",
+       "attribution": "purchase_date",
+       "terms": "Hotel booked through Chase Travel (AwardWallet shows $100 for this card)"
+      }
+     ],
+     "rules": [
+      {
+       "side": "credit",
+       "pattern": "hotel credit"
+      }
+     ],
+     "aw_label": "Hotel Credit"
+    }
+   ]
+  },
+  {
+   "id": "amex-platinum",
+   "issuer": "American Express",
+   "name": "Platinum Card",
+   "network": "Amex",
+   "source_url": "https://www.americanexpress.com/us/credit-cards/card/platinum/",
+   "fees": [
+    {
+     "from": "2017-01-01",
+     "to": "2025-12-31",
+     "fee": 695
+    },
+    {
+     "from": "2026-01-01",
+     "fee": 895
+    }
+   ],
+   "benefits": [
+    {
+     "slug": "entertainment",
+     "title": "Digital entertainment",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2020-01-01",
+       "amount": 20,
+       "period_type": "monthly",
+       "verified_at": "2026-12-10",
+       "to": "2025-09-30"
+      },
+      {
+       "from": "2025-10-01",
+       "amount": 25,
+       "period_type": "monthly",
+       "verified_at": "2026-12-10",
+       "enrollment_required": true,
+       "terms": "Disney+, Hulu, ESPN+, NYT, Peacock, Paramount+, WSJ, YouTube, bought direct"
+      }
+     ],
+     "rules": [
+      {
+       "side": "credit",
+       "pattern": "digital entertainment credit"
+      }
+     ],
+     "aw_label": "Digital Entertainment Credit"
+    },
+    {
+     "slug": "uber",
+     "title": "Uber Cash ($15, $35 in December)",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2020-01-01",
+       "amount": 15,
+       "period_type": "monthly",
+       "verified_at": "2026-12-10",
+       "schedule": {
+        "12": 35
+       },
+       "safe_use_days": 1,
+       "terms": "Loaded to the Uber account; used in the Uber app (not on the statement)"
+      }
+     ],
+     "rules": []
+    },
+    {
+     "slug": "uber-one",
+     "title": "Uber One membership",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2026-01-01",
+       "amount": 120,
+       "period_type": "annual_calendar",
+       "verified_at": "2026-12-10"
+      }
+     ],
+     "rules": [
+      {
+       "side": "credit",
+       "pattern": "uber one credit"
+      }
+     ],
+     "aw_label": "Uber One Credit"
+    },
+    {
+     "slug": "hotel",
+     "title": "Fine Hotels + Resorts / Hotel Collection (prepaid)",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2025-07-01",
+       "amount": 300,
+       "period_type": "semiannual",
+       "verified_at": "2026-12-10",
+       "attribution": "purchase_date",
+       "safe_use_days": 7,
+       "terms": "Prepaid FHR or Hotel Collection via Amex Travel; Hotel Collection needs 2+ nights"
+      }
+     ],
+     "rules": [
+      {
+       "side": "credit",
+       "pattern": "hotel credit|fhr credit|amex travel.*credit"
+      }
+     ],
+     "aw_label": "Lodging Credit"
+    },
+    {
+     "slug": "resy",
+     "title": "Resy restaurants",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2025-07-01",
+       "amount": 100,
+       "period_type": "quarterly",
+       "verified_at": "2026-12-10",
+       "enrollment_required": true,
+       "attribution": "purchase_date"
+      }
+     ],
+     "rules": [
+      {
+       "side": "credit",
+       "pattern": "resy credit"
+      }
+     ],
+     "aw_label": "Resy Credit"
+    },
+    {
+     "slug": "lululemon",
+     "title": "lululemon",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2025-10-01",
+       "amount": 75,
+       "period_type": "quarterly",
+       "verified_at": "2026-12-10",
+       "enrollment_required": true,
+       "attribution": "purchase_date"
+      }
+     ],
+     "rules": [
+      {
+       "side": "credit",
+       "pattern": "lululemon credit"
+      }
+     ]
+    },
+    {
+     "slug": "airline",
+     "title": "Airline incidental fees (selected airline)",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2018-01-01",
+       "amount": 200,
+       "period_type": "annual_calendar",
+       "verified_at": "2026-12-10"
+      }
+     ],
+     "rules": [
+      {
+       "side": "credit",
+       "pattern": "airline fee credit|airline credit"
+      }
+     ],
+     "aw_label": "Airline Fee Credit"
+    },
+    {
+     "slug": "clear",
+     "title": "CLEAR+ membership",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2020-01-01",
+       "amount": 209,
+       "period_type": "annual_calendar",
+       "verified_at": "2026-12-10",
+       "to": "2025-12-31"
+      },
+      {
+       "from": "2026-01-01",
+       "amount": 219,
+       "period_type": "annual_calendar",
+       "verified_at": "2026-12-10"
+      }
+     ],
+     "rules": [
+      {
+       "side": "credit",
+       "pattern": "clear plus credit|clear\\+? credit"
+      }
+     ],
+     "aw_label": "CLEAR+ Credit"
+    },
+    {
+     "slug": "walmart-plus",
+     "title": "Walmart+ membership",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2022-01-01",
+       "amount": 12.95,
+       "period_type": "monthly",
+       "verified_at": "2026-12-10",
+       "terms": "Monthly Walmart+ paid with the card"
+      }
+     ],
+     "rules": [
+      {
+       "side": "credit",
+       "pattern": "^walmart",
+       "amount_min": 12.95,
+       "amount_max": 14.75
+      }
+     ]
+    },
+    {
+     "slug": "global-entry",
+     "title": "Global Entry / TSA PreCheck",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2017-01-01",
+       "amount": 120,
+       "period_type": "every_n_years",
+       "verified_at": "2026-12-10",
+       "period_n": 4
+      }
+     ],
+     "rules": [
+      {
+       "side": "credit",
+       "pattern": "global entry|tsa pre"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "amex-marriott-brilliant",
+   "issuer": "American Express",
+   "name": "Marriott Bonvoy Brilliant",
+   "network": "Amex",
+   "fees": [
+    {
+     "from": "2022-09-22",
+     "fee": 650
+    }
+   ],
+   "benefits": [
+    {
+     "slug": "dining",
+     "title": "Dining credit",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2022-09-22",
+       "amount": 25,
+       "period_type": "monthly",
+       "verified_at": "2026-12-10"
+      }
+     ],
+     "rules": [
+      {
+       "side": "credit",
+       "pattern": "brilliant dining credit"
+      }
+     ]
+    },
+    {
+     "slug": "free-night",
+     "title": "Free night award (85k)",
+     "kind": "certificate",
+     "versions": [
+      {
+       "from": "2022-09-22",
+       "amount": 1,
+       "period_type": "cardmember_year",
+       "verified_at": "2026-12-10",
+       "unit": "count",
+       "terms": "One 85k-point certificate after renewal"
+      }
+     ],
+     "rules": []
+    }
+   ]
+  },
+  {
+   "id": "citi-aa-executive",
+   "issuer": "Citi",
+   "name": "AAdvantage Executive",
+   "network": "Mastercard",
+   "fees": [
+    {
+     "from": "2023-01-01",
+     "to": "2025-07-26",
+     "fee": 595
+    },
+    {
+     "from": "2025-07-27",
+     "fee": 595
+    }
+   ],
+   "benefits": [
+    {
+     "slug": "avis-budget",
+     "title": "Avis / Budget prepaid rentals",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2025-07-27",
+       "amount": 120,
+       "period_type": "annual_calendar",
+       "verified_at": "2026-12-10",
+       "attribution": "purchase_date"
+      }
+     ],
+     "rules": [
+      {
+       "side": "credit",
+       "pattern": "\\b(avis|budget)\\b.*credit|credit.*\\b(avis|budget)\\b"
+      }
+     ]
+    },
+    {
+     "slug": "global-entry",
+     "title": "Global Entry / TSA PreCheck",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2015-01-01",
+       "amount": 120,
+       "period_type": "every_n_years",
+       "verified_at": "2026-12-10",
+       "period_n": 5
+      }
+     ],
+     "rules": [
+      {
+       "side": "credit",
+       "pattern": "global entry|tsa pre"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "capital-one-venture-x",
+   "issuer": "Capital One",
+   "name": "Venture X",
+   "network": "Visa",
+   "fees": [
+    {
+     "from": "2021-11-01",
+     "fee": 395
+    }
+   ],
+   "benefits": [
+    {
+     "slug": "travel",
+     "title": "Capital One Travel credit",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2021-11-01",
+       "amount": 300,
+       "period_type": "cardmember_year",
+       "verified_at": "2026-12-10",
+       "attribution": "purchase_date",
+       "terms": "Bookings through Capital One Travel"
+      }
+     ],
+     "rules": [
+      {
+       "side": "credit",
+       "pattern": "travel credit|capital one travel"
+      }
+     ]
+    },
+    {
+     "slug": "global-entry",
+     "title": "Global Entry / TSA PreCheck",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2021-11-01",
+       "amount": 120,
+       "period_type": "every_n_years",
+       "verified_at": "2026-12-10",
+       "period_n": 4
+      }
+     ],
+     "rules": [
+      {
+       "side": "credit",
+       "pattern": "global entry|tsa pre"
+      }
+     ]
+    }
+   ]
+  },
+  {
+   "id": "jetblue-premier",
+   "issuer": "Barclays",
+   "name": "JetBlue Premier",
+   "network": "Mastercard",
+   "fees": [
+    {
+     "from": "2025-01-01",
+     "fee": 499
+    }
+   ],
+   "benefits": [
+    {
+     "slug": "trueblue-travel",
+     "title": "TrueBlue Travel hotels and cars",
+     "kind": "statement_credit",
+     "versions": [
+      {
+       "from": "2025-01-01",
+       "amount": 300,
+       "period_type": "annual_calendar",
+       "verified_at": "2026-12-10",
+       "attribution": "purchase_date"
+      }
+     ],
+     "rules": [
+      {
+       "side": "credit",
+       "pattern": "trueblue travel|paisly"
+      }
+     ]
+    }
+   ]
+  }
+ ]
+}
