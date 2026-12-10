@@ -40,6 +40,18 @@
 //               claim-check runs, so a dropped idea is not regenerated and
 //               re-judged every ideation cycle. Same override as Rules 1/10/11.
 //               Fail-open.
+//   Rule 14     the user already SETTLED this subject: answered a question
+//               about it, planned it in chat, ticked off or moved its task,
+//               reacted to a ping about it, or was told it, at any date (no
+//               window: the dedups above are 48-72 h and keyed to one idea, so
+//               a subject settled weeks earlier came back as a new idea and
+//               passed them). Retrieval over the durable settled index, the
+//               user's own chat and the wiki, then a model judges (Jev, then
+//               Sonnet/Opus; lib/hum-settled.mjs). supersedes_reason is NOT an
+//               override here: it is shown to the model as a claim to judge.
+//               Every verdict is logged to data/hum-settled-blocks.jsonl.
+//               Fail-open (embedder or model down → skipped, reported in
+//               settled_unchecked). Skipped with HUM_IDEAS_NO_EMBED=1.
 //   Step 6.5    claim-check per surviving idea: pass → write, rewrite/drop →
 //               refused with the correction, so the agent fixes and resubmits.
 //               Run this CLI from INSIDE the agent turn — claim-check's memory
@@ -54,7 +66,7 @@
 //
 // Usage:
 //   <ideas as JSONL or a JSON array on stdin> | hum-ideas-append [--dry-run] [--no-claim-check]
-// Stdout: {written:[id], rejected:[{id, rule, detail}], novelty_checked:bool[, venue_unchecked:[id]]}
+// Stdout: {written:[id], rejected:[{id, rule, detail}], novelty_checked:bool[, venue_unchecked:[id]][, settled_unchecked:[id]]}
 // Exit 0 always on a processed batch (rejections are data); 2 on unreadable input.
 // Env (tests): JORI_DATA_DIR, HUM_IDEAS_DUP_THRESHOLD, HUM_IDEAS_NO_EMBED=1, HUM_VENUE_HOOK_DIR,
 // HUM_IDEAS_CLAIM_CHECK (a stand-in claim-check), HUM_IDEAS_DROPPED_HOURS, HUM_IDEAS_DROPPED_THRESHOLD.
@@ -70,6 +82,7 @@ import { createRequire } from "node:module";
 import { loadTimeline, presenceProvider } from "../lib/claim-facts.mjs";
 import { lensOf } from "../lib/hum-ideas-scorecard.mjs";
 import { loadHook } from "../lib/ext-hooks.mjs";
+import { checkSettled, describeMatch } from "../lib/hum-settled.mjs";
 
 import { installTools } from "../lib/root.cjs";
 // The installation's presence provider (claim-facts.mjs; lib/_ext/presence.mjs).
@@ -349,7 +362,7 @@ async function main() {
   }
 
   const written = [], rejected = [];
-  const accepted = [], venueUnchecked = [];
+  const accepted = [], venueUnchecked = [], settledUnchecked = [];
   let venueHook; // loaded on the first idea that names a place; null = none installed
   for (const idea of ideas) {
     const id = idea?.id || null;
@@ -398,6 +411,17 @@ async function main() {
         rejected.push({ id, rule: "rule-13-recently-dropped", detail: `cosine ${r13.sim.toFixed(3)} vs ${r13.best.id} ("${r13.best.subject}"), dropped by the truth gate ${String(r13.best.at || "").slice(0, 10)}: ${String(r13.best.reason || "").slice(0, 200)} — set supporting_data.supersedes_reason if it materially changed` });
         continue;
       }
+    }
+    // Rule 14 (see the header): the user already settled this subject, at any date.
+    if (useEmbed) {
+      const st = await checkSettled(
+        { text: claimCheckText(idea), lane: "ideas", kind: "idea", id, change_claim: sd.supersedes_reason || null },
+        { where: "append", dryRun: dry });
+      if (st.block && st.match) {
+        rejected.push({ id, rule: "rule-14-settled-subject", detail: `${describeMatch(st.match)}. ${OWNER} already settled this and nothing material changed${st.why ? ` (${st.why})` : ""}. Do not resubmit it. If something material did change (a new date, a changed booking, a new risk), say exactly what in supporting_data.supersedes_reason; it is judged against the records, not taken on trust.` });
+        continue;
+      }
+      if (!st.checked && String(st.reason || "").startsWith("fail-open")) settledUnchecked.push(id);
     }
     let venue;
     if (idea.venue) {
@@ -464,7 +488,7 @@ async function main() {
     written.push(id);
   }
 
-  process.stdout.write(JSON.stringify({ written, rejected, novelty_checked: noveltyChecked, ...(venueUnchecked.length ? { venue_unchecked: venueUnchecked } : {}), dry_run: dry }) + "\n");
+  process.stdout.write(JSON.stringify({ written, rejected, novelty_checked: noveltyChecked, ...(venueUnchecked.length ? { venue_unchecked: venueUnchecked } : {}), ...(settledUnchecked.length ? { settled_unchecked: settledUnchecked } : {}), dry_run: dry }) + "\n");
 }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {

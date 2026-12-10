@@ -2514,6 +2514,12 @@ async function cmdHumFeedback(args) {
   }
   console.log(`${c.green('Recorded')} reaction "${norm}" for ${pingId}`);
 
+  // The reaction settles the ping's subject from now on: written through to the
+  // durable settled index (lib/hum-settled-index.mjs) so the next "already
+  // settled?" check sees it at once. Best effort; the index also re-syncs from
+  // this ledger before every check.
+  try { require('../lib/hum-settled-index.mjs').noteFeedback(matchedEntry, { dir: path.dirname(HUM_FEEDBK) }); } catch {}
+
   // Dual-log write: a tapback/reaction-word reply ("helpful"/"skip"/"snooze"/
   // "more") used to only flip `reaction` on the matching hum-feedback.jsonl
   // row above. That left hum-responses.jsonl (overnight consolidation + same-

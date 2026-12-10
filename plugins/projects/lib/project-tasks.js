@@ -43,6 +43,17 @@ const LIB = path.join(__dirname, "..", "..", "..", "lib");
 const { installTools } = require(path.join(LIB, "root.cjs"));
 const { instance, instanceValue, localConfig } = require(path.join(LIB, "instance.cjs"));
 
+// A task the user ticked off, deleted, moved or closed in chat settles its
+// subject for the hum's "already settled?" check: written through to the
+// durable settled index (lib/hum-settled-index.mjs noteTask) the moment it is
+// recorded, so the next check sees it without waiting for a sync. Best effort,
+// never throws; the index also re-syncs from this ledger before every check.
+function noteSettledTask(t) {
+  // A ledger other than the installation's (a test's) has no index to write to.
+  if (process.env.PROJECTS_TASKS_FILE && !process.env.JORI_DATA_DIR) return;
+  try { require(path.join(LIB, "hum-settled-index.mjs")).noteTask(t); } catch { /* the index catches up on its next sync */ }
+}
+
 const OWNERS = ["user", "jori", "other"];
 const JORI_MODES = ["no", "autonomous", "needs_ok"];
 const SIZES = ["small", "medium", "large"];
@@ -279,6 +290,7 @@ function closeTask(ledger, id, { status, note, by, now = Date.now() }) {
   t.closed_by = by || "projects";
   t.close_note = String(note).trim();
   stamp(t, by, now);
+  if (t.closed_by === "user" || t.closed_by === "chat") noteSettledTask(t);
   return t;
 }
 
@@ -682,6 +694,7 @@ function syncGoogle(ledger, gt, { list = "@default", projectNames = {}, now = Da
         if (t.status === "open") {
           t.status = "dropped"; t.closed_at = iso; t.closed_by = "user"; t.close_note = "deleted from the task list";
           report.closed_by_user.push(t.id); change(t, "deleted", { due: t.due });
+          if (!dryRun) noteSettledTask(t);
         }
         t.gtask.detached = true;
         continue;
@@ -691,6 +704,7 @@ function syncGoogle(ledger, gt, { list = "@default", projectNames = {}, now = Da
       if (r.status === "completed" && s.status !== "completed" && t.status === "open") {
         t.status = "done"; t.closed_at = r.completed || iso; t.closed_by = "user"; t.close_note = "ticked off on the task list";
         snap(t, r); report.closed_by_user.push(t.id); change(t, "completed", { due: t.due });
+        if (!dryRun) noteSettledTask(t);
         continue;
       }
       if (r.status !== "completed" && s.status === "completed" && t.status !== "open") {
@@ -720,8 +734,10 @@ function syncGoogle(ledger, gt, { list = "@default", projectNames = {}, now = Da
           if (r.title && r.title !== t.title) t.title = r.title;
           const due = remoteDue(r);
           if (due && due !== t.due) {
-            if (t.due && t.due < today(now) && due > t.due) t.slips.push({ due: t.due, moved_to: due, at: today(now), by: "user" });
+            const slipped = t.due && t.due < today(now) && due > t.due;
+            if (slipped) t.slips.push({ due: t.due, moved_to: due, at: today(now), by: "user" });
             t.due = due;
+            if (slipped && !dryRun) noteSettledTask(t);
           }
           snap(t, r); report.adopted_edits.push(t.id);
           if (before.due !== t.due) change(t, "rescheduled", { from: before.due, to: t.due });

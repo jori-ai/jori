@@ -70,7 +70,8 @@ async function gate() {
     const t = setTimeout(() => resolve({ ...inputLabels(input), original: input.message, action: "send", verdict: "error", reason: "deadline", decision_id: null }), DEADLINE_MS + 5_000);
     t.unref();
   });
-  const d = await Promise.race([resolveFirst(input), backstop]);
+  // A dry run reaches the already-settled check too, which then writes nothing either.
+  const d = await Promise.race([resolveFirst(dry ? { ...input, dry_run: true } : input), backstop]);
 
   if (!dry) {
     appendLog(d);
@@ -122,7 +123,7 @@ function questions() {
   console.log(`questions since ${s.since}: ${s.considered} considered`);
   console.log(`  answered from the records: ${s.answered_by_records} (${pct}) · not sent ${s.not_sent}, answered instead ${s.answered_instead}`);
   console.log(`  asked: ${s.asked} (narrowed to the gap ${s.narrowed}, errors sent as written ${s.errors})`);
-  console.log(`  looked further: ${s.looked_further} · settled by looking: ${s.settled_by_looking}`);
+  console.log(`  looked further: ${s.looked_further} · settled by looking: ${s.settled_by_looking} · already settled by the user: ${s.settled_subject}`);
   console.log(`  answers the user withdrew: ${s.withdrawn}`);
   for (const [lane, L] of Object.entries(s.by_lane).sort((a, b) => b[1].considered - a[1].considered)) {
     console.log(`  ${lane}: ${L.considered} considered, ${L.answered_by_records} answered, ${L.asked} asked`);

@@ -315,7 +315,9 @@ console.log(JSON.stringify(v[Math.min(n, v.length - 1)]));
   }
   function appendAsync(dir, ideas, env) {
     return new Promise((resolve) => {
-      const child = spawn(process.execPath, [path.join(HERE, "../bin/hum-ideas-append")], { env: { ...process.env, JORI_DATA_DIR: dir, ...env } });
+      // HUM_SETTLED_OFF: Rule 14 (the already-settled check) reads the live chat and
+      // wiki and asks a model; these Rule 13 tests stub only the embedder.
+      const child = spawn(process.execPath, [path.join(HERE, "../bin/hum-ideas-append")], { env: { ...process.env, JORI_DATA_DIR: dir, HUM_SETTLED_OFF: "1", ...env } });
       let out = "";
       child.stdout.on("data", (c) => { out += c; });
       child.on("close", () => resolve(JSON.parse(out.trim().split("\n").pop())));

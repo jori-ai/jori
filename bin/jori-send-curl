@@ -728,6 +728,57 @@ except Exception: print("0")' 2>/dev/null)
     ;;
 esac
 
+# ─── Already settled? Role heads-ups ──────────────────────────────────────
+# A proactive message a role sends to the chat or questions channel (a heads-up,
+# a suggestion, a job's question) is checked against everything the user
+# already answered, planned, handled or was told, with no date limit
+# (bin/hum-settled gate → lib/hum-settled.mjs checkHeadsUp). Hum sends skip this
+# block: the resolve-first gate above runs the same check for them. Not a
+# heads-up, so not checked (headsUpScope): an answer in the conversation it was
+# asked in (--conversation), a send with no --intent (an answer to a request
+# handed over by the chat agent), a --skip-precheck alert, the chat agent's own
+# sends, a P1 mail pointer, a long-form digest pointer (--no-push),
+# private-data intents, reminders and watches the user set up, and the other
+# intents in HEADS_UP_EXEMPT. A settled
+# message is not sent (exit 0, with the {"suppressed":true} sentinel for
+# --capture-id callers) and the verdict is logged to data/hum-settled-blocks.jsonl
+# (`where: heads-up`). FAILS OPEN: any error, outage or the 45 s hard limit
+# (perl alarm around the gate) sends the message as written. Off: data/.hum-settled-off, or
+# JORI_SETTLED_GATE=0 for one call.
+HUM_SETTLED_GATE="${HUM_SETTLED_BIN:-$JORI_INSTALL_TOOLS/bin/hum-settled}"
+case "${INTENT:-}" in
+  hum:*) ;;
+  *)
+    if { [ "$CHANNEL" = "chat" ] || [ "$CHANNEL" = "questions" ]; } && [ -f "$HUM_SETTLED_GATE" ] && [ "${JORI_SETTLED_GATE:-1}" != "0" ]; then
+      _SETTLED_PRIV=0
+      if [ -n "${INTENT:-}" ] && _intent_in "$INTENT" "$PRIVATE_DATA_INTENTS $PRIVATE_HUM_INTENTS"; then _SETTLED_PRIV=1; fi
+      SETTLED_INPUT=$(python3 -c '
+import json, sys
+a = sys.argv
+print(json.dumps({"message": a[1], "intent": a[2], "channel": a[3], "agent": a[4],
+  "conversation": a[5] or None, "no_push": a[6] == "true", "private_intent": a[7] == "1",
+  "p1_message": a[8] or None, "question": a[9] == "true", "role": a[10] or None, "skip_precheck": a[11] == "true"}))
+' "$MESSAGE" "${INTENT:-}" "$CHANNEL" "$AGENT" "${CONVERSATION_FLAG:-}" "$NO_PUSH" "$_SETTLED_PRIV" "${P1_MESSAGE:-}" "${IS_QUESTION:-false}" "${ROLE_FLAG:-${AS_ROLE:-}}" "$SKIP_PRECHECK" 2>/dev/null)
+      if [ -n "$SETTLED_INPUT" ]; then
+        SETTLED_ARGS=(gate)
+        [ -n "$CAPTURE_ID_FILE" ] && SETTLED_ARGS+=(--capture-id "$CAPTURE_ID_FILE")
+        # Hard 45 s limit (perl alarm: macOS has no timeout(1)); killed = no output = send.
+        SETTLED_OUT=$(printf '%s' "$SETTLED_INPUT" | perl -e 'alarm shift; exec @ARGV' 45 "${JORI_NODE:-node}" "$HUM_SETTLED_GATE" "${SETTLED_ARGS[@]}" 2>/dev/null)
+        SETTLED_ACTION=$(printf '%s' "$SETTLED_OUT" | python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get("action") or "send")
+except Exception: print("send")' 2>/dev/null)
+        if [ "$SETTLED_ACTION" = "drop" ]; then
+          SETTLED_SAID=$(printf '%s' "$SETTLED_OUT" | python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get("said") or "")
+except Exception: print("")' 2>/dev/null)
+          echo "hum-settled: not sent — already settled (${SETTLED_SAID:-see \`hum-settled tail\`})" >&2
+          exit 0
+        fi
+      fi
+    fi
+    ;;
+esac
+
 # ─── Outbound precheck (architecture invariant) ───────────────────────────
 # Every agent-originated message to the user passes through outbound-precheck
 # unless the caller passes --skip-precheck. The precheck reads last 90 min of
