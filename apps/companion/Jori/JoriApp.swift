@@ -48,6 +48,11 @@ struct JoriApp: App {
                     // timeout with no signal. The check runs behind the app
                     // and sends the user to sign in only when the server
                     // turned the session down, not when the network failed.
+                    #if os(macOS)
+                    // A Mac has no lock screen, so the splash is the one
+                    // opening screen: hold it long enough to see the orb roll.
+                    try? await Task.sleep(for: .seconds(1.6))
+                    #endif
                     if SupabaseManager.hasStoredSession {
                         isSignedIn = true
                         if await SupabaseManager.sessionIsGone() {
