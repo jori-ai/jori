@@ -125,16 +125,24 @@
     },
     {
      "slug": "southwest",
-     "title": "Southwest flights via Chase Travel (2026 award)",
+     "title": "Southwest flights via Chase Travel ($75k-spend award)",
      "kind": "statement_credit",
      "versions": [
       {
        "from": "2026-01-01",
+       "to": "2026-12-31",
        "amount": 500,
        "period_type": "one_time",
-       "verified_at": "2026-12-10",
+       "terms": "Award for 2025 spend; expires Dec 31 2026 (AwardWallet)",
+       "verified_at": "2026-12-10"
+      },
+      {
+       "from": "2027-01-01",
        "to": "2027-12-31",
-       "terms": "Earned with $75k spend in 2025; valid through Dec 31 2027"
+       "amount": 500,
+       "period_type": "one_time",
+       "terms": "Award for 2026 spend; valid through Dec 31 2027",
+       "verified_at": "2026-12-10"
       }
      ],
      "rules": [],
@@ -142,16 +150,24 @@
     },
     {
      "slug": "shops",
-     "title": "The Shops at Chase (2026 award)",
+     "title": "The Shops at Chase ($75k-spend award)",
      "kind": "statement_credit",
      "versions": [
       {
        "from": "2026-01-01",
+       "to": "2026-12-31",
        "amount": 250,
        "period_type": "one_time",
-       "verified_at": "2026-12-10",
+       "terms": "Award for 2025 spend; expires Dec 31 2026 (AwardWallet)",
+       "verified_at": "2026-12-10"
+      },
+      {
+       "from": "2027-01-01",
        "to": "2027-12-31",
-       "terms": "Earned with $75k spend; valid through Dec 31 2027"
+       "amount": 250,
+       "period_type": "one_time",
+       "terms": "Award for 2026 spend; valid through Dec 31 2027",
+       "verified_at": "2026-12-10"
       }
      ],
      "rules": [],
@@ -159,16 +175,26 @@
     },
     {
      "slug": "doordash",
-     "title": "DoorDash promos ($5 + two $10 a month)",
+     "title": "DoorDash promos (restaurant credit + two $10 a month)",
      "kind": "statement_credit",
      "versions": [
       {
        "from": "2025-06-23",
+       "to": "2026-09-30",
        "amount": 25,
        "period_type": "monthly",
-       "verified_at": "2026-12-10",
        "safe_use_days": 1,
-       "terms": "DashPass promos applied at checkout"
+       "terms": "$5 restaurant + two $10 non-restaurant promos; DashPass enrollment",
+       "verified_at": "2026-12-10"
+      },
+      {
+       "from": "2026-10-01",
+       "amount": 35,
+       "period_type": "monthly",
+       "safe_use_days": 1,
+       "terms": "$15 on any order + two $10 non-restaurant promos; DashPass enrollment",
+       "source_url": "https://www.nerdwallet.com/travel/news/chase-sapphire-reserve-doordash-credit-increase",
+       "verified_at": "2026-12-10"
       }
      ],
      "rules": [
