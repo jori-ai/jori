@@ -61,6 +61,7 @@ const catalog = {
     { benefit_id: "plat/resy", side: "credit", pattern: "resy credit" },
     { benefit_id: "plat/resy", side: "purchase", pattern: "\\bresy\\b(?!.*credit)", lag_days: 30 },
     { benefit_id: "plat/walmart", side: "credit", pattern: "^walmart", amount_min: 12.95, amount_max: 14.5 },
+    { benefit_id: "plat/walmart", side: "purchase", pattern: "walmart\\+", amount_min: 12.95, amount_max: 14.75, lag_days: 10 },
     { benefit_id: "plat/doordash", side: "use", pattern: "doordash" },
   ],
 };
@@ -138,7 +139,15 @@ test("period states and the score", () => {
 });
 
 test("a membership charge that reads like its credit is not a reversal", () => {
-  const txns = [tx("m1", "2026-12-03", 13.55, "Walmart"), tx("w1", "2026-12-04", -13.55, "Walmart")];
+  // Every month: the fee, then a day later the credit for the same amount.
+  const txns = [
+    tx("m0", "2026-11-03", 13.55, "Walmart", { merchant_name: "Walmart+" }), tx("w0", "2026-11-04", -13.55, "Walmart"),
+    tx("m1", "2026-12-03", 13.55, "Walmart", { merchant_name: "Walmart+" }), tx("w1", "2026-12-04", -13.55, "Walmart"),
+  ];
   const r = matchAccount({ account, txns, catalog, decisions: none, today: "2026-12-10" });
-  assert.deepEqual(r.usage.filter((u) => u.benefit_id === "plat/walmart").map((u) => u.amount), [13.55]);
+  assert.deepEqual(r.usage.filter((u) => u.benefit_id === "plat/walmart").map((u) => u.amount), [13.55, 13.55]);
+  // Without a purchase rule, the look-ahead alone keeps the fee from reading as a reversal.
+  const bare = { ...catalog, rules: catalog.rules.filter((x) => !(x.benefit_id === "plat/walmart" && x.side === "purchase")) };
+  const r2 = matchAccount({ account, txns, catalog: bare, decisions: none, today: "2026-12-10" });
+  assert.deepEqual(r2.usage.filter((u) => u.benefit_id === "plat/walmart").map((u) => u.amount), [13.55, 13.55]);
 });
