@@ -32,14 +32,15 @@ test("a span with an ampersand matches its escaped form and the fix is escaped",
   assert.ok(r.body.includes("Pay the Smith &amp; Sons &lt;final&gt; invoice"));
 });
 
-test("a span found twice or not at all becomes a note at the top, and the body is otherwise untouched", () => {
+test("a span found twice or not at all is reported back, never put in the email (2026-12-10)", () => {
   const twice = `<body><p>Call Sam today</p><p>Call Sam today</p></body>`;
   const r = applyReportFixes(twice, "Call Sam today → Call Sam tomorrow\nNot in the report at all → whatever here", { html: true });
   assert.equal(r.applied.length, 0);
   assert.equal(r.noted.length, 2);
-  assert.ok(r.body.startsWith("<body><div "), "the note is the first thing in the body");
-  assert.ok(r.body.includes("Where it says “Call Sam today”: Call Sam tomorrow"));
-  assert.equal(r.body.split("<p>Call Sam today</p>").length - 1, 2);
+  assert.ok(r.noted[0].includes("Where it says “Call Sam today”: Call Sam tomorrow"));
+  assert.equal(r.body, twice, "the body is untouched: no note box");
+  const shown = applyReportFixes(twice, "Call Sam today → Call Sam tomorrow", { html: true, notes: true });
+  assert.ok(shown.body.startsWith("<body><div ") && shown.body.includes("Corrections from the final check"), "notes: true brings the box back");
 });
 
 test("a short span is never swapped blindly", () => {
@@ -54,12 +55,15 @@ test("a line with no arrow is kept as a note; bullets and quotes are tolerated",
   assert.deepEqual(notes, ["Remove the stray fragment at the end"]);
 });
 
-test("plain text: swapped in place, unplaced fixes lead the text", () => {
+test("plain text: swapped in place, unplaced fixes reported back (shown only with notes: true)", () => {
   const body = "Hello,\nThe card was updated on Monday.\nThanks";
   const r = applyReportFixes(body, "The card was updated on Monday. → The card was updated on Friday.\nNothing like this → nothing", { html: false });
   assert.equal(r.applied.length, 1);
   assert.ok(r.body.includes("The card was updated on Friday."));
-  assert.ok(r.body.startsWith("Corrections from the final check before this was sent:\n- Where it says “Nothing like this”: nothing"));
+  assert.ok(!r.body.includes("Corrections from the final check"), "what cannot be placed stays out of the text");
+  assert.equal(r.noted.length, 1);
+  const shown = applyReportFixes(body, "Nothing like this → nothing", { html: false, notes: true });
+  assert.ok(shown.body.startsWith("Corrections from the final check before this was sent:\n- Where it says “Nothing like this”: nothing"));
 });
 
 test("no fixes leaves the body byte for byte", () => {
@@ -155,12 +159,12 @@ test("removing one line of an item keeps the item", () => {
   assert.ok(text.includes(RECITAL.title) && !text.includes("A recital in the main hall."));
 });
 
-test("a fix that cannot be placed still heads the email", () => {
+test("a fix that cannot be placed is reported back and kept out of the email", () => {
   // Both items share the venue line's words: the span is in two items, so it is not placed.
   const r = applyReportFixes(CITY_REPORT, "Riverside Concert Hall, Symphony Hall, Far City → Riverside Concert Hall, Far City\nNo such line in this report → x", { html: true });
   assert.equal(r.applied.length, 0);
   assert.equal(r.noted.length, 2);
-  assert.ok(r.body.startsWith('<div style="border:1px solid') && r.body.includes("Corrections from the final check before this was sent"), "the note leads the email");
+  assert.ok(!r.body.includes("Corrections from the final check"), "no note in the email");
   assert.equal(r.body.split("PM · Riverside Concert Hall, Symphony Hall, Far City ·").length - 1, 2, "both venue lines untouched");
 });
 
@@ -334,4 +338,14 @@ test("a report the gate corrects is delivered with the correction applied, never
   const fx = applyReportFixes(HTML, g.text, { html: true });
   assert.equal(fx.applied.length, 1);
   assert.ok(fx.body.includes("Dana told Sam, a guest"));
+});
+
+test("a removal that copies an item shown twice takes both copies out", () => {
+  const card = reportItem("<div>Daily Letter Commentary</div><div>letters.example</div>");
+  const body = `<body>${SECTION_OPEN}${reportItem("<h2>Daily Letter</h2><p>Rates rose sharply this week.</p>")}${card}${card}${SECTION_CLOSE}</body>`;
+  const r = applyReportFixes(body, "Daily Letter Commentary →", { html: true });
+  assert.equal(r.removed, 2);
+  assert.deepEqual(r.noted, []);
+  const text = htmlToText(r.body);
+  assert.ok(!text.includes("Daily Letter Commentary") && text.includes("Rates rose sharply"));
 });

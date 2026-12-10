@@ -273,8 +273,8 @@ async function send(a) {
   //
   // A report's corrections are APPLIED (lib/report-fixes.mjs): each "<what it
   // said> → <what it should say>" swaps into the body where the span is found
-  // exactly once, and any that cannot be placed head the email as a visible
-  // correction note. Until 2026-12-05 they were only "suggested fix shown in
+  // exactly once; any that cannot be placed are logged on the review and left
+  // out of the email (2026-12-10: correct the report, never comment on it). Until 2026-12-05 they were only "suggested fix shown in
   // the app", which stopped showing them on 2026-11-13, so all 147 flagged
   // reports went out with the error in them. SPEAK_GATE_REPORT_FIX=0 is the
   // old behaviour. For an email the judge must also name every part it did not
@@ -308,14 +308,19 @@ async function send(a) {
       }
       if (g.review) {
         gateReview = { ...g.review, original: `Subject: ${a.subject}\n\n${text.slice(0, 4000)}` };
-        // The check found the report wrong but withdrew its own correction: say
-        // so at the top rather than send the wrong line with nothing beside it.
+        // The check found the report wrong but withdrew its own correction.
+        // Until 2026-12-10 the finding headed the email as a "Flagged by the
+        // final check" box; the user: "the intent was to correct the email
+        // before it's sent, not to comment on it." So the finding is recorded
+        // on the review (the nightly audit reads it), never put in the email.
+        // SPEAK_GATE_REPORT_NOTES=1 brings the box back.
+        const SHOW_NOTES = process.env.SPEAK_GATE_REPORT_NOTES === "1";
         if (kind === "report" && g.verdict === "send" && process.env.SPEAK_GATE_REPORT_FIX !== "0") {
           const { withdrawnFinding, flagReport } = await import("../lib/report-fixes.mjs");
           const finding = withdrawnFinding(g.review);
           if (finding) {
-            a.body = flagReport(a.body, finding, { html });
-            gateReview.reason = `Report flagged before sending (its correction was withdrawn): ${gateReview.reason || ""}`.trim().slice(0, 300);
+            if (SHOW_NOTES) a.body = flagReport(a.body, finding, { html });
+            gateReview.reason = `Report sent as written; its correction was withdrawn (${SHOW_NOTES ? "flagged in the email" : "not shown in the email"}): ${finding} ${gateReview.reason || ""}`.trim().slice(0, 600);
           }
         }
         if (g.verdict === "rewrite") {
@@ -327,9 +332,11 @@ async function send(a) {
               gateReview.reason = `Report sent as written; suggested fix below. ${gateReview.reason || ""}`.trim();
             } else {
               const { applyReportFixes } = await import("../lib/report-fixes.mjs");
-              const fx = applyReportFixes(a.body, g.text, { html });
+              const fx = applyReportFixes(a.body, g.text, { html, notes: SHOW_NOTES });
               a.body = fx.body;
-              gateReview.reason = `Report corrected before sending: ${fx.applied.length} fixed in place, ${fx.noted.length} added as a note. ${gateReview.reason || ""}`.trim();
+              const left = fx.noted.length ? ` Not placed${SHOW_NOTES ? " (noted at the top)" : ", left out of the email"}: ${fx.noted.join(" | ").slice(0, 600)}.` : "";
+              gateReview.reason = `Report corrected before sending: ${fx.applied.length} fixed in place, ${fx.noted.length} not placed.${left} ${gateReview.reason || ""}`.trim();
+              if (fx.noted.length) console.error(`email-send: ${fx.noted.length} correction(s) could not be placed and were ${SHOW_NOTES ? "noted at the top" : "left out of the email"}: ${fx.noted.join(" | ").slice(0, 600)}`);
             }
           } else {
             a.body = g.text;

@@ -526,7 +526,7 @@ async function vetReport(input, r, records, deadline) {
   if (!changes.length && !notes.length && cleanCut) {
     return passed({ added_claim: false, added: [], contradicted: [], removals_only: true, ms: 0 });
   }
-  const corrected = applyReportFixes(input.message, r.message).body;
+  const corrected = applyReportFixes(input.message, r.message, { notes: true }).body; // vetted with what cannot be placed shown, so a correction the records do not back is still withdrawn and recorded (email-send leaves it out of the email either way)
   const findings = { reason: r.reason, checks: r.checks, sources: r.sources };
   const c = await checkRewrite({ original: input.message, rewrite: corrected, records, findings, deadline });
   const claims = c.ran ? [...c.added, ...c.contradicted.map((x) => `contradicted: ${x}`)] : [];
