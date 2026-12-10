@@ -522,6 +522,13 @@
        "pattern": "^walmart",
        "amount_min": 12.95,
        "amount_max": 14.75
+      },
+      {
+       "side": "purchase",
+       "pattern": "walmart\\+",
+       "amount_min": 12.95,
+       "amount_max": 14.75,
+       "lag_days": 10
       }
      ]
     },

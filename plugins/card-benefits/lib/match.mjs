@@ -11,10 +11,11 @@
 // What each bank row can be, checked in this order:
 //   1. a row the owner already decided on (cb_decisions, by fingerprint or id)
 //   2. money in matching a `credit` rule      → a credit (usage, posted)
-//   3. money out matching a `credit` rule that takes back an earlier credit
-//      of the same amount (within 90 days) → a reversal (negative usage)
-//   4. money out matching a `use` rule        → the use itself (a promo applied at checkout)
-//   5. money out matching a `purchase` rule   → a qualifying purchase (awaits its credit)
+//   3. money out matching a `use` rule        → the use itself (a promo applied at checkout)
+//   4. money out matching a `purchase` rule   → a qualifying purchase (awaits its credit)
+//   5. money out matching a `credit` rule that takes back an earlier credit of
+//      the same amount (within 90 days), with no same-amount credit following
+//      within a week → a reversal (negative usage)
 //   6. money in that is a card payment        → ignored
 //   7. money in that refunds an earlier purchase at the same merchant for the
 //      same amount → ignored (and, if that purchase earned a credit, a
@@ -107,17 +108,9 @@ export function matchAccount({ account, txns, catalog, decisions, today }) {
       unmatched.push({ account_id: account.id, transaction_id: t.transaction_id, fingerprint: fp, date: t.date, amount: money(-amt), name: t.name, merchant_name: t.merchant_name, mask });
       continue;
     }
-    // money out: a reversal only when it takes back an earlier credit of the
-    // same benefit for the same amount. A charge that merely reads like the
-    // credit (the Walmart+ membership fee, "Walmart", a day before its
-    // "Walmart" credit) is an ordinary purchase.
-    const rev = ruleHits(rules, t, "credit");
-    const taken = rev.length && credits.find((c) => !c.reversed && rev.some((r) => r.benefit_id === c.benefit_id) && money(-Number(c.t.amount)) === money(amt) && c.t.date <= t.date && addDays(c.t.date, 90) >= t.date);
-    if (taken) {
-      taken.reversed = true;
-      usage.push(mkUsage(account.id, taken.benefit_id, t.date, -money(amt), "posted", { credit_ref: t.transaction_id, note: "credit reversed" }));
-      continue;
-    }
+    // money out. A purchase or use rule wins: a membership fee that reads like
+    // its own credit ("Walmart" a day before the "Walmart" credit) is the
+    // purchase that earns it.
     const entry = { t };
     spend.push(entry);
     const use = ruleHits(rules, t, "use");
@@ -126,7 +119,19 @@ export function matchAccount({ account, txns, catalog, decisions, today }) {
       continue;
     }
     const q = ruleHits(rules, t, "purchase");
-    if (q.length) purchases.push({ t, benefit_id: q[0].benefit_id, rule: q[0], paired: false });
+    if (q.length) { purchases.push({ t, benefit_id: q[0].benefit_id, rule: q[0], paired: false }); continue; }
+    // A reversal takes back an earlier credit of the same benefit for the same
+    // amount (within 90 days), and no fresh credit of that amount follows
+    // within a week (which would make it the charge that earns that credit).
+    const rev = ruleHits(rules, t, "credit");
+    if (rev.length) {
+      const taken = credits.find((c) => !c.reversed && rev.some((r) => r.benefit_id === c.benefit_id) && money(-Number(c.t.amount)) === money(amt) && c.t.date <= t.date && addDays(c.t.date, 90) >= t.date);
+      const earns = posted.some((n) => n !== t && Number(n.amount) < 0 && money(-Number(n.amount)) === money(amt) && n.date >= t.date && n.date <= addDays(t.date, 7) && ruleHits(rules, n, "credit").length);
+      if (taken && !earns) {
+        taken.reversed = true;
+        usage.push(mkUsage(account.id, taken.benefit_id, t.date, -money(amt), "posted", { credit_ref: t.transaction_id, note: "credit reversed" }));
+      }
+    }
   }
 
   // Pair each credit with a qualifying purchase of the same benefit.
