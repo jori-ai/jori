@@ -36,6 +36,12 @@
 #   its "How to change it" section says where the sources are, how to rebuild
 #   and how a change may land.
 #
+# build-request --help (-h) prints the usage and queues nothing. Any other
+# word that starts with a dash is refused (exit 64) rather than queued as a
+# spec: on 2026-12-06 `build-request --help` was taken as the spec "--help" and
+# an Opus build ran on it. A spec that really starts with a dash goes after
+# `--`.
+#
 # Prints the request id. Exit 64 on bad usage.
 
 set -uo pipefail
@@ -43,6 +49,11 @@ set -uo pipefail
 source "$(dirname "$0")/../agent/scripts/lib/root.sh"
 Q="$JORI_INSTALL/data/build-queue"
 MAX_CHARS=6000
+
+USAGE='usage: build-request [--size small|large] [--repo <dir> [--record <work id>]] "<spec>" | build-request status'
+case "${1:-}" in
+  -h|--help|help) echo "$USAGE"; exit 0 ;;
+esac
 
 if [ "${1:-}" = "status" ]; then
   for state in pending held running done failed; do
@@ -65,6 +76,9 @@ while [ $# -gt 0 ]; do
       shift 2 ;;
     --repo) REPO="${2:-}"; shift 2 ;;
     --record) RECORD="${2:-}"; shift 2 ;;
+    -h|--help) echo "$USAGE"; exit 0 ;;
+    --) shift; break ;;
+    -?*) echo "build-request: unknown option $1 (the spec is plain text; put it after -- if it starts with a dash)" >&2; echo "$USAGE" >&2; exit 64 ;;
     *) break ;;
   esac
 done
@@ -99,7 +113,7 @@ if [ -n "$REPO" ]; then
 fi
 SPEC="${1:-}"
 if [ -z "${SPEC// /}" ]; then
-  echo 'usage: build-request [--size small|large] [--repo <dir> [--record <work id>]] "<spec>" | build-request status' >&2
+  echo "$USAGE" >&2
   exit 64
 fi
 if [ "${#SPEC}" -gt "$MAX_CHARS" ]; then
