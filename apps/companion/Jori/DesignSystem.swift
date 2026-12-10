@@ -340,9 +340,9 @@ struct JoriCommands: Commands {
 /// holds still under Reduce Motion.
 struct JoriMark: View {
     var size: CGFloat = 132
-    /// Turn the orb like a globe, so its face travels round it. Only
+    /// Turn the orb like a globe, so its eyes travel round it. Only
     /// `SpinningOrb` asks for this; everywhere else, and under Reduce Motion,
-    /// the face looks straight out.
+    /// the eyes look straight out.
     var turning = false
     /// The orb's coral-amber, matching the app icon.
     private static let glow = Color(red: 0xFF / 255, green: 0x8A / 255, blue: 0x5B / 255)
@@ -373,15 +373,16 @@ struct JoriMark: View {
             }
     }
 
-    /// Still: the art with the face painted on (also the launch image).
-    /// Turning: the same glass with the face left off, and the face drawn on
-    /// its surface each frame. The glass and its highlights never move.
+    /// Still: the art with the eyes painted on (also the launch image).
+    /// Turning: the same glass with the eyes left off, and the eyes drawn on
+    /// its surface each frame, with what shows through the glass and the
+    /// light on it. The glass and its highlights never move.
     @ViewBuilder private var orb: some View {
         if turning && !reduceMotion {
             Image("JoriOrb")
                 .resizable()
                 .scaledToFit()
-                .overlay { TurningFace() }
+                .overlay { TurningGlobe() }
         } else {
             Image("JoriFace")
                 .resizable()
@@ -390,31 +391,44 @@ struct JoriMark: View {
     }
 }
 
-/// The orb's face — two dot eyes and a crescent smile — carried round the orb
-/// as it turns about its upright axis, the way a country crosses a globe: it
-/// slides to the right, narrows as it nears the edge, goes round the back and
-/// comes in again from the left. Laid over the face-less art (`JoriOrb`), and
-/// measured from the art with the face (`JoriFace`), so before it starts to
-/// turn it sits exactly where the launch image has it.
+/// What turns on the orb while the glass and its light stay put: the two dot
+/// eyes on its surface, and a band of amber light lying round it like the
+/// wave in the art. The orb turns about its upright axis, the way a globe
+/// does, so the eyes slide to the right, narrow as they near the edge, and go
+/// round the back — where they still show through the glass, dimmer and soft,
+/// travelling the other way — before coming in again from the left. The band
+/// rises and falls as it passes, lit from the upper left like the art, and
+/// its far half shows through the glass as well.
 ///
-/// It eases from rest into the turn, so it takes over from the still launch
-/// image without a jump, and is visibly moving within half a second because
-/// the opening screens are often up only briefly.
-private struct TurningFace: View {
+/// Over that, three touches of light that do not turn: a crisp glint where
+/// the lamp reflects, a pale rim where the glass curves away, and a warm
+/// patch low on the far side where the light comes out again.
+///
+/// Laid over the eyeless art (`JoriOrb`), and measured from the art with the
+/// eyes (`JoriFace`). Before it starts to turn it draws the eyes alone,
+/// exactly where the launch image has them; the band and the drawn light fade
+/// in as it gets going. It eases from rest into the turn, so it takes over
+/// from the still launch image without a jump, and is visibly moving within
+/// half a second because the opening screens are often up only briefly.
+private struct TurningGlobe: View {
     /// Seconds per full turn once up to speed.
     private static let period: Double = 5.5
     /// Seconds to come up to speed from rest.
     private static let rampUp: Double = 0.5
-    /// 0..<1: how much the turn slows while the face is in front and hurries
-    /// while it is behind, so the orb is not blank for long. 0 turns evenly.
+    /// Seconds for the band and the drawn light to fade in.
+    private static let lightUp: Double = 0.8
+    /// 0..<1: how much the turn slows while the eyes are in front and hurries
+    /// while they are behind. 0 turns evenly.
     private static let linger: Double = 0.3
     @State private var started: Date?
 
     var body: some View {
         TimelineView(.animation) { ctx in
-            let turned = Self.angle(after: started.map { ctx.date.timeIntervalSince($0) } ?? 0)
+            let elapsed = started.map { ctx.date.timeIntervalSince($0) } ?? 0
+            let turned = Self.angle(after: elapsed)
+            let lit = Self.eased(elapsed / Self.lightUp)
             Canvas { context, canvasSize in
-                Self.draw(in: &context, size: canvasSize, turn: turned)
+                Self.draw(in: &context, size: canvasSize, turn: turned, lit: lit)
             }
         }
         .allowsHitTesting(false)
@@ -423,7 +437,7 @@ private struct TurningFace: View {
 
     /// Radians turned after `t` seconds: speeds up evenly over `rampUp` (no
     /// jolt at the start), then keeps going, a little slower each time the
-    /// face comes round to the front (see `linger`).
+    /// eyes come round to the front (see `linger`).
     private static func angle(after t: TimeInterval) -> Double {
         let t = max(0, t)
         let speed = 2 * Double.pi / period
@@ -431,23 +445,46 @@ private struct TurningFace: View {
         return even - linger * sin(even)
     }
 
-    // The face as it is painted in the art, in units of the orb's radius from
-    // its centre (x to the right, y down), measured from JoriFace@3x.
+    /// 0 up to 1 as `value` goes from 0 to 1, starting and ending gently.
+    private static func eased(_ value: Double) -> Double {
+        let v = max(0, min(1, value))
+        return v * v * (3 - 2 * v)
+    }
+
+    // The eyes as they are painted in the art, in units of the orb's radius
+    // from its centre (x to the right, y down), measured from JoriFace@3x.
 
     /// The orb's radius as a share of the image's width.
     private static let orbRadius: Double = 0.449
     private static let eyeRadius: Double = 0.0186
     private static let leftEye = (x: -0.326, y: -0.0935)
     private static let rightEye = (x: 0.338, y: -0.0935)
-    /// The smile is the sliver between two parabolas that meet at its ends.
-    private static let smileMidX: Double = 0.0065
-    private static let smileHalfWidth: Double = 0.165
-    private static let smileEndY: Double = 0.060
-    private static let smileLowY: Double = 0.1086
-    private static let smileThickness: Double = 0.0167
-    /// The art's warm cream, and the coral haze it paints round it.
+    /// The art's warm cream, the coral haze it paints round it, and its amber.
     private static let cream = Color(red: 0xFF / 255, green: 0xEC / 255, blue: 0xBA / 255)
     private static let haze = Color(red: 0xFF / 255, green: 0x6E / 255, blue: 0x5A / 255)
+    private static let amber = Color(red: 0xFF / 255, green: 0xB3 / 255, blue: 0x4D / 255)
+
+    // How strongly each thing shows, 0...1.
+
+    /// An eye seen through the glass from behind, against one in front.
+    private static let farEyeOpacity: Double = 0.5
+    /// The band's near half and its far half.
+    private static let nearBandOpacity: Double = 0.26
+    private static let farBandOpacity: Double = 0.15
+    private static let glintOpacity: Double = 0.9
+    private static let rimOpacity: Double = 0.22
+    private static let causticOpacity: Double = 0.2
+
+    // The band, in radians on the orb's surface.
+
+    /// The latitude its middle keeps to, below the eyes.
+    private static let bandLat: Double = -0.30
+    /// How far it swings above and below that, twice round the orb.
+    private static let bandSwing: Double = 0.20
+    /// A smaller swing once round, so the two halves of a turn differ.
+    private static let bandDrift: Double = 0.07
+    /// Half its width where it is neither swollen nor pinched.
+    private static let bandHalfWidth: Double = 0.075
 
     /// A place on the orb's surface, in radians: `lon` 0 faces the viewer and
     /// grows to the viewer's right, `lat` grows upward.
@@ -456,16 +493,15 @@ private struct TurningFace: View {
         var lat: Double
     }
 
-    /// One eye or the smile: its outline on the surface, and its middle.
+    /// One eye: its outline on the surface, and its middle.
     private struct Feature {
         var centre: SpherePoint
         var outline: [SpherePoint]
     }
 
-    private static let features: [Feature] = [
+    private static let eyes: [Feature] = [
         eye(x: leftEye.x, y: leftEye.y),
         eye(x: rightEye.x, y: rightEye.y),
-        smile(),
     ]
 
     /// The place on the front of the orb that the art shows at (x, y).
@@ -485,61 +521,144 @@ private struct TurningFace: View {
         return Feature(centre: onSphere(x: x, y: y), outline: outline)
     }
 
-    private static func smile() -> Feature {
-        let steps = 16
-        let depth = smileLowY - smileEndY
-        var outline: [SpherePoint] = []
-        // Along the upper edge, then back along the lower one.
-        for i in 0...steps {
-            outline.append(smilePoint(at: Double(i) / Double(steps), depth: depth - smileThickness / 2))
+    /// The orb as it sits in the canvas, turned by `turn` radians.
+    private struct Globe {
+        var midX: Double
+        var midY: Double
+        var radius: Double
+        var turn: Double
+
+        /// Where a surface point shows, seen from straight ahead: it keeps
+        /// its height and moves sideways with the sine of `seen`, its
+        /// longitude from the viewer after the turn. That is what narrows
+        /// things toward the edge, and it is the same on the far side, where
+        /// the sine brings them back the other way.
+        func point(seen: Double, lat: Double) -> CGPoint {
+            CGPoint(x: midX + radius * cos(lat) * sin(seen), y: midY - radius * sin(lat))
         }
-        for i in stride(from: steps - 1, to: 0, by: -1) {
-            outline.append(smilePoint(at: Double(i) / Double(steps), depth: depth + smileThickness / 2))
+
+        /// A point `inX`, `inY` radii from the centre (x right, y down).
+        func place(_ inX: Double, _ inY: Double) -> CGPoint {
+            CGPoint(x: midX + inX * radius, y: midY + inY * radius)
         }
-        return Feature(centre: onSphere(x: smileMidX, y: (smileEndY + smileLowY) / 2), outline: outline)
     }
 
-    /// A point `along` (0...1, left to right) a parabola through the smile's
-    /// two ends that dips `depth` below them in the middle.
-    private static func smilePoint(at along: Double, depth: Double) -> SpherePoint {
-        let u = 2 * along - 1
-        return onSphere(x: smileMidX + smileHalfWidth * u, y: smileEndY + depth * (1 - u * u))
-    }
-
-    /// Draws the face as seen from straight ahead once the orb has turned by
-    /// `turn` radians: each outline point keeps its height and moves sideways
-    /// with the sine of its longitude, which is what narrows the face toward
-    /// the edge. Points that have gone round the back are held at the edge, so
-    /// a feature crossing it is cut off there, and each feature fades out over
-    /// the last stretch before the edge, where the glass's bright rim is.
-    private static func draw(in context: inout GraphicsContext, size: CGSize, turn: Double) {
-        let side = Double(min(size.width, size.height))
-        let midX = Double(size.width) / 2
-        let midY = Double(size.height) / 2
-        let radius = side * orbRadius
+    /// An eye's outline on the near side of the orb, or on the far side if
+    /// `far`. Points that are on the other side are held at the edge, so an
+    /// eye crossing it is cut off there.
+    private static func outline(of eye: Feature, on globe: Globe, far: Bool) -> Path {
         let quarter = Double.pi / 2
-
-        for feature in features {
-            // 1 facing the viewer, 0 on the edge, negative behind.
-            let facing = cos(feature.centre.lon + turn) * cos(feature.centre.lat)
-            let fade = max(0, min(1, (facing - 0.04) / 0.3))
-            let opacity = fade * fade * (3 - 2 * fade)
-            if opacity <= 0 { continue }
-
-            var path = Path()
-            for (i, point) in feature.outline.enumerated() {
-                let lon = (point.lon + turn).remainder(dividingBy: 2 * Double.pi)
-                let seen = max(-quarter, min(quarter, lon))
-                let x = midX + radius * cos(point.lat) * sin(seen)
-                let y = midY - radius * sin(point.lat)
-                if i == 0 {
-                    path.move(to: CGPoint(x: x, y: y))
-                } else {
-                    path.addLine(to: CGPoint(x: x, y: y))
-                }
+        var path = Path()
+        for (i, point) in eye.outline.enumerated() {
+            let lon = (point.lon + globe.turn).remainder(dividingBy: 2 * Double.pi)
+            let seen: Double
+            if far {
+                seen = abs(lon) < quarter ? (lon < 0 ? -quarter : quarter) : lon
+            } else {
+                seen = max(-quarter, min(quarter, lon))
             }
-            path.closeSubpath()
-            let shape = path
+            let place = globe.point(seen: seen, lat: point.lat)
+            if i == 0 {
+                path.move(to: place)
+            } else {
+                path.addLine(to: place)
+            }
+        }
+        path.closeSubpath()
+        return path
+    }
+
+    /// The near half of the band, or the far half: along its upper edge
+    /// across the orb, then back along its lower edge.
+    private static func band(on globe: Globe, far: Bool) -> Path {
+        let steps = 40
+        let from = far ? Double.pi / 2 : -Double.pi / 2
+        var path = Path()
+        for i in 0...(2 * steps + 1) {
+            let upper = i <= steps
+            let step = upper ? i : 2 * steps + 1 - i
+            let seen = from + Double.pi * Double(step) / Double(steps)
+            // The same place on the surface, before the turn.
+            let lon = seen - globe.turn
+            let middle = bandLat + bandSwing * sin(2 * lon + 0.9) + bandDrift * sin(lon + 2.0)
+            let half = bandHalfWidth * (1 + 0.45 * sin(2 * lon - 0.6))
+            let place = globe.point(seen: seen, lat: upper ? middle + half : middle - half)
+            if i == 0 {
+                path.move(to: place)
+            } else {
+                path.addLine(to: place)
+            }
+        }
+        path.closeSubpath()
+        return path
+    }
+
+    /// Draws one frame: the orb turned by `turn` radians, with the band and
+    /// the drawn light at `lit` (0 none, 1 full) of their strength. From the
+    /// back forward: the far half of the band and the eyes that are behind,
+    /// through the glass; the near half of the band; the eyes in front; then
+    /// the light on the glass. Each eye fades out over the last stretch
+    /// before the edge, where the glass's bright rim is, and fades in again
+    /// on the other side of it.
+    private static func draw(in context: inout GraphicsContext, size: CGSize, turn: Double, lit: Double) {
+        let side = Double(min(size.width, size.height))
+        let globe = Globe(midX: Double(size.width) / 2,
+                          midY: Double(size.height) / 2,
+                          radius: side * orbRadius,
+                          turn: turn)
+        // Just inside the art's own edge, so nothing drawn in the glass
+        // spills onto its outline.
+        let inner = globe.radius * 0.985
+        let disc = Path(ellipseIn: CGRect(x: globe.midX - inner, y: globe.midY - inner,
+                                          width: 2 * inner, height: 2 * inner))
+        var glass = context
+        glass.clip(to: disc)
+
+        // The lamp is up and to the left, as in the art: whatever part of the
+        // band is nearest it is cream, the rest falls away to amber and coral.
+        let lamplight = GraphicsContext.Shading.radialGradient(
+            Gradient(stops: [
+                Gradient.Stop(color: cream, location: 0),
+                Gradient.Stop(color: amber.opacity(0.8), location: 0.45),
+                Gradient.Stop(color: haze.opacity(0.25), location: 1),
+            ]),
+            center: globe.place(-0.42, -0.5),
+            startRadius: 0,
+            endRadius: CGFloat(2 * globe.radius))
+
+        if lit > 0 {
+            let farBand = band(on: globe, far: true)
+            var soft = glass
+            soft.blendMode = .plusLighter
+            soft.opacity = farBandOpacity * lit
+            soft.addFilter(.blur(radius: CGFloat(side * 0.022)))
+            soft.drawLayer { layer in
+                layer.fill(farBand, with: lamplight)
+            }
+
+            for eye in eyes {
+                let opacity = visibility(of: eye, turn: turn, far: true) * farEyeOpacity * lit
+                if opacity <= 0 { continue }
+                var through = glass
+                through.opacity = opacity
+                through.addFilter(.blur(radius: CGFloat(side * 0.007)))
+                through.fill(outline(of: eye, on: globe, far: true), with: .color(cream))
+            }
+
+            let nearBand = band(on: globe, far: false)
+            var near = glass
+            near.blendMode = .plusLighter
+            near.opacity = nearBandOpacity * lit
+            near.addFilter(.blur(radius: CGFloat(side * 0.012)))
+            near.drawLayer { layer in
+                layer.fill(nearBand, with: lamplight)
+            }
+        }
+
+        for eye in eyes {
+            let opacity = visibility(of: eye, turn: turn, far: false)
+            if opacity <= 0 { continue }
+            let shape = outline(of: eye, on: globe, far: false)
 
             // The haze: the shape a little fattened, blurred as one layer.
             var soft = context
@@ -552,6 +671,51 @@ private struct TurningFace: View {
 
             context.fill(shape, with: .color(cream.opacity(opacity)))
         }
+
+        if lit > 0 {
+            var bright = glass
+            bright.blendMode = .plusLighter
+
+            // Where the light comes out again, low on the side away from the lamp.
+            let caustic = GraphicsContext.Shading.radialGradient(
+                Gradient(colors: [cream.opacity(causticOpacity * lit), amber.opacity(0)]),
+                center: globe.place(0.44, 0.5),
+                startRadius: 0,
+                endRadius: CGFloat(0.55 * globe.radius))
+            bright.fill(disc, with: caustic)
+
+            // Glass seen edge-on reflects more: a pale rim that gathers at the edge.
+            let rim = GraphicsContext.Shading.radialGradient(
+                Gradient(stops: [
+                    Gradient.Stop(color: Color.white.opacity(0), location: 0.80),
+                    Gradient.Stop(color: Color.white.opacity(rimOpacity * 0.35 * lit), location: 0.93),
+                    Gradient.Stop(color: Color.white.opacity(rimOpacity * lit), location: 1),
+                ]),
+                center: globe.place(0, 0),
+                startRadius: 0,
+                endRadius: CGFloat(globe.radius))
+            bright.fill(disc, with: rim)
+
+            // The lamp itself, reflected: a small slanted lozenge in the art's
+            // broad upper-left highlight.
+            let lozenge = Path(ellipseIn: CGRect(x: -0.085 * globe.radius, y: -0.030 * globe.radius,
+                                                 width: 0.17 * globe.radius, height: 0.06 * globe.radius))
+            let lampAt = globe.place(-0.50, -0.60)
+            let glint = lozenge.applying(CGAffineTransform(translationX: lampAt.x, y: lampAt.y).rotated(by: -0.72))
+            var spark = context
+            spark.opacity = glintOpacity * lit
+            spark.addFilter(.blur(radius: CGFloat(side * 0.006)))
+            spark.fill(glint, with: .color(.white))
+        }
+    }
+
+    /// How much of an eye shows on the near side of the orb, or through the
+    /// glass on the far side if `far`: 1 well clear of the edge, easing to 0
+    /// just short of it, and 0 while the eye is on the other side.
+    private static func visibility(of eye: Feature, turn: Double, far: Bool) -> Double {
+        // 1 facing the viewer, 0 on the edge, negative behind.
+        let facing = cos(eye.centre.lon + turn) * cos(eye.centre.lat)
+        return eased(((far ? -facing : facing) - 0.04) / 0.3)
     }
 }
 
@@ -606,9 +770,10 @@ struct SplashView: View {
 }
 
 /// The Jori orb turning slowly in place about its upright axis, like a globe:
-/// the face travels across it, round the back and in again from the other
-/// side, while the glass and the light on it stay put (see `TurningFace` for
-/// the pace). Under Reduce Motion it holds still, face to the front.
+/// the eyes travel across it, round the back — still showing through the
+/// glass — and in again from the other side, while the glass and the light on
+/// it stay put (see `TurningGlobe` for the pace and the light). Under Reduce
+/// Motion it holds still, eyes to the front.
 struct SpinningOrb: View {
     var size: CGFloat = 132
 
