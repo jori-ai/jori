@@ -237,5 +237,94 @@ class Cli(unittest.TestCase):
             self.assertIn("Sam: together 18:55-19:55", out.stdout)
 
 
+
+def ev(person, state, m0, m1, source):
+    return {"person": person, "state": state, "t0": at(m0), "t1": at(m1), "source": source}
+
+
+def segs(record, person):
+    return [((x["t0"] - T0) // MIN, (x["t1"] - T0) // MIN, x["state"], x["by"], x["overruled"])
+            for x in record[person]]
+
+
+class HouseholdRecord(unittest.TestCase):
+    """The one record of who was with the user: every source kept with its name,
+    the strongest deciding where they disagree (said > findmy > records > photo)."""
+
+    def test_find_my_apart_beats_a_row_name_and_the_row_fills_the_rest(self):
+        r = cp.household_record([ev("Sam", "together", 0, 240, "records"),
+                                 ev("Sam", "apart", 60, 180, "findmy")], at(0), at(240))
+        self.assertEqual(segs(r, "Sam"), [(0, 60, "together", ["records"], []),
+                                          (60, 180, "apart", ["findmy"], ["records"]),
+                                          (180, 240, "together", ["records"], [])])
+
+    def test_a_stated_arrival_beats_find_my_inside_the_stay(self):
+        visits = [{"id": "v1", "segment_type": "visit", "arrived_at": cp.iso(at(0)), "departed_at": cp.iso(at(360))}]
+        said = cp.evidence_from_arrivals([{"person": "Sam", "t": cp.iso(at(90))}], visits, at(600))
+        r = cp.household_record(said + [ev("Sam", "together", 0, 360, "findmy")], at(0), at(360))
+        self.assertEqual(segs(r, "Sam"), [(0, 90, "apart", ["said"], ["findmy"]),
+                                          (90, 360, "together", ["said"], [])])
+
+    def test_a_stated_arrival_outside_every_row_is_ten_minutes_either_side(self):
+        said = cp.evidence_from_arrivals([{"person": "Sam", "t": cp.iso(at(100))}], [], at(600))
+        self.assertEqual([(e["t0"], e["t1"], e["state"]) for e in said], [(at(90), at(110), "together")])
+
+    def test_same_rank_disagreement_decides_nothing_and_no_evidence_is_unknown(self):
+        r = cp.household_record([ev("Sam", "together", 0, 60, "findmy"), ev("Sam", "apart", 30, 90, "findmy")],
+                                at(0), at(120))
+        self.assertEqual([x[2] for x in segs(r, "Sam")], ["together", "unknown", "apart", "unknown"])
+        self.assertEqual(segs(r, "Sam")[-1], (90, 120, "unknown", [], []))
+
+    def test_one_stretch_in_one_state_lists_every_source_that_decided_part_of_it(self):
+        r = cp.household_record([ev("Sam", "together", 0, 60, "records"), ev("Sam", "together", 30, 90, "findmy")],
+                                at(0), at(90))
+        self.assertEqual(segs(r, "Sam"), [(0, 90, "together", ["findmy", "records"], [])])
+
+    def test_photos_count_only_people_the_user_photographed_not_pets_or_the_user(self):
+        canon = lambda n: None if n == "Me" else {"Sammy": "Sam"}.get(n, n)
+        photos = [
+            {"taken_at": cp.iso(at(30)), "persons": ["Sammy", "Rex", "Me"], "self_captured": True},
+            {"taken_at": cp.iso(at(60)), "persons": ["Kim"], "self_captured": False},   # sent to the user
+            {"taken_at": cp.iso(at(70)), "persons": ["Kim"], "self_captured": True, "hidden": True},
+        ]
+        got = cp.evidence_from_photos(photos, canon, pets=["Rex"])
+        self.assertEqual([(e["person"], e["t0"], e["t1"]) for e in got], [("Sam", at(20), at(40))])
+
+    def test_a_row_name_find_my_added_is_not_counted_twice(self):
+        visits = [{"id": "v1", "segment_type": "visit", "arrived_at": cp.iso(at(0)), "departed_at": cp.iso(at(60)),
+                   "companions": ["Sam", "Kim"]}]
+        got = cp.evidence_from_rows(visits, {("v1", "Sam")}, at(600))
+        self.assertEqual([(e["person"], e["source"]) for e in got], [("Kim", "records")])
+
+    def test_find_my_readings_become_together_and_apart_stretches(self):
+        rs = [{"person": "Sam", "t": at(m), "verdict": v} for m, v in [(0, "together"), (10, "together"), (40, "apart")]]
+        got = sorted((e["state"], e["t0"], e["t1"]) for e in cp.evidence_from_readings(rs))
+        pad = cp.STRETCH_PAD_MS
+        self.assertEqual(got, [("apart", at(40) - pad, at(40) + pad), ("together", at(0) - pad, at(10) + pad)])
+
+    def test_record_command_reads_the_readings_and_the_stated_arrivals(self):
+        with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as corr:
+            base = cp.parse_ms("2026-10-17T13:00:00Z")
+            readings = [{"person": "Sam", "t": cp.iso(base + m * MIN), "verdict": "together", "placed": True}
+                        for m in range(0, 120, 10)]
+            with open(os.path.join(d, "readings-2026-10-17.json"), "w") as f:
+                json.dump(readings, f)
+            with open(os.path.join(corr, "2026-10-17.jsonl"), "w") as f:
+                f.write(json.dumps({"text": "x", "arrivals": {"Kim": "2026-10-17T19:00:00+03:00"}}) + "\n")
+            env = {**os.environ, "COMPANION_PRESENCE_DIR": d, "JORI_DAY_CORRECTIONS_DIR": corr}
+            cli = os.path.join(REPO, "bin", "companion-presence")
+            out = subprocess.run([sys.executable, cli, "record", "2026-10-17", "--tz", "Asia/Jerusalem",
+                                  "--json", "--files-only"], env=env, capture_output=True, text=True)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            rec = json.loads(out.stdout)
+            sam = [x for x in rec["people"]["Sam"] if x["state"] == "together"]
+            self.assertEqual(len(sam), 1)
+            self.assertEqual(sam[0]["by"], ["findmy"])
+            kim = [x for x in rec["people"]["Kim"] if x["state"] == "together"]
+            self.assertEqual(kim[0]["by"], ["said"])
+            self.assertEqual(rec["sources"]["records"], {"skipped": "--files-only"})
+            self.assertIn("not_read", rec["sources"]["calendar"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

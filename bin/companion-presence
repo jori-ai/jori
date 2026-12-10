@@ -20,10 +20,21 @@ Usage:
   companion-presence reconcile [--hours 72] [--dry-run] [--json]
   companion-presence show [YYYY-MM-DD] [--tz Europe/Paris] [--json]
   companion-presence who YYYY-MM-DD HH:MM HH:MM [--tz ...] [--json]
+  companion-presence record YYYY-MM-DD [--tz ...] [--json] [--files-only]
   companion-presence untag <row id> <person> --reason "<the user's words>"
 
 `show` and `who` answer "was <person> with the user then?" for the Daily
 Summary Fix and the chat agent before anyone asks the user.
+
+`record` is the household record for one day: for each person, the day as
+intervals of together / apart / unknown, each with the source that decided it
+and any weaker source it overruled (lib/companion_presence.py, "the household
+record"). Its sources: a time the user gave for someone's arrival (the day's
+recorded corrections), these Find My readings, the names on the user's visit
+rows that this job did not add, and face tags on photos the user took (never a
+pet's, never the user's own). It only reads; nothing uses it yet. A source it
+could not read is named in the output. `--files-only` skips the database (the
+rows and the photos).
 
 Files (data/companion-presence/, gitignored):
   samples-<UTC date>.jsonl   raw readings with coordinates, kept 3 days
@@ -452,6 +463,125 @@ def cmd_show(date_str, tz, as_json=False):
     return 0
 
 
+def findmy_added():
+    """{(row id, person)} this job added and did not take back (tagged.jsonl)."""
+    added = set()
+    try:
+        with open(os.path.join(DATA, "tagged.jsonl")) as f:
+            for line in f:
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                key = (e.get("id"), e.get("person"))
+                if e.get("action", "added") == "added":
+                    added.add(key)
+                else:
+                    added.discard(key)
+    except OSError:
+        pass
+    return added
+
+
+def day_visits(from_ms, to_ms):
+    """The user's visit rows touching [from, to], with their names."""
+    f = urllib.parse.quote(cp.iso(from_ms - 24 * 60 * cp.MIN))
+    w0 = urllib.parse.quote(cp.iso(from_ms))
+    t = urllib.parse.quote(cp.iso(to_ms))
+    return _select_all(f"select=id,segment_type,arrived_at,departed_at,companions&segment_type=eq.visit"
+                       f"&arrived_at=lt.{t}&arrived_at=gte.{f}"
+                       f"&or=(departed_at.gte.{w0},departed_at.is.null)&order=arrived_at.asc")
+
+
+def day_photos(from_ms, to_ms):
+    """Photos with face tags taken in [from, to]."""
+    f, t = urllib.parse.quote(cp.iso(from_ms)), urllib.parse.quote(cp.iso(to_ms))
+    out, offset = [], 0
+    while True:
+        page = _request(f"photos?select=taken_at,persons,self_captured,hidden,in_trash&persons=not.is.null"
+                        f"&taken_at=gte.{f}&taken_at=lt.{t}&order=taken_at.asc&limit=1000&offset={offset}") or []
+        out.extend(page)
+        if len(page) < 1000:
+            return out
+        offset += 1000
+
+
+def day_arrivals(date_str):
+    """Stated arrivals in the day's recorded corrections: [{person, t, said_at}]."""
+    d = os.environ.get("JORI_DAY_CORRECTIONS_DIR") or places_local.data_path("day-corrections")
+    out = []
+    try:
+        with open(os.path.join(d, f"{date_str}.jsonl")) as f:
+            for line in f:
+                try:
+                    c = json.loads(line)
+                except ValueError:
+                    continue
+                for name, when in (c.get("arrivals") or {}).items():
+                    out.append({"person": name, "t": when, "said_at": c.get("said_at")})
+    except OSError:
+        pass
+    return out
+
+
+def cmd_record(date_str, tz, as_json=False, files_only=False):
+    t0, t1 = _day_range(date_str, tz)
+    now = now_ms()
+    end = min(t1, now)
+    names = companions.companion_names()
+    cfg = places_local.local_config("companion-names", {}) or {}
+    pets = {p.strip() for p in (cfg.get("pets") or []) if isinstance(p, str) and p.strip()}
+
+    def canon(n):
+        p = companions.canonical_name(n, names) if isinstance(n, str) else None
+        return None if (not p or p in pets) else p
+
+    sources, evidence = {}, []
+    readings = load_readings(t0 - 60 * cp.MIN, t1 + 60 * cp.MIN)
+    evidence += cp.evidence_from_readings(readings, canon)
+    sources["findmy"] = {"readings": len(readings)}
+    visits = []
+    if files_only:
+        sources["records"] = sources["photo"] = {"skipped": "--files-only"}
+    else:
+        try:
+            visits = day_visits(t0, t1)
+            evidence += cp.evidence_from_rows(visits, findmy_added(), end, canon)
+            sources["records"] = {"rows": len(visits)}
+        except Exception as e:
+            sources["records"] = {"error": str(e)[-200:]}
+        try:
+            photos = day_photos(t0, t1)
+            ev = cp.evidence_from_photos(photos, canon, pets)
+            evidence += ev
+            sources["photo"] = {"photos": len(photos), "used": len(ev)}
+        except Exception as e:
+            sources["photo"] = {"error": str(e)[-200:]}
+    arrivals = day_arrivals(date_str)
+    evidence += cp.evidence_from_arrivals(arrivals, visits, end, canon)
+    sources["said"] = {"arrivals": len(arrivals)}
+    sources["calendar"] = {"not_read": "no store maps a guest's address to a person yet"}
+    record = cp.household_record(evidence, t0, end) if end > t0 else {}
+    if as_json:
+        print(json.dumps({"date": date_str, "tz": str(tz), "until": cp.iso(end), "sources": sources,
+                          "people": {p: [{**s, "t0": cp.iso(s["t0"]), "t1": cp.iso(s["t1"])} for s in segs]
+                                     for p, segs in record.items()}}, ensure_ascii=False, indent=1))
+        return 0
+    print(f"{date_str} ({tz}), who was with the user")
+    for k, v in sources.items():
+        print(f"  source {k}: " + ", ".join(f"{a}={b}" for a, b in v.items()))
+    if not record:
+        print("  nobody in any source")
+    for p, segs in record.items():
+        parts = []
+        for x in segs:
+            note = f" ({', '.join(x['by'])}" + (f"; overruled {', '.join(x['overruled'])}" if x["overruled"] else "") + ")" \
+                if x["by"] else ""
+            parts.append(f"{x['state']} {_hm(x['t0'], tz)}-{_hm(x['t1'], tz)}{note}")
+        print(f"  {p}: " + "; ".join(parts))
+    return 0
+
+
 def cmd_who(date_str, start_hm, end_hm, tz, as_json=False):
     d = datetime.fromisoformat(date_str).replace(tzinfo=tz)
     sh, sm = (int(x) for x in start_hm.split(":"))
@@ -522,6 +652,11 @@ def main(argv=None):
     w.add_argument("end")
     w.add_argument("--tz")
     w.add_argument("--json", action="store_true")
+    rc = sub.add_parser("record")
+    rc.add_argument("date")
+    rc.add_argument("--tz")
+    rc.add_argument("--json", action="store_true")
+    rc.add_argument("--files-only", action="store_true")
     a = ap.parse_args(argv)
 
     if a.cmd == "tick":
@@ -549,6 +684,8 @@ def main(argv=None):
         return cmd_show(a.date or datetime.now(tz).date().isoformat(), tz, a.json)
     if a.cmd == "who":
         return cmd_who(a.date, a.start, a.end, tz, a.json)
+    if a.cmd == "record":
+        return cmd_record(a.date, tz, a.json, a.files_only)
     return 2
 
 

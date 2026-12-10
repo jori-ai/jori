@@ -350,3 +350,161 @@ def review_provisional(rows, readings, provisional, now_ms):
             elif t1 is None or (now_ms - t1 < SETTLE_AFTER_MS and not all(r.get("placed") for r in inside)):
                 keep.setdefault(rid, []).append(p)
     return withdraw, keep
+
+
+# ── the household record: who was with the user, interval by interval ───────
+#
+# One record per person per day, built from every store that already holds a
+# structured fact about whether that person was with the user, each fact kept
+# with its source. Where sources disagree about the same minute, the stronger
+# one decides and the weaker one is listed as overruled:
+#   said     a time the user gave: a recorded correction's arrival
+#            (`day-correction add --arrival`; the turn that read the sentence
+#            set the instant). The user was there; phones lag and drop out.
+#   findmy   this module's readings: continuous and geometric, but a phone can
+#            be left behind or report late.
+#   records  names on the user's visit rows that companion-presence did not put
+#            there (the user's words through location-annotate or
+#            location-confirm, the photo backfill, enrich's one Find My look).
+#            A row does not say which of those named someone, so it ranks below
+#            the readings.
+#   photo    a face tag on a photo the user took, as one instant. A face can be
+#            on a screen or in a frame, so it is the weakest.
+# The calendar is not a source yet: no store maps a guest's address to a person.
+# Two facts of the same rank that disagree decide nothing ("unknown"). Nothing
+# here reads words (Rule #0b): every input is a time, a name or a position.
+
+SOURCE_RANK = {"said": 4, "findmy": 3, "records": 2, "photo": 1}
+PHOTO_REACH_MS = 10 * MIN          # a photo stands for the user and the person together +-10 min
+STATED_REACH_MS = 10 * MIN         # a stated arrival outside every visit row: +-10 min
+
+
+def evidence_from_readings(readings, canon=lambda n: n):
+    """Find My stretches as evidence: together and apart runs (see `stretches`)."""
+    out = []
+    rows = []
+    for r in readings or []:
+        p = canon(r.get("person"))
+        if p:
+            rows.append({**r, "person": p})
+    for state in ("together", "apart"):
+        for person, runs in stretches(rows, state).items():
+            for s in runs:
+                out.append({"person": person, "state": state, "t0": s["start"], "t1": s["end"],
+                            "source": "findmy", "n": s["n"]})
+    return out
+
+
+def _row_span(row, now_ms):
+    t0, t1 = parse_ms(row.get("arrived_at")), parse_ms(row.get("departed_at"))
+    if t0 is None:
+        return None
+    if t1 is None:
+        t1 = now_ms
+    return (t0, t1) if t1 > t0 else None
+
+
+def evidence_from_rows(visits, findmy_added, now_ms, canon=lambda n: n):
+    """Names on the user's visit rows, as together across the row. A name this
+    module added (`findmy_added`: {(row id, person)}) is Find My's, already
+    counted from the readings, so it is not counted again here."""
+    out = []
+    for row in visits or []:
+        if row.get("segment_type", "visit") != "visit":
+            continue
+        span = _row_span(row, now_ms)
+        if not span:
+            continue
+        for c in row.get("companions") or []:
+            p = canon(c) if isinstance(c, str) else None
+            if not p or (row.get("id"), p) in findmy_added or (row.get("id"), c) in findmy_added:
+                continue
+            out.append({"person": p, "state": "together", "t0": span[0], "t1": span[1],
+                        "source": "records", "row": row.get("id")})
+    return out
+
+
+def evidence_from_arrivals(arrivals, visits, now_ms, canon=lambda n: n):
+    """A stated arrival ({person, t}) inside a visit row: apart from the row's
+    start to the arrival, together from it to the row's end (the row the user was
+    at when they came). Outside every row: together +-10 min of it."""
+    out = []
+    spans = [s for s in (_row_span(v, now_ms) for v in visits or []) if s]
+    for a in arrivals or []:
+        p, t = canon(a.get("person")), parse_ms(a.get("t"))
+        if not p or t is None:
+            continue
+        inside = [s for s in spans if s[0] <= t <= s[1]]
+        if inside:
+            r0, r1 = min(inside, key=lambda s: s[1] - s[0])
+            if t > r0:
+                out.append({"person": p, "state": "apart", "t0": r0, "t1": t, "source": "said"})
+            out.append({"person": p, "state": "together", "t0": t, "t1": r1, "source": "said"})
+        else:
+            out.append({"person": p, "state": "together", "t0": t - STATED_REACH_MS,
+                        "t1": t + STATED_REACH_MS, "source": "said"})
+    return out
+
+
+def evidence_from_photos(photos, canon=lambda n: n, pets=()):
+    """Face tags on photos the user took, each as together +-10 min. A photo
+    someone sent the user is not evidence (the user was not where it was taken),
+    nor is a hidden or deleted one; a pet's tag is not a person."""
+    pets = set(pets or ())
+    out, seen = [], set()
+    for ph in photos or []:
+        if not ph.get("self_captured") or ph.get("hidden") or ph.get("in_trash"):
+            continue
+        t = parse_ms(ph.get("taken_at"))
+        if t is None:
+            continue
+        for name in ph.get("persons") or []:
+            if not isinstance(name, str) or name.strip() in pets:
+                continue
+            p = canon(name)
+            if not p or p in pets or (p, t) in seen:
+                continue
+            seen.add((p, t))
+            out.append({"person": p, "state": "together", "t0": t - PHOTO_REACH_MS,
+                        "t1": t + PHOTO_REACH_MS, "source": "photo"})
+    return out
+
+
+def household_record(evidence, t0, t1):
+    """{person: [{t0, t1, state, by, overruled}]} covering [t0, t1] for every
+    person any evidence names. `state` is together | apart | unknown; `by` the
+    sources that decided it (at each moment the strongest with an opinion),
+    `overruled` the weaker ones that said otherwise. No evidence at all:
+    unknown, by []."""
+    by_person = {}
+    for e in evidence or []:
+        a, b = max(t0, e["t0"]), min(t1, e["t1"])
+        if b > a and e.get("source") in SOURCE_RANK:
+            by_person.setdefault(e["person"], []).append({**e, "t0": a, "t1": b})
+    out = {}
+    for person, evs in sorted(by_person.items()):
+        cuts = sorted({t0, t1, *(e["t0"] for e in evs), *(e["t1"] for e in evs)})
+        segs = []
+        for a, b in zip(cuts, cuts[1:]):
+            live = [e for e in evs if e["t0"] <= a and e["t1"] >= b]
+            if live:
+                top = max(SOURCE_RANK[e["source"]] for e in live)
+                best = [e for e in live if SOURCE_RANK[e["source"]] == top]
+                states = {e["state"] for e in best}
+                state = states.pop() if len(states) == 1 else "unknown"
+                decided = sorted({e["source"] for e in best})
+                overruled = sorted({e["source"] for e in live
+                                    if SOURCE_RANK[e["source"]] < top and e["state"] != state})
+            else:
+                state, decided, overruled = "unknown", [], []
+            # Neighbouring intervals in the same state are one stretch, whichever
+            # source decided each part: `by` and `overruled` list them all.
+            prev = segs[-1] if segs else None
+            if prev and prev["t1"] == a and prev["state"] == state:
+                prev["t1"] = b
+                prev["by"] = sorted(set(prev["by"]) | set(decided))
+                prev["overruled"] = sorted(set(prev["overruled"]) | set(overruled))
+            else:
+                segs.append({"t0": a, "t1": b, "state": state, "by": decided, "overruled": overruled})
+        out[person] = segs
+    return out
