@@ -149,6 +149,9 @@ async function ttlockReadings({ db, availability, state, needKeys, forceKeys, no
       has_gateway: l.hasGateway === 1 || l.hasGateway === true,
       gateway: null, probe: null, last_op_at: state.last_ops[key] || null,
     };
+    // TTLock reads "no gateway" for a lock while its gateway is down, so when the
+    // gateway it was last seen on is down in the account's list, the page says so.
+    if (!r.has_gateway) r.last_gateway_offline = lh.lastGatewayOffline(state.last_gateway?.[key]?.name, gateways);
     if (r.has_gateway) {
       try {
         const paired = await client.gatewaysForLock(l.lockId);
@@ -263,7 +266,7 @@ function printReadings(readings, state, names) {
   for (const r of readings) {
     const prop = r.property ? `${names[r.property] || r.property} · ` : "";
     const bits = r.error ? [`ERROR ${r.error}`] : [
-      r.provider === "schlage" ? `online=${r.online}` : `gateway=${r.has_gateway ? (r.gateway?.online === false ? "offline" : r.gateway?.name || "yes") : "none"}`,
+      r.provider === "schlage" ? `online=${r.online}` : `gateway=${r.has_gateway ? (r.gateway?.online === false ? "offline" : r.gateway?.name || "yes") : `none${r.last_gateway_offline === true ? " (its last gateway is offline)" : ""}`}`,
       r.probe ? `probe=${r.probe.ok ? "ok" : `err ${r.probe.errcode}`} @${r.probe.at.slice(0, 16)}Z` : null,
       r.battery != null ? `battery=${r.battery}%` : null,
       r.last_op_at ? `last op ${r.last_op_at.slice(0, 16)}Z` : null,

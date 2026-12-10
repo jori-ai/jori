@@ -380,6 +380,60 @@ test("a repeat page hands the speak gate the record behind its repeat line; a fi
   assert.equal(lh.compose({ alerts: [], recoveries: rec, history, lastGateway, nowMs: NOW }).facts, null);
 });
 
+// Guards the "🔐 Lock problem … no gateway connected" page that never said the
+// gateway itself was down: two gateways were offline in the account's own list,
+// several locks read "no gateway" together, and the page named only one lock.
+// TTLock reads "no gateway" for a lock while its gateway is down, so when the
+// gateway it was last seen on is down right now the page says so (and hands the
+// speak gate the fact, or it cuts the line as unsourced).
+test("lastGatewayOffline: true / false from the account's list, null when it cannot be told", () => {
+  const list = [{ gatewayName: "North GW", isOnline: 0 }, { gatewayName: "South GW", isOnline: 1 }, { gatewayName: "Odd GW", isOnline: 2 }];
+  assert.equal(lh.lastGatewayOffline("North GW", list), true);
+  assert.equal(lh.lastGatewayOffline("South GW", list), false);
+  assert.equal(lh.lastGatewayOffline("Odd GW", list), null, "an unknown state is not offline");
+  assert.equal(lh.lastGatewayOffline("Gone GW", list), null, "not in the list");
+  assert.equal(lh.lastGatewayOffline(undefined, list), null, "no gateway on record for the lock");
+  assert.equal(lh.lastGatewayOffline("North GW", undefined), null);
+});
+
+test("a no-gateway page says its last gateway is offline now, on a first page and on a repeat page", () => {
+  const down = alertOf({ kind: "no_gateway", text: "no gateway connected, so codes can't be sent to it", reading: { last_gateway_offline: true } });
+  const lastGateway = { "ttlock:1": { name: "Next-door GW", at: iso(DAY) } };
+  const bullet = "- Oak House · Back door: no gateway connected, so codes can't be sent to it";
+  assert.ok(say([down], { lastGateway }).endsWith(`${bullet} · last paired with Next-door GW, which is offline now`));
+  const history = { "ttlock:1|reach": [iso(5 * DAY)] };
+  assert.ok(say([down], { history, lastGateway }).endsWith(`${bullet} · 2nd page for this lock since Oct 30 (last seen paired with Next-door GW, which is offline now)`));
+});
+
+test("the gateway is called offline only when the reading says so, and only on a no-gateway page", () => {
+  const lastGateway = { "ttlock:1": { name: "Next-door GW", at: iso(DAY) } };
+  const history = { "ttlock:1|reach": [iso(5 * DAY)] };
+  const noGw = (reading) => alertOf({ kind: "no_gateway", text: "no gateway connected, so codes can't be sent to it", reading });
+  for (const reading of [undefined, {}, { last_gateway_offline: false }, { last_gateway_offline: null }]) {
+    assert.ok(!say([noGw(reading)], { history, lastGateway }).includes("offline now"), JSON.stringify(reading));
+    assert.ok(!say([noGw(reading)], { lastGateway }).includes("offline now"), JSON.stringify(reading));
+  }
+  assert.ok(!say([noGw({ last_gateway_offline: true })], { history }).includes("offline now"), "no gateway on record: nothing to name");
+  const other = alertOf({ reading: { last_gateway_offline: true } });
+  assert.ok(!say([other], { history, lastGateway }).includes("offline now"), "another kind of condition never says it");
+});
+
+test("the speak gate is handed the offline fact, with a first page that has no repeat line", () => {
+  const lastGateway = { "ttlock:1": { name: "Next-door GW", at: iso(DAY) } };
+  const down = alertOf({ kind: "no_gateway", text: "no gateway connected, so codes can't be sent to it", reading: { last_gateway_offline: true } });
+  const first = lh.compose({ alerts: [down], recoveries: [], propertyNames: { P1: "Oak House" }, lastGateway, nowMs: NOW });
+  assert.deepEqual(first.facts.gateways_offline_now, [{ lock: "Oak House · Back door", gateway: "Next-door GW" }]);
+  assert.equal(first.facts.repeats, undefined);
+  assert.match(first.facts.source_of_record, /gateway list read this run/);
+  const history = { "ttlock:1|reach": [iso(2 * DAY), iso(5 * DAY)] };
+  const again = lh.compose({ alerts: [down], recoveries: [], propertyNames: { P1: "Oak House" }, history, lastGateway, nowMs: NOW });
+  assert.deepEqual(again.facts.repeats, [{ lock: "Oak House · Back door", page_number: 3, since: iso(5 * DAY), last_gateway: "Next-door GW", gateway_offline_now: true }]);
+  assert.match(again.facts.source_of_record, /lock-health-state\.json.*gateway list read this run/);
+  assert.ok(JSON.stringify(again.facts).length < 800, "the gate shows the judge only the first 800 characters");
+  const plain = alertOf({ kind: "no_gateway", text: "no gateway connected, so codes can't be sent to it" });
+  assert.equal(lh.compose({ alerts: [plain], recoveries: [], lastGateway, nowMs: NOW }).facts, null, "nothing to back, nothing handed over");
+});
+
 test("recovery lines do not change when history is passed", () => {
   const recoveries = [{ lock: "schlage:front", kind: "offline", name: "Front", property: "P2", text: "offline (its cloud can't reach it)" }];
   const history = { "schlage:front|offline": [iso(DAY)], "ttlock:1|reach": [iso(DAY)] };
