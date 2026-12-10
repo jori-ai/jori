@@ -2,10 +2,11 @@
 //  TradeApprovalReviewView.swift
 //  Jori
 //
-//  Blocking trade-approval screen. Presented full-screen when a trade-approval
-//  push is opened; the user CANNOT do anything else in the app until they
-//  explicitly tap Approve (Face ID) or Deny. Approving signs the request with
-//  the Secure Enclave key and only then are the trades placed.
+//  Trade-approval screen. Presented when a trade-approval push is opened or a
+//  waiting approval is found. Approve (Face ID / Touch ID) or Deny decides it;
+//  Close sets it aside without deciding (it stays in Pending approvals and is
+//  not popped up again in this run). Approving signs the request with the
+//  Secure Enclave key and only then are the trades placed.
 //
 
 import SwiftUI
@@ -17,7 +18,10 @@ struct TradeApprovalReviewView: View {
 
     @State private var working = false
     @State private var error: String?
+    @State private var settledNote: String?
     @State private var now = Date()
+
+    private var key: String { "trade-\(request.executionId)" }
 
     private let ticker = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
@@ -80,7 +84,15 @@ struct TradeApprovalReviewView: View {
                 }
             }
 
-            if let error {
+            if let settledNote {
+                Label(settledNote, systemImage: "checkmark.circle.fill")
+                    .foregroundStyle(JoriTheme.confirmed)
+                    .font(.footnote)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 8)
+                    .transition(.opacity)
+            } else if let error {
                 Label(error, systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(JoriTheme.deny)
                     .font(.footnote)
@@ -90,17 +102,27 @@ struct TradeApprovalReviewView: View {
                     .transition(.opacity)
             }
 
-            // The only way out of this screen.
+            if settledNote == nil {
             ApprovalButtons(
                 approveTitle: "Approve",
-                approveSymbol: "faceid",
+                approveSymbol: TradeApproval.biometryName == "Touch ID" ? "touchid" : "faceid",
                 working: working,
                 expired: expired,
                 onDeny: { Task { await resolve(approve: false) } },
-                onApprove: { Task { await resolve(approve: true) } }
+                onApprove: { Task { await resolve(approve: true) } },
+                onClose: {
+                    ApprovalMemory.close(key)
+                    onDone()
+                }
             )
             .padding(20)
+            } else {
+                Spacer().frame(height: 20)
+            }
         }
+        // Settled here already (e.g. a late push for a trade just approved):
+        // never show it again.
+        .onAppear { if ApprovalMemory.isSettled(key) { onDone() } }
         .animation(.snappy, value: error)
         .sensoryFeedback(.error, trigger: error) { _, new in new != nil }
         .interactiveDismissDisabled(true)
@@ -112,16 +134,44 @@ struct TradeApprovalReviewView: View {
         error = nil
         do {
             if approve {
-                try await TradeApproval.approve(request)   // presents Face ID
+                // Don't ask for Touch ID on a trade that is no longer waiting
+                // (decided on another device, or a stale screen). Only a list
+                // read that worked counts; if it fails, the server still
+                // refuses a second approval (409) below.
+                if let waiting = try? await TradeApproval.fetchPending(interactive: false),
+                   !waiting.contains(where: { $0.executionId == request.executionId }) {
+                    throw NSError(domain: "TradeApproval", code: 409, userInfo: [
+                        NSLocalizedDescriptionKey: secondsLeft > 0 ? "Already decided" : "Already expired"])
+                }
+                try await TradeApproval.approve(request)   // presents Face ID / Touch ID
             } else {
                 try await TradeApproval.deny(request)
             }
+            ApprovalMemory.settle(key)
+            onDone()
+        } catch let e as NSError where e.domain == "TradeApproval" && e.code == 409 {
+            // Decided elsewhere already (another device, or an earlier tap).
+            // The server places a trade at most once, so there is nothing to do.
+            ApprovalMemory.settle(key)
+            settledNote = "This was already \(alreadyWhat(e)). Nothing more to do."
+            working = false
+            try? await Task.sleep(for: .seconds(2))
             onDone()
         } catch {
             self.error = error.localizedDescription
             working = false
         }
     }
+}
+
+/// "Already executed" → "approved and placed", etc., from the server's 409.
+private func alreadyWhat(_ e: NSError) -> String {
+    let m = e.localizedDescription.lowercased()
+    if m.contains("executed") { return "approved and placed" }
+    if m.contains("approved") { return "approved" }
+    if m.contains("denied") { return "denied" }
+    if m.contains("expired") { return "expired" }
+    return "decided"
 }
 
 /// Approvals › Pending approvals: every trade and purchase waiting for a
@@ -292,7 +342,9 @@ struct PendingApprovalsView: View {
                 problems.append("Actions: \(error.localizedDescription)")
             }
         }
-        entries = next.sorted { $0.expiresAt > $1.expiresAt }
+        entries = next
+            .filter { !ApprovalMemory.isSettled($0.id) }
+            .sorted { $0.expiresAt > $1.expiresAt }
         errors = problems
         tradesLocked = locked
         loading = false

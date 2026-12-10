@@ -6,7 +6,8 @@
 //  Shows the agent's recommendation ("Why these": a note and e.g. a marked seat
 //  map, tap to zoom) above what the signature covers. Shows exactly what the signature will cover — items, total breakdown, card, delivery address — plus the
 //  screenshot of the merchant's real review page. The only ways out are
-//  Approve (Face ID) or Deny. See PurchaseApproval.swift for the trust model.
+//  Approve (Face ID) or Deny, or Close to decide later (it stays waiting).
+//  See PurchaseApproval.swift for the trust model.
 //
 
 import SwiftUI
@@ -201,7 +202,11 @@ struct PurchaseApprovalReviewView: View {
                 working: working,
                 expired: expired,
                 onDeny: { Task { await resolve(r, approve: false) } },
-                onApprove: { Task { await resolve(r, approve: true) } }
+                onApprove: { Task { await resolve(r, approve: true) } },
+                onClose: {
+                    ApprovalMemory.close("purchase-\(purchaseId)")
+                    onDone()
+                }
             )
             .padding(20)
         }
@@ -232,6 +237,7 @@ struct PurchaseApprovalReviewView: View {
         error = nil
         do {
             if approve { try await PurchaseApproval.approve(r) } else { try await PurchaseApproval.deny(r) }
+            ApprovalMemory.settle("purchase-\(purchaseId)")
             onDone()
         } catch {
             self.error = error.localizedDescription
