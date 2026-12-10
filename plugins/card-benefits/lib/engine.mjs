@@ -111,7 +111,9 @@ export function compute(data, txns, { today, from }) {
         const periods = periodsFor({ versions: vs, held: [{ from: p.from, to: p.to }], from, to: addDays(today, 400), anchor })
           .filter((x) => x.start <= addDays(today, 366));
         const mine = accUsage.filter((u) => u.benefit_id === b.id);
-        const tracked = data.rules.some((r) => r.benefit_id === b.id) || !!b.aw_label;
+        // A certificate's issuer row shows only the ones in hand, never one that
+        // lapsed, so it can't prove a loss either.
+        const tracked = data.rules.some((r) => r.benefit_id === b.id) || (!!b.aw_label && b.kind !== "certificate");
         for (const s of periodStatus({ periods, usage: mine, settings, today, tracked })) {
           status.push({ account_id: acc.id, benefit_id: b.id, ...s });
         }
@@ -142,14 +144,52 @@ export function issuerBalances({ data, loyalty, today }) {
           const name = String(s.display_name || s.displayName || "");
           if (!name.includes(b.aw_label)) continue;
           const m = name.match(/(\d{4})\D*$/); // lang-regex-ok: trailing card mask in AwardWallet's own label
-          if (!m || !masks.has(m[1])) continue;
+          // A credit's label ends in the card's mask. A certificate sits in the
+          // hotel program's account and names the card instead (e.g. "Amex
+          // Brilliant Benefit"), so for those the label match is enough.
+          if (b.kind === "certificate" ? m && !masks.has(m[1]) : !m || !masks.has(m[1])) continue;
           const exp = s.expiration_date || s.expirationDate || null;
-          out.push({ account_id: acc.id, benefit_id: b.id, as_of_date: today, remaining: typeof s.balance_raw === "number" ? s.balance_raw : null, expires_on: exp ? String(exp).slice(0, 10) : null, label: name, read_at: row.last_retrieve_date || null });
+          const expires_on = exp ? String(exp).slice(0, 10) : null;
+          if (b.kind === "certificate" && expires_on && expires_on < today) continue;
+          out.push({ account_id: acc.id, benefit_id: b.id, as_of_date: today, remaining: typeof s.balance_raw === "number" ? s.balance_raw : b.kind === "certificate" ? 1 : null, expires_on, label: name, read_at: row.last_retrieve_date || null });
         }
       }
     }
   }
-  return out;
+  // The table keeps one row per account × benefit × day: several certificates
+  // in hand become one row with their count and the soonest expiry.
+  const merged = {};
+  for (const r of out) {
+    const k = `${r.account_id}:${r.benefit_id}`;
+    if (!merged[k]) { merged[k] = { ...r }; continue; }
+    const m = merged[k];
+    if (r.remaining != null) m.remaining = (m.remaining || 0) + r.remaining;
+    if (r.expires_on && (!m.expires_on || r.expires_on < m.expires_on)) m.expires_on = r.expires_on;
+  }
+  return Object.values(merged);
+}
+
+/**
+ * Certificates (free nights, companion fares) live until the date printed on
+ * them, usually a year after they were issued, not until the card year ends.
+ * When the issuer reports certificates in hand, the current period shows them:
+ * open, with the soonest expiry as its deadline. Pure; returns new rows.
+ */
+export function applyCertificates(status, balances, benefits, today) {
+  const kind = Object.fromEntries(benefits.map((b) => [b.id, b.kind]));
+  const bal = Object.fromEntries((balances || []).filter((b) => kind[b.benefit_id] === "certificate" && b.remaining > 0 && b.expires_on && b.expires_on >= today).map((b) => [`${b.account_id}:${b.benefit_id}`, b]));
+  const current = {};
+  for (const s of status) {
+    const k = `${s.account_id}:${s.benefit_id}`;
+    if (!bal[k] || s.period_start > today || s.state === "opted_out") continue;
+    if (!current[k] || s.period_start > current[k].period_start) current[k] = s;
+  }
+  return status.map((s) => {
+    const k = `${s.account_id}:${s.benefit_id}`;
+    if (current[k] !== s) return s;
+    const b = bal[k];
+    return { ...s, state: "open", remaining: Number(b.remaining), last_safe_day: addDays(b.expires_on, -3), counts: s.counts || s.state === "no_record" };
+  });
 }
 
 /** One engine run against Supabase. */
@@ -168,8 +208,9 @@ export async function sync({ today = ymd(new Date()), historyMonths = 24, dryRun
   const watermark = txns.reduce((m, t) => (t.updated_at && t.updated_at > m ? t.updated_at : m), "");
   const out = compute(data, txns, { today, from });
   let loyalty = [];
-  try { loyalty = await requestAll("/rest/v1/loyalty_accounts?select=account_id,sub_accounts,last_retrieve_date&kind=eq.Credit%20Cards&order=account_id"); } catch { loyalty = []; }
+  try { loyalty = await requestAll("/rest/v1/loyalty_accounts?select=account_id,sub_accounts,last_retrieve_date&order=account_id"); } catch { loyalty = []; }
   const balances = issuerBalances({ data, loyalty, today });
+  out.status = applyCertificates(out.status, balances, data.benefits, today);
   const summary = { today, from, accounts: data.accounts.length, txns: txns.length, usage: out.usage.length, periods: out.status.length, unmatched: out.unmatched.length, flags: out.flags.length, balances: balances.length };
   if (dryRun) return { dryRun: true, summary, ...out, balances };
   const run = await request("/rest/v1/cb_runs", { method: "POST", body: { summary }, prefer: "return=representation" });

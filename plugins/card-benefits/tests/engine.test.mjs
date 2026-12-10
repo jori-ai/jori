@@ -151,3 +151,33 @@ test("a membership charge that reads like its credit is not a reversal", () => {
   const r2 = matchAccount({ account, txns, catalog: bare, decisions: none, today: "2026-12-10" });
   assert.deepEqual(r2.usage.filter((u) => u.benefit_id === "plat/walmart").map((u) => u.amount), [13.55, 13.55]);
 });
+
+test("a certificate in hand runs to its own expiry, not the card year's end", async () => {
+  const { issuerBalances, applyCertificates } = await import("../lib/engine.mjs");
+  const data = {
+    accounts: [{ id: "brilliant" }],
+    holders: [{ account_id: "brilliant", mask: "1006" }],
+    links: [],
+    plaidAccounts: [],
+    accProducts: [{ account_id: "brilliant", product_id: "amex-marriott-brilliant", effective_from: "2022-09-22", effective_to: null }],
+    benefits: [{ id: "amex-marriott-brilliant/free-night", product_id: "amex-marriott-brilliant", kind: "certificate", aw_label: "Amex Brilliant Benefit" }],
+  };
+  const loyalty = [{ account_id: 1, last_retrieve_date: "2026-11-29", sub_accounts: [
+    { display_name: "Marriott (Bonvoy) - Certificate: Free Night Award up to 85K pts: Amex Brilliant Benefit", balance_raw: null, expiration_date: "2027-11-07T00:00:00.000Z" },
+    { display_name: "Marriott (Bonvoy) - Certificate: Free Night Award up to 85K pts: Amex Brilliant Benefit", balance_raw: null, expiration_date: "2025-11-07T00:00:00.000Z" },
+  ] }];
+  const bal = issuerBalances({ data, loyalty, today: "2026-12-10" });
+  assert.equal(bal.length, 1);
+  assert.equal(bal[0].remaining, 1);
+  assert.equal(bal[0].expires_on, "2027-11-07");
+  const status = [
+    { account_id: "brilliant", benefit_id: "amex-marriott-brilliant/free-night", period_start: "2024-12-22", period_end: "2025-12-21", state: "no_record", remaining: 1, last_safe_day: "2025-12-18", counts: false },
+    { account_id: "brilliant", benefit_id: "amex-marriott-brilliant/free-night", period_start: "2025-12-22", period_end: "2026-12-21", state: "open", remaining: 1, last_safe_day: "2026-12-18", counts: true },
+    { account_id: "brilliant", benefit_id: "amex-marriott-brilliant/free-night", period_start: "2026-12-22", period_end: "2027-12-21", state: "upcoming", remaining: 1, last_safe_day: "2027-12-18", counts: false },
+  ];
+  const out = applyCertificates(status, bal, data.benefits, "2026-12-10");
+  assert.equal(out[1].last_safe_day, "2027-11-04");
+  assert.equal(out[1].state, "open");
+  assert.equal(out[0].state, "no_record");
+  assert.equal(out[2].state, "upcoming");
+});
