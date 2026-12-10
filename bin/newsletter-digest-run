@@ -25,6 +25,7 @@ import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import { searchIds, getMessage, header, bodies, htmlToText, storyLinks, gmailLink } from "../lib/gmail-read.mjs";
 import { sendHtmlEmail, labelDigest, pointerAndPush, ogCards, escapeHtml } from "../lib/digest-deliver.mjs";
+import { reportItem, htmlToText as reportText, SECTION_OPEN, SECTION_CLOSE } from "../lib/report-fixes.mjs";
 
 const require = createRequire(import.meta.url);
 const { instance, agentAddresses, localConfig } = require("../lib/instance.cjs");
@@ -62,6 +63,38 @@ const SCHEMA = {
   },
 };
 
+/**
+ * The digest's HTML. `sections` = [{name, summary, gmail, links:[{url}]}],
+ * `cards` = one rendered og card per story link, in order (ogCards).
+ */
+export function renderHtml(sections, cards) {
+  let ci = 0;
+  const F = "font-family:-apple-system,Segoe UI,Arial,sans-serif";
+  return [`<div style="${F};max-width:640px">`, ...sections.map((s) => {
+    const seen = new Set();
+    const own = s.links.map(() => cards[ci++] || "").filter((c) => {
+      const key = reportText(c).replace(/\s+/g, " ").trim(); // lang-regex-ok: whitespace in our own rendered card
+      if (!c || !key || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    // Each newsletter is a marked section (lib/report-fixes.mjs): its heading,
+    // summary and Gmail line one item, each card its own item (items never
+    // nest), so the final check's corrections land in the email (a removal of
+    // a card's title takes the card out) instead of beside it.
+    return [
+      SECTION_OPEN,
+      reportItem([
+        `<h2 style="${F};font-size:16px;margin:20px 0 6px 0">${escapeHtml(s.name)}</h2>`,
+        `<div style="${F};font-size:14px;color:#222;line-height:1.5"><p style="margin:0 0 10px 0">${escapeHtml(s.summary).replace(/\n\n+/g, '</p><p style="margin:0 0 10px 0">')}</p></div>`, // lang-regex-ok: paragraph breaks in our own model output for HTML layout
+        `<div style="${F};font-size:12px;margin:0 0 6px 0"><a href="${escapeHtml(s.gmail)}" style="color:#888">Open the newsletter in Gmail</a></div>`,
+      ].join("\n")),
+      ...own.map((c) => reportItem(c)),
+      SECTION_CLOSE,
+    ].join("\n");
+  }), "</div>"].join("\n");
+}
+
 async function main() {
   const CFG = loadConfig();
   const q = buildQuery(CFG);
@@ -97,16 +130,12 @@ async function main() {
 
   const dateHuman = new Intl.DateTimeFormat("en-US", { timeZone: instance().tz || "UTC", weekday: "short", month: "short", day: "numeric" }).format(new Date());
   const subject = `Newsletter Digest — ${dateHuman}`;
-  const urls = sections.flatMap((s) => [s.gmail, ...s.links.map((k) => k.url)]);
-  const cards = ogCards(urls);
-  let ci = 0;
-  const F = "font-family:-apple-system,Segoe UI,Arial,sans-serif";
-  const html = [`<div style="${F};max-width:640px">`, ...sections.flatMap((s) => [
-    `<h2 style="${F};font-size:16px;margin:20px 0 6px 0">${escapeHtml(s.name)}</h2>`,
-    `<div style="${F};font-size:14px;color:#222;line-height:1.5">${escapeHtml(s.summary).replace(/\n\n+/g, "</p><p>")}</div>`, // lang-regex-ok: paragraph breaks in our own model output for HTML layout
-    cards[ci++] || "",
-    ...s.links.map(() => cards[ci++] || ""),
-  ]), "</div>"].join("\n");
+  // Link cards for the stories only. The Gmail link is a plain line: og-card
+  // fetches it signed out, lands on Google's sign-in page and drew a "Gmail is
+  // email that's intuitive…" card (2026-12-09). Two links that card the same
+  // (a newsletter's per-article URLs that all resolve to its own title) show once.
+  const urls = sections.flatMap((s) => s.links.map((k) => k.url));
+  const html = renderHtml(sections, ogCards(urls));
 
   if (DRY) { console.log(JSON.stringify({ subject, sections: sections.map((s) => ({ name: s.name, links: s.links.length })), standout: res.standout }, null, 2)); return; }
   sendHtmlEmail({ subject, html });
