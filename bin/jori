@@ -514,8 +514,8 @@ function cmdStatus(args) {
   // Services
   console.log('\n' + c.bold('Services:'));
   for (const sv of s.services) {
-    const mark = sv.status === 'running' ? c.green('✓') : sv.status === 'loaded' ? c.yellow('○') : c.red('✗');
-    const detail = sv.pid ? `pid ${sv.pid}` : sv.status;
+    const { state, detail } = serviceLine(sv);
+    const mark = state === 'running' ? c.green('✓') : state === 'loaded' ? c.yellow('○') : state === 'idle' ? c.dim('○') : c.red('✗');
     console.log(`  ${mark} ${sv.label.padEnd(50)} ${c.dim(detail)}`);
   }
 
@@ -553,6 +553,29 @@ function fetchJson(url) {
   catch { return null; }
 }
 
+// A `transient` launch agent installs its plist only while it runs and removes
+// it itself, so not being loaded is normal for it: status shows it idle, not
+// failed (`jori doctor` check 5 already accepts its absence). Only that flag
+// counts: an agent with `expected_running: false` runs on a schedule and stays
+// loaded between runs, so for it "not loaded" means it will never fire.
+function onDemand(sv) { return !!(sv && sv.transient); }
+
+/** One services.json launch agent against `launchctl list` output. */
+function serviceEntry(sv, lcText) {
+  const line = String(lcText || '').split('\n').find(l => l.endsWith('\t' + sv.label));
+  if (!line) return { label: sv.label, status: 'not loaded', pid: null, ...(onDemand(sv) ? { on_demand: true } : {}) };
+  const [pid, exit] = line.split('\t');
+  return { label: sv.label, status: pid === '-' ? 'loaded' : 'running', pid: pid === '-' ? null : Number(pid), last_exit: exit };
+}
+
+/** How a service entry reads in `jori status`: its state and the detail shown. */
+function serviceLine(sv) {
+  if (sv.status === 'running') return { state: 'running', detail: sv.pid ? `pid ${sv.pid}` : 'running' };
+  if (sv.status === 'loaded') return { state: 'loaded', detail: 'loaded' };
+  if (sv.on_demand) return { state: 'idle', detail: 'idle (on demand)' };
+  return { state: 'failed', detail: sv.status };
+}
+
 function collectStatus() {
   const status = { processManager: null, chat: null, ops: null, services: [], heartbeat_age_seconds: null, triage: { received: 0, actions: 0, paused: fs.existsSync(PAUSE_FLAG) }, next_task: null };
 
@@ -565,18 +588,7 @@ function collectStatus() {
 
   // services from launchctl
   const lc = shSafe('launchctl list') || '';
-  const svcLabels = loadServices().filter(s => s.type === 'launchagent').map(s => s.label);
-  for (const label of svcLabels) {
-    const line = lc.split('\n').find(l => l.endsWith('\t' + label));
-    if (!line) { status.services.push({ label, status: 'not loaded', pid: null }); continue; }
-    const [pid, exit, lbl] = line.split('\t');
-    status.services.push({
-      label,
-      status: pid === '-' ? 'loaded' : 'running',
-      pid: pid === '-' ? null : Number(pid),
-      last_exit: exit,
-    });
-  }
+  for (const sv of loadServices().filter(s => s.type === 'launchagent')) status.services.push(serviceEntry(sv, lc));
 
   // heartbeat age
   try {
@@ -652,16 +664,14 @@ function cmdServices(args) {
       const tmuxOut = shSafe('/opt/homebrew/bin/tmux list-panes -t ' + sv.session + ' -F "#{pane_index} #{pane_current_command}"');
       return { ...sv, status: tmuxOut ? 'running' : 'not running' };
     }
-    const line = lc.split('\n').find(l => l.endsWith('\t' + sv.label));
-    if (!line) return { ...sv, status: 'not loaded', pid: null };
-    const [pid] = line.split('\t');
-    return { ...sv, status: pid === '-' ? 'loaded' : 'running', pid: pid === '-' ? null : Number(pid) };
+    const e = serviceEntry(sv, lc);
+    return { ...sv, status: e.status, pid: e.pid, ...(e.on_demand ? { on_demand: true } : {}) };
   });
   if (hasFlag(args, '--json')) { console.log(JSON.stringify(enriched, null, 2)); return; }
   const rows = enriched.map(s => ({
     name: s.name,
     type: s.type,
-    status: s.status,
+    status: s.on_demand && s.status === 'not loaded' ? 'idle (on demand)' : s.status,
     pid: s.pid ?? '—',
     description: s.description.slice(0, 60),
   }));
@@ -3885,7 +3895,10 @@ async function loadCliExtensions() {
 }
 const cliCtx = { ROOT, TOOLS, HOME, OWNER, c, table, hasFlag, getFlag, die };
 
-if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') {
+if (require.main !== module) {
+  // Loaded by a test for its helpers: run no subcommand.
+  module.exports = { onDemand, serviceEntry, serviceLine };
+} else if (!cmd || cmd === 'help' || cmd === '--help' || cmd === '-h') {
   if (!cliExtensionFiles().length) { cmdHelp(); process.exit(0); }
   loadCliExtensions().then((ext) => { cmdHelp(ext); process.exit(0); });
 } else if (dispatch[cmd]) {

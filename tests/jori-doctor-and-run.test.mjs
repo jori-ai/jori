@@ -40,6 +40,8 @@
 //    `transient` service (resilience-test, which removes its own plist after
 //    72h) is not a missing plist. Both read red on every doctor run before.
 //
+// 7. `jori status` / `jori services` show such a transient launch agent as idle — see its section at the end.
+//
 // All run the real CLI against a fixture HOME with fake `crontab` / `curl`
 // first on PATH (the jori-doctor-null-trigger.test.mjs harness), so no
 // supervisor, network, real crontab or dispatch is touched.
@@ -51,6 +53,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { createRequire } from "node:module";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -536,4 +539,56 @@ it("doctor: a LaunchAgent-launched trigger is owned; a transient service's absen
   assert.equal(plists.ok, false);
   assert.ok(plists.detail.includes("ai.claude.zz-gone"), plists.detail);
   assert.ok(!plists.detail.includes("zz-transient"), plists.detail);
+});
+
+// ─── 7. status: a transient launch agent reads idle, not failed ────────
+// A launch agent marked `transient` (installs its plist only while it runs)
+// that is not loaded shows a grey "idle (on demand)" in `jori status` and
+// `jori services`, as doctor already accepts. Any other missing service still
+// reads failed, `expected_running: false` included: a scheduled agent stays
+// loaded between runs, so not loaded means it will never fire. The CLI exports
+// these helpers, and runs no subcommand, when it is required.
+
+const { onDemand, serviceEntry, serviceLine } = createRequire(import.meta.url)(path.join(ROOT, "bin/jori"));
+const LC = ["PID\tStatus\tLabel", "734\t0\tai.example.session", "-\t0\tai.example.scheduled"].join("\n");
+const svc = (label, extra = {}) => ({ name: label, type: "launchagent", label, ...extra });
+
+it("status: a transient service that is not loaded reads idle (on demand)", () => {
+  const e = serviceEntry(svc("ai.example.kill-test", { transient: true }), LC);
+  assert.equal(e.status, "not loaded");
+  assert.equal(e.on_demand, true);
+  assert.deepEqual(serviceLine(e), { state: "idle", detail: "idle (on demand)" });
+});
+
+it("status: a scheduled expected_running false service that is not loaded still reads failed", () => {
+  const e = serviceEntry(svc("ai.example.daily", { expected_running: false }), LC);
+  assert.equal(e.on_demand, undefined);
+  assert.deepEqual(serviceLine(e), { state: "failed", detail: "not loaded" });
+});
+
+it("status: a missing service that should be loaded still reads failed", () => {
+  const e = serviceEntry(svc("ai.example.watcher"), LC);
+  assert.equal(e.on_demand, undefined);
+  assert.deepEqual(serviceLine(e), { state: "failed", detail: "not loaded" });
+});
+
+it("status: running and loaded services read as before, flags or not", () => {
+  const run = serviceEntry(svc("ai.example.session", { transient: true }), LC);
+  assert.deepEqual(run, { label: "ai.example.session", status: "running", pid: 734, last_exit: "0" });
+  assert.deepEqual(serviceLine(run), { state: "running", detail: "pid 734" });
+  assert.deepEqual(serviceLine(serviceEntry(svc("ai.example.scheduled", { expected_running: false }), LC)), { state: "loaded", detail: "loaded" });
+});
+
+it("status: onDemand reads the transient flag only", () => {
+  assert.equal(onDemand(svc("a", { transient: true })), true);
+  assert.equal(onDemand(svc("b", { expected_running: false })), false);
+  assert.equal(onDemand(svc("c", { expected_running: true })), false);
+  assert.equal(onDemand(svc("d")), false);
+  assert.equal(onDemand(null), false);
+});
+
+it("status: with no launchctl output only transient services read idle", () => {
+  assert.equal(serviceLine(serviceEntry(svc("x", { transient: true }), null)).state, "idle");
+  assert.equal(serviceLine(serviceEntry(svc("y"), "")).state, "failed");
+  assert.equal(serviceLine(serviceEntry(svc("z", { expected_running: false }), "")).state, "failed");
 });
