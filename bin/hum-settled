@@ -7,40 +7,27 @@
 // backfilling the index, and measuring it.
 //
 // Usage:
-//   hum-settled check [--dry-run] [--as-of <iso>] [--where append|send|heads-up]
+//   hum-settled check [--dry-run] [--where append|send]
 //       stdin {text, lane?, kind?, id?, change_claim?}: prints the verdict.
-//       --as-of replays it as of that moment: only records dated before it
-//       (calendar, travel timeline and wiki as they are now); a dry run.
 //       --dry-run writes no verdict, index row, verdict cache or shadow-week
 //       stamp (the vector cache may still fill: it is only a cache). The model
 //       is still asked.
-//   hum-settled gate [--dry-run] [--capture-id <file>]
-//       The role heads-up check bin/jori-send-curl runs before a proactive
-//       chat or questions message that is not a hum send. stdin {message,
-//       intent, channel, agent?, conversation?, no_push?, private_intent?,
-//       p1_message?, question?, role?}. Prints {action: send|drop, reason, said?}.
-//       On drop with --capture-id, writes the {"suppressed":true} sentinel the
-//       senders read. Fails open: any error or the 45 s backstop prints send.
 //   hum-settled index
-//       Sync the index from the ledgers (and the travel timeline), embed every
-//       row that has no vector yet, and fill the word index over every store
-//       (mail threads, calendar, the whole chat; the first run backfills
-//       everything, a few minutes). Prints coverage.
+//       Sync the index from the ledgers and embed every row that has no vector
+//       yet (the first run backfills everything, ~1 minute). Prints coverage.
 //   hum-settled stats [--since 7d] [--json]
 //       The weekly measurement (jobs/hum-review.md): verdicts by outcome, where,
 //       the kind of record matched and lane; the repeats that may still have got
-//       through (pings the user skipped, reacted to in words, or answered
-//       negatively in the window, listed for the reviewer to judge); and the
-//       coverage of the index and of every store the word search reads.
+//       through (pings the user skipped or answered negatively in the window,
+//       listed for the reviewer to judge); and index coverage.
 //   hum-settled tail [-n 10]
 //
 // Kill switch: touch data/.hum-settled-off (or HUM_SETTLED_OFF=1).
 
 import fs from "node:fs";
 import path from "node:path";
-import { checkSettled, checkHeadsUp, blocksFile, vectorsFor, describeMatch, refreshTravel } from "../lib/hum-settled.mjs";
-import { syncIndex, readJsonl, dataDir, travelSnapshotFile } from "../lib/hum-settled-index.mjs";
-import { syncAll, ftsCoverage } from "../lib/hum-settled-fts.mjs";
+import { checkSettled, blocksFile, vectorsFor, describeMatch } from "../lib/hum-settled.mjs";
+import { syncIndex, readJsonl, dataDir } from "../lib/hum-settled-index.mjs";
 
 const argv = process.argv.slice(2);
 const cmd = argv[0] && !argv[0].startsWith("-") ? argv[0] : "check";
@@ -52,46 +39,18 @@ function sinceMs(spec) {
   if (!Number.isFinite(n)) return 0;
   return String(spec).endsWith("h") ? Date.now() - n * 3_600_000 : Date.now() - n * 86_400_000;
 }
-// Reaction tokens that are not pushback (the app's own taps, and "later").
-const POSITIVE_REACTIONS = new Set(["helpful", "more", "snooze", "💤", "👍", "❤️", "up"]);
 const count = (rows, f) => rows.reduce((m, r) => { const k = f(r) ?? "?"; m[k] = (m[k] || 0) + 1; return m; }, {});
 
 async function check() {
   let input = null;
   try { input = JSON.parse(fs.readFileSync(0, "utf8")); } catch {}
   if (!input || !input.text) { console.error("hum-settled check: stdin must be JSON {text, lane?, kind?, id?, change_claim?}"); process.exit(2); }
-  // --as-of <iso>: replay, seeing only what was on record before then (implies --dry-run).
-  const asOf = opt("--as-of");
-  const v = await checkSettled(input, { where: opt("--where") || "send", dryRun: has("--dry-run") || Boolean(asOf), ...(asOf ? { deps: { asOf } } : {}) });
+  const v = await checkSettled(input, { where: opt("--where") || "send", dryRun: has("--dry-run") });
   process.stdout.write(JSON.stringify({ ...v, said: v.match ? describeMatch(v.match) : null }, null, 1) + "\n");
-}
-
-async function gate() {
-  const capture = opt("--capture-id");
-  const send = (o) => { process.stdout.write(JSON.stringify({ action: "send", ...o }) + "\n"); process.exit(0); };
-  const backstop = setTimeout(() => send({ checked: false, reason: "fail-open: gate backstop" }), 45_000);
-  backstop.unref();
-  let input = null;
-  try { input = JSON.parse(fs.readFileSync(0, "utf8")); } catch {}
-  if (!input || typeof input !== "object") send({ checked: false, reason: "bad input" });
-  let d;
-  try { d = await checkHeadsUp(input, { dryRun: has("--dry-run") }); }
-  catch (e) { send({ checked: false, reason: `fail-open: ${String(e?.message || e).slice(0, 120)}` }); }
-  clearTimeout(backstop);
-  if (d.action === "drop" && capture && !has("--dry-run")) {
-    try {
-      const tmp = `${capture}.tmp.${process.pid}`;
-      fs.writeFileSync(tmp, JSON.stringify({ suppressed: true, by: "hum-settled", reason: `already settled: ${d.said || d.reason}` }) + "\n");
-      fs.renameSync(tmp, capture);
-    } catch { /* the caller's bookkeeping degrades; the send is still held */ }
-  }
-  process.stdout.write(JSON.stringify(d) + "\n");
 }
 
 async function index() {
   const dir = dataDir();
-  const travel = await refreshTravel({ dir, force: true });
-  if (travel.error) console.log(`travel timeline: not refreshed (${travel.error}); the last snapshot stands`);
   const { index: idx, added } = syncIndex({ dir });
   const { vectors, made, missing } = await vectorsFor(idx, { dir, budget: Infinity });
   const bySource = count([...idx.values()], (r) => r.source);
@@ -99,10 +58,6 @@ async function index() {
   console.log(`index: ${idx.size} rows (${added} new this sync) ${JSON.stringify(bySource)}`);
   console.log(`vectors: ${vectors.size} (${made} embedded now${missing ? `, ${missing} still missing: embedder unavailable?` : ""})`);
   console.log(`covers ${dates[0] || "–"} → ${dates[dates.length - 1] || "–"}`);
-  const { db, counts, errors } = await syncAll({ dir, index: idx, chatPages: 1000, uncapped: true });
-  db.close();
-  console.log(`word index: added ${JSON.stringify(counts)}${errors.length ? ` · errors: ${errors.join("; ")}` : ""}`);
-  console.log(`word index coverage: ${JSON.stringify(ftsCoverage(dir))}`);
 }
 
 function coverage(dir) {
@@ -112,14 +67,7 @@ function coverage(dir) {
   const rows = [...idx.values()];
   const dates = rows.map((r) => r.at).filter(Boolean).sort();
   const embedded = rows.filter((r) => vecs[r.key]).length;
-  let travelAt = null;
-  try { travelAt = JSON.parse(fs.readFileSync(travelSnapshotFile(dir), "utf8")).fetched_at || null; } catch {}
-  return {
-    rows: rows.length, by_source: count(rows, (r) => r.source), embedded, embedded_rate: rows.length ? Math.round((embedded / rows.length) * 100) / 100 : null,
-    oldest: dates[0] || null, newest: dates[dates.length - 1] || null, travel_snapshot_at: travelAt,
-    // The word index (lib/hum-settled-fts.mjs): documents and date span per store.
-    stores: (() => { try { return ftsCoverage(dir); } catch { return {}; } })(),
-  };
+  return { rows: rows.length, by_source: count(rows, (r) => r.source), embedded, embedded_rate: rows.length ? Math.round((embedded / rows.length) * 100) / 100 : null, oldest: dates[0] || null, newest: dates[dates.length - 1] || null };
 }
 
 function stats() {
@@ -133,17 +81,6 @@ function stats() {
   const pushback = readJsonl(path.join(dir, "hum-responses.jsonl"))
     .filter((r) => Date.parse(r.ts || "") >= since && (r.disposition === "negative" || String(r.reply_text || "").trim() === "skip"))
     .map((r) => ({ ts: r.ts, ping_id: r.ping_id, lane: r.lane, ping: String(r.ping_text || r.subject_key || "").slice(0, 140), reply: String(r.reply_text || "").slice(0, 140) }));
-  // Reactions too: a skip or thumbs-down, or a reaction typed in words ("it's
-  // scheduled", "already handled"). The positive taps and a snooze are left out.
-  const seenPings = new Set(pushback.map((p) => p.ping_id).filter(Boolean));
-  for (const f of readJsonl(path.join(dir, "hum-feedback.jsonl"))) {
-    const at = f.reaction_at || f.sent_at;
-    const reaction = String(f.reaction ?? "").trim();
-    if (!reaction || POSITIVE_REACTIONS.has(reaction) || Date.parse(at || "") < since || seenPings.has(f.ping_id)) continue;
-    seenPings.add(f.ping_id);
-    pushback.push({ ts: at, ping_id: f.ping_id, lane: f.lane, ping: String(f.findings?.[0]?.signal || "").slice(0, 140), reply: reaction.slice(0, 140), via: "reaction" });
-  }
-  pushback.sort((a, b) => String(a.ts).localeCompare(String(b.ts)));
   const s = {
     since: new Date(since).toISOString(), verdicts: rows.length, blocked: blocked.length, new: rows.length - blocked.length,
     blocked_by_where: count(blocked, (r) => r.where), blocked_by_record: count(blocked, (r) => r.matched?.kind),
@@ -160,7 +97,6 @@ function stats() {
   for (const p of pushback) console.log(`    ${p.ts.slice(0, 16)} ${p.lane}: ${p.ping} → "${p.reply}"`);
   const c = s.index;
   console.log(`  index: ${c.rows} rows ${JSON.stringify(c.by_source)}, ${c.embedded} embedded (${c.embedded_rate == null ? "–" : Math.round(c.embedded_rate * 100) + "%"}), ${c.oldest?.slice(0, 10) || "–"} → ${c.newest?.slice(0, 10) || "–"}`);
-  console.log(`  word index: ${Object.entries(c.stores || {}).map(([k, v]) => `${k} ${v.docs} (${v.oldest || "–"} → ${v.newest || "–"})`).join(" · ") || "not built"} · travel snapshot ${c.travel_snapshot_at?.slice(0, 16) || "none"}`);
 }
 
 function tail() {
@@ -173,10 +109,9 @@ function tail() {
 
 try {
   if (cmd === "check") await check();
-  else if (cmd === "gate") await gate();
   else if (cmd === "index") await index();
   else if (cmd === "stats") stats();
   else if (cmd === "tail") tail();
-  else { console.error("usage: hum-settled check [--dry-run] [--where append|send|heads-up] < {text,…} | gate [--dry-run] [--capture-id F] < {message,intent,channel,…} | index | stats [--since 7d] [--json] | tail [-n N]"); process.exit(2); }
+  else { console.error("usage: hum-settled check [--dry-run] [--where append|send] < {text,…} | index | stats [--since 7d] [--json] | tail [-n N]"); process.exit(2); }
   process.exit(0);
 } catch (e) { console.error(`hum-settled: ${e?.stack || e}`); process.exit(1); }
