@@ -19,6 +19,7 @@ import { execFile, spawn } from "node:child_process";
 import { promisify } from "node:util";
 import { createHash } from "node:crypto";
 import { installRoot } from "../lib/root.cjs";
+import { writeFileAtomic } from "../lib/atomic-write.js";
 const exec = promisify(execFile);
 
 const ROOT = installRoot();
@@ -417,7 +418,10 @@ async function applyItem(row) {
       const fp = path.resolve(ROOT, rel);
       if (!fp.startsWith(ROOT + path.sep)) return { ok: false, error: `bad path ${rel}` };
       fs.mkdirSync(path.dirname(fp), { recursive: true });
-      fs.writeFileSync(fp, Buffer.isBuffer(content) ? content : String(content));
+      // A new inode, not truncate-and-write on the same one: a shell script a running
+      // job is executing (run-ephemeral-opus.sh) is read by byte offset, and an
+      // in-place rewrite makes that run die when its `wait` returns.
+      writeFileAtomic(fp, Buffer.isBuffer(content) ? content : String(content));
       ensureExecIfScript(fp, String(content));
       rels.push(rel);
     }

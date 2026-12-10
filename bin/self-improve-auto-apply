@@ -48,6 +48,7 @@ import crypto from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { installRoot } from "../lib/root.cjs";
+import { writeFileAtomic } from "../lib/atomic-write.js";
 const exec = promisify(execFile);
 
 const ROOT = installRoot();
@@ -238,13 +239,13 @@ const restore = () => {
   for (const [rel, old] of Object.entries(before)) {
     const fp = path.resolve(ROOT, rel);
     if (old === null) fs.rmSync(fp, { force: true });
-    else fs.writeFileSync(fp, old);
+    else writeFileAtomic(fp, old);
   }
 };
 for (const [rel, content] of Object.entries(files)) {
   const fp = path.resolve(ROOT, rel);
   fs.mkdirSync(path.dirname(fp), { recursive: true });
-  fs.writeFileSync(fp, content);
+  writeFileAtomic(fp, content);   // new inode: never rewrite a running shell script in place
   if (content.startsWith("#!")) fs.chmodSync(fp, 0o755);
 }
 const message = `[auto-impl] ${summary}\n\n${card}${source ? `\n\nReview item: ${source}` : ""}\n\nApplied automatically under rubric schema v4 (${risk} risk, ${category}, ${landing.lines} changed lines). Revert with git revert.`;
