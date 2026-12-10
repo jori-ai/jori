@@ -272,3 +272,210 @@ test("hum-ideas-append carries Rule 14 and hum-settled stats reports verdicts an
   assert.equal(s.possible_repeats_that_got_through.length, 1, "the skip tapback in the window is listed");
   assert.ok(s.index.rows > 0);
 });
+
+// ── Everything, no time limit (2026-12-10, second build) ─────────────────────
+
+test("index: the whole ideas archive (folded per idea), sent mail, the travel timeline; chat-closed tasks count", () => {
+  const d = fixtureDir();
+  const w = (f, rows) => fs.writeFileSync(path.join(d, f), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+  w("hum-ideas-archive.jsonl", [
+    { id: "idea-closed", subject: "Rental return needs the key drop", rationale: "Overnight return", created_at: iso(200 * DAY) },
+    { id: "idea-closed", consumed: true, consumed_at: iso(199 * DAY), consumed_reason: "already done: the user confirmed the key drop" },
+    { id: "idea-pinged", subject: "Quill call time", consumed: true, consumed_at: iso(3 * DAY), ping_id: "p-quill" },
+    { id: "idea-reverted", subject: "Undone idea", consumed: true, consumed_at: iso(5 * DAY), consumed_reason: "dup", reverted_at: iso(4 * DAY) },
+    { id: "idea-aged", subject: "An idea that only aged out", expired: true, expired_at: iso(9 * DAY), expire_reason: "expired_window" },
+    { id: "idea-untrue", subject: "Rental counter closes at midnight", expired: true, expired_at: iso(9 * DAY), expire_reason: "premise_dead", expire_detail: "counter is 24h" },
+    { id: "idea-bookkeeping", consumed: true, consumed_at: iso(9 * DAY), consumed_reason: "reaction-log entry (not an idea)", ping_id: "p-told" },
+  ]);
+  w("email-sent.jsonl", [{ ts: iso(400 * DAY), kind: "sent", from_me: true, message_id: "m-1", thread_id: "t-1", to: "Rental Desk <desk@example.com>", subject: "Late return", text: "Can I return at 3:30am?\n<div>sig</div>" }]);
+  fs.mkdirSync(path.join(d, ".cache"), { recursive: true });
+  fs.writeFileSync(idx.travelSnapshotFile(d), JSON.stringify({ fetched_at: iso(0), segments: [{ id: "seg-1", metro: "springfield", place_label: "Springfield", arrive_at: "2026-12-13T20:00:00Z", depart_at: "2026-12-23T11:00:00Z", note: "car rental week", updated_at: iso(20 * DAY) }] }));
+  const t = JSON.parse(fs.readFileSync(path.join(d, "projects", "tasks.json"), "utf8"));
+  t.tasks["pt-4"] = { id: "pt-4", title: "Chat-closed task", status: "done", closed_by: "chat", closed_at: iso(2 * DAY), close_note: "done, said in chat", slips: [] };
+  fs.writeFileSync(path.join(d, "projects", "tasks.json"), JSON.stringify(t));
+  const rows = idx.buildRows(d);
+  const by = (k) => rows.find((r) => r.key === k);
+  assert.equal(by("idea:idea-closed").kind, "idea_closed");
+  assert.ok(by("idea:idea-closed").settled.includes("already done"));
+  assert.equal(by("idea:idea-closed").subject, "idea-closed");
+  assert.equal(by("idea:idea-pinged"), undefined, "a consumption the ping row already records is not repeated");
+  assert.equal(by("idea:idea-reverted"), undefined, "an undone consumption settles nothing");
+  assert.equal(by("idea:idea-aged"), undefined, "an idea that only aged out settles nothing");
+  assert.equal(by("idea:idea-untrue").kind, "found_untrue");
+  assert.equal(by("idea:idea-bookkeeping"), undefined, "bookkeeping closures are left out");
+  const sent = by("mail-sent:m-1");
+  assert.equal(sent.kind, "emailed"); assert.equal(sent.no_jev, true);
+  assert.ok(!sent.raised.includes("<div"), "the quoted signature is cut");
+  assert.equal(by("travel:seg-1").kind, "on_timeline");
+  assert.equal(by("task:pt-4").kind, "handled", "a task closed on the user's word in chat counts");
+});
+
+test("noteFeedback and noteTask write a reaction and a ticked task through at once; under a test with no dir they write nothing", () => {
+  const d = fixtureDir();
+  assert.equal(idx.noteFeedback({ ping_id: "p-x", sent_at: iso(DAY), lane: "ideas", findings: [{ signal: "Book the table", dedup_key: "k" }], reaction: "skip", reaction_at: iso(0) }, { dir: d }), true);
+  assert.equal(idx.noteTask({ id: "pt-9", title: "Book the table", status: "done", closed_by: "user", closed_at: iso(0), slips: [] }, { dir: d }), true);
+  const m = idx.readIndex(idx.indexFile(d));
+  assert.equal(m.get("ping:p-x").kind, "reacted");
+  assert.equal(m.get("task:pt-9").kind, "handled");
+  const prev = process.env.JORI_DATA_DIR; delete process.env.JORI_DATA_DIR;
+  try { assert.equal(idx.noteTask({ id: "pt-10", title: "x", status: "done", closed_by: "user", closed_at: iso(0), slips: [] }), false); }
+  finally { if (prev !== undefined) process.env.JORI_DATA_DIR = prev; }
+});
+
+const fts = await import("../lib/hum-settled-fts.mjs");
+const { DatabaseSync } = await import("node:sqlite");
+
+function ledgerDbs(d) {
+  const mail = new DatabaseSync(path.join(d, "email-people.db"));
+  mail.exec("CREATE TABLE messages (msg_id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, at INTEGER NOT NULL, outbound INTEGER NOT NULL, list INTEGER NOT NULL DEFAULT 0, from_email TEXT, subject TEXT, snippet TEXT)");
+  const add = mail.prepare("INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)");
+  add.run("e1", "t1", Date.parse("2009-05-01"), 0, 0, "desk@thriftyish.example", "Your Thriftyish booking 719598 is confirmed", "Return at the airport rental center");
+  add.run("e2", "t2", Date.now() - DAY, 1, 0, null, "Re: late return", "We will drop the keys in the box");
+  for (let i = 0; i < 40; i++) add.run(`n${i}`, `tn${i}`, Date.now() - i * DAY, 0, 1, "news@example.com", `Weekly news ${i}`, "the news of the week for you");
+  mail.close();
+  const cal = new DatabaseSync(path.join(d, "calendar-people.db"));
+  cal.exec("CREATE TABLE events (event_id TEXT PRIMARY KEY, start_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, all_day INTEGER NOT NULL DEFAULT 0, title TEXT, location TEXT, kind TEXT NOT NULL, status TEXT, self_response TEXT, organizer_self INTEGER NOT NULL DEFAULT 0, recurring_id TEXT, guests INTEGER NOT NULL DEFAULT 0, synced_at INTEGER NOT NULL, platform TEXT, start_local TEXT)");
+  cal.prepare("INSERT INTO events (event_id, start_ms, end_ms, title, location, kind, status, synced_at, start_local) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)").run("ev1", Date.parse("2026-12-23T08:30:00Z"), Date.parse("2026-12-23T09:00:00Z"), "Thriftyish car return", "airport rental center", "unknown", "confirmed", Date.now(), "2026-12-23T03:30:00-05:00");
+  cal.close();
+}
+
+test("word index: mail, calendar and chat are copied past their watermarks and searched by BM25, with no date cutoff", async () => {
+  const d = fixtureDir();
+  ledgerDbs(d);
+  const chat = [{ id: "c1", role: "user", content: "I'll ask the Thriftyish counter at pickup", created_at: "2026-11-19T10:00:00Z" }, { id: "c2", role: "assistant", content: "Booked the Thriftyish car", created_at: "2026-11-19T11:00:00Z" }];
+  const fetchChat = async (since) => chat.filter((m) => !since || m.created_at > since);
+  const { index } = idx.syncIndex({ dir: d });
+  const a = await fts.syncAll({ dir: d, index, fetchChat });
+  assert.equal(a.counts.mail, 42); assert.equal(a.counts.calendar, 1); assert.equal(a.counts.chat, 2); assert.ok(a.counts.index > 0);
+  const hits = fts.searchFts(a.db, "Thriftyish return 3:30am", { k: 5 });
+  a.db.close();
+  assert.equal(hits.mail[0].key, "e1", "a 2009 message is found: age is no cutoff");
+  assert.equal(hits.calendar[0].key, "ev1");
+  assert.deepEqual(hits.chat.map((h) => h.kind).sort(), ["said", "told"]);
+  const b = await fts.syncAll({ dir: d, index, fetchChat });
+  assert.deepEqual([b.counts.mail, b.counts.calendar, b.counts.chat, b.counts.index], [0, 0, 0, 0], "a second sync copies nothing new");
+  const toks = fts.queryTokens(b.db, "the news Thriftyish", { minDf: 10 });
+  b.db.close();
+  assert.ok(toks.includes("thriftyish") && !toks.includes("news"), "a word in most documents is dropped from the query");
+  assert.equal(fts.ftsCoverage(d).mail.oldest, "2009-05-01");
+  // The calendar ledger updates an event in place (same rowid): a cancellation still reaches the copy.
+  const cal = new DatabaseSync(path.join(d, "calendar-people.db"));
+  cal.prepare("UPDATE events SET status = 'cancelled', synced_at = ? WHERE event_id = 'ev1'").run(Date.now() + 1000);
+  cal.close();
+  const c = await fts.syncAll({ dir: d, index, fetchChat });
+  assert.equal(c.counts.calendar, 1, "the edited event is copied again");
+  const again = fts.searchFts(c.db, "Thriftyish return", { k: 5 });
+  c.db.close();
+  assert.equal(again.calendar.length, 1, "one copy, not two");
+  assert.ok(again.calendar[0].body.includes("cancelled"));
+});
+
+test("shortlist: word hits from mail and calendar are re-scored by meaning; they and the wiki alone can call the model; mail keeps Jev out", async () => {
+  const d = fixtureDir();
+  const searchWords = async () => ({
+    index: [], chat: [],
+    mail: [{ store: "mail", key: "e1", at: "2009-05-01T00:00:00Z", kind: "mail_in", title: "Your Rental booking is confirmed", body: "from desk@x: key box" }, { store: "mail", key: "e9", at: "2020-01-01T00:00:00Z", kind: "mail_in", title: "Unrelated newsletter", body: "nothing here" }],
+    calendar: [{ store: "calendar", key: "ev1", at: "2026-12-23T03:30:00-05:00", kind: "on_calendar", title: "Rental car return", body: "airport" }],
+  });
+  let seen = null;
+  const judge = async (c, recs) => { seen = recs; return { settled_by: recs.find((r) => r.source === "calendar").id, change: "none", decided_by: "test" }; };
+  const v = await hs.checkSettled({ text: "Quill something", lane: "ideas" }, { deps: { dir: d, index: new Map(), embed: fakeEmbed, searchWords, searchChat: async () => [], searchWiki: async () => [], judge } });
+  assert.equal(v.checked, true);
+  assert.equal(seen, null, "word hits unrelated by meaning do not call the model");
+  const w = await hs.checkSettled({ text: "Rental return at 3:30am", lane: "ideas" }, { deps: { dir: d, index: new Map(), embed: fakeEmbed, searchWords, searchChat: async () => [], searchWiki: async () => [], judge } });
+  assert.equal(w.block, true);
+  assert.equal(w.match.source, "calendar");
+  assert.ok(seen.some((r) => r.source === "mail" && r.ref === "mail:e1"), "a 2009 email is shown: no date cutoff");
+  assert.ok(!seen.some((r) => r.ref === "mail:e9"), "an unrelated word hit stays below the floor");
+  assert.ok(seen.every((r) => r.source === "wiki" || r.no_jev), "mail and calendar records are Max-ladder only");
+  let wikiOnly = null;
+  const x = await hs.checkSettled({ text: "Riding course plan", lane: "ideas" }, { deps: { dir: d, index: new Map(), embed: fakeEmbed, searchChat: async () => [], searchWiki: async () => [{ id: "day_2026-11-19", title: "Nov 19", snippet: "decided to do the riding course in January", date: "2026-11-19" }], judge: async (c, recs) => { wikiOnly = recs; return { settled_by: recs[0].id, change: "none", decided_by: "test" }; } } });
+  assert.equal(x.block, true, "a day page alone can settle it");
+  assert.equal(wikiOnly[0].source, "wiki");
+  assert.equal(wikiOnly[0].at, "2026-11-19");
+});
+
+test("judge: a shortlist holding mail or calendar text never reaches Jev", async () => {
+  const d = fixtureDir();
+  let skip;
+  await hs.judgeSettled({ text: "Rental return", lane: "ideas" }, [{ id: "r0", source: "mail", kind: "mail_in", raised: "x", settled: "y", no_jev: true }], {
+    dir: d, decideFn: async (o) => { skip = o.skipJev ?? null; return { value: { settled_by: null }, used: "legacy" }; }, ladder: async () => ({ settled_by: null, decided_by: "t" }),
+  });
+  // With no question template on file the ladder alone decides (no Jev at all); with one, skipJev is set.
+  assert.ok(skip === undefined || skip === "mail-calendar-record", String(skip));
+});
+
+test("replay (--as-of): records dated after the moment are not seen", async () => {
+  const d = fixtureDir();
+  const judge = async (c, recs) => ({ settled_by: recs[0]?.id || null, change: "none", decided_by: "test" });
+  const now = await hs.checkSettled({ text: "Heads-up: the Rental car goes back at 3:30am", lane: "ideas" }, { dryRun: true, deps: { dir: d, embed: fakeEmbed, searchChat: async () => [], searchWiki: async () => [], judge } });
+  assert.equal(now.block, true);
+  const then = await hs.checkSettled({ text: "Heads-up: the Rental car goes back at 3:30am", lane: "ideas" }, { dryRun: true, deps: { dir: d, asOf: iso(400 * DAY), embed: fakeEmbed, searchChat: async () => [], searchWiki: async () => [], judge } });
+  assert.equal(then.block, false, "nothing about it was on record 400 days ago");
+  assert.equal(idx.readJsonl(hs.blocksFile(d)).length, 0, "a replay logs nothing");
+});
+
+test("role heads-ups: answers, reminders, pointers and private alerts are not checked; a settled heads-up is dropped", async () => {
+  assert.equal(hs.headsUpScope({ intent: "flights-scan", channel: "chat" }).check, true);
+  assert.equal(hs.headsUpScope({ intent: "decision:ask", channel: "questions", question: true }).check, true);
+  assert.equal(hs.headsUpScope({ intent: "flights-scan", channel: "system" }).check, false);
+  assert.equal(hs.headsUpScope({ intent: "flights-scan", channel: "chat", conversation: "role:travel" }).check, false);
+  assert.equal(hs.headsUpScope({ intent: "flights-scan", channel: "chat", agent: "chat" }).check, false);
+  assert.equal(hs.headsUpScope({ intent: "watch:x", channel: "chat" }).check, false);
+  assert.equal(hs.headsUpScope({ intent: "p1-email", channel: "chat" }).check, false);
+  assert.equal(hs.headsUpScope({ intent: "morning-digest", channel: "chat" }).check, false);
+  assert.equal(hs.headsUpScope({ intent: "anything", channel: "chat", no_push: true }).check, false);
+  assert.equal(hs.headsUpScope({ intent: "net-worth", channel: "chat", private_intent: true }).check, false);
+  assert.equal(hs.headsUpScope({ intent: "hum:ideas", channel: "chat" }).check, false, "hum sends are checked by resolve-first");
+  assert.equal(hs.headsUpScope({ intent: "", channel: "chat" }).check, false, "no intent: an answer to a handed-over request is never held");
+  assert.equal(hs.headsUpScope({ intent: "login-alert", channel: "chat", skip_precheck: true }).check, false, "a --skip-precheck alert is never held");
+  assert.equal(hs.headsUpScope({ intent: "action-approval-result", channel: "chat" }).check, false);
+  assert.equal(hs.headsUpScope({ intent: "stuck-request", channel: "chat" }).check, false);
+  const d = fixtureDir();
+  const deps = { dir: d, embed: fakeEmbed, searchChat: async () => [], searchWiki: async () => [], judge: async (c, recs) => ({ settled_by: recs.find((r) => r.source === "task")?.id || null, change: "none", decided_by: "test" }) };
+  const drop = await hs.checkHeadsUp({ message: "Heads-up: confirm the Rental car can go back at 3:30am", intent: "flights-scan", channel: "chat" }, { deps });
+  assert.equal(drop.action, "drop");
+  assert.ok(drop.said.includes("dealt with it on"));
+  assert.equal(idx.readJsonl(hs.blocksFile(d)).pop().where, "heads-up");
+  const asked = await hs.checkHeadsUp({ message: "Heads-up: confirm the Rental car can go back at 3:30am", intent: "flights-scan", channel: "chat", conversation: "role:travel" }, { deps });
+  assert.equal(asked.action, "send", "an answer where it was asked is never held");
+});
+
+test("jori-send-curl: a non-hum chat send runs the settled gate (a drop posts nothing); a hum send does not", () => {
+  const h = fs.mkdtempSync(path.join(os.tmpdir(), "hs-send-"));
+  const inst = path.join(h, "Dev", "jori");
+  fs.mkdirSync(path.join(inst, "data"), { recursive: true });
+  fs.writeFileSync(path.join(inst, ".e" + "nv"), "SUPABASE_SERVICE_ROLE_KEY=fake\n");
+  const rec = path.join(h, "gate-in.json");
+  const gate = path.join(h, "fake-settled");
+  fs.writeFileSync(gate, `const fs = require("node:fs");
+const a = process.argv.slice(2);
+fs.writeFileSync(process.env.GATE_RECORD, JSON.stringify({ argv: a, input: JSON.parse(fs.readFileSync(0, "utf8")) }));
+const i = a.indexOf("--capture-id");
+if (i >= 0) fs.writeFileSync(a[i + 1], JSON.stringify({ suppressed: true, by: "hum-settled" }));
+process.stdout.write(JSON.stringify({ action: "drop", said: "the user dealt with it on 2026-11-21" }) + "\\n");
+`);
+  const PATHX = `${path.dirname(process.execPath)}:${process.env.PATH}`;
+  const cap = path.join(h, "cap");
+  const SEND = path.join(HERE, "../bin/jori-send-curl");
+  const r = spawnSync(SEND, ["--intent", "flights-scan", "--capture-id", cap, "--conversation", "role:travel", "Heads-up: the car goes back at 3:30am"], {
+    encoding: "utf8", timeout: 30_000, env: { ...process.env, PATH: PATHX, HOME: h, HUM_SETTLED_BIN: gate, GATE_RECORD: rec, HUM_RESOLVE_BIN: path.join(h, "none") },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!r.stdout.includes("Message sent"), "nothing posted");
+  assert.ok(r.stderr.includes("hum-settled: not sent"), r.stderr);
+  const seen = JSON.parse(fs.readFileSync(rec, "utf8"));
+  assert.equal(seen.argv[0], "gate");
+  assert.equal(seen.input.intent, "flights-scan");
+  assert.equal(seen.input.conversation, "role:travel", "the scope decision is the gate's: it gets the conversation");
+  assert.equal(JSON.parse(fs.readFileSync(cap, "utf8")).suppressed, true);
+  fs.unlinkSync(rec);
+  // A hum send: resolve-first (faked here to drop) runs the settled check itself; this gate never sees it.
+  const resolve = path.join(h, "fake-resolve");
+  fs.writeFileSync(resolve, `process.stdout.write(JSON.stringify({ action: "drop", verdict: "resolved" }) + "\\n");`);
+  const hum = spawnSync(SEND, ["--intent", "hum:ideas:x", "--no-push", "A hum ping"], {
+    encoding: "utf8", timeout: 30_000, env: { ...process.env, PATH: PATHX, HOME: h, HUM_SETTLED_BIN: gate, GATE_RECORD: rec, HUM_RESOLVE_BIN: resolve },
+  });
+  assert.equal(hum.status, 0, hum.stderr);
+  assert.ok(!fs.existsSync(rec), "a hum send is checked by resolve-first, not here");
+});
