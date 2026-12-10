@@ -39,13 +39,13 @@ enum JoriTheme {
     static let confirmedWash = dynamic(light: 0xDDF5E4, dark: 0x163D26)
     static let deny = dynamic(light: 0xD93A33, dark: 0xFF5F57)
 
-    // The Jori icon's own colours, the same in light and dark: the diagonal
-    // navy it sits on (lighter blue top-left, deep navy bottom-right) and the
-    // mint-cyan of its eyes. Only the opening screens (splash, sign-in, lock)
-    // use them, so they open on the icon itself.
-    static let iconLight = Color(red: 0x2B / 255, green: 0x54 / 255, blue: 0xB8 / 255)
-    static let iconBlue = Color(red: 0x1A / 255, green: 0x35 / 255, blue: 0x7C / 255)   // = JoriBlue, the launch screen
-    static let iconDeep = Color(red: 0x0A / 255, green: 0x16 / 255, blue: 0x40 / 255)
+    // The Jori icon's own colours, the same in light and dark: the midnight
+    // indigo the orb sits on, as a soft diagonal (a touch lighter top-left,
+    // deeper bottom-right), and the mint-cyan accent. Only the opening screens
+    // (splash, sign-in, lock) use them, so they open on the icon itself.
+    static let iconLight = Color(red: 0x1A / 255, green: 0x0A / 255, blue: 0x63 / 255)
+    static let iconBlue = Color(red: 0x0B / 255, green: 0x01 / 255, blue: 0x46 / 255)   // = JoriBlue, the launch screen
+    static let iconDeep = Color(red: 0x05 / 255, green: 0x00 / 255, blue: 0x2A / 255)
     static let eye = Color(red: 0x2A / 255, green: 0xF2 / 255, blue: 0xD4 / 255)
 
     static var canvas: Color {
@@ -340,6 +340,13 @@ struct JoriCommands: Commands {
 /// holds still under Reduce Motion.
 struct JoriMark: View {
     var size: CGFloat = 132
+    /// How far the orb has rolled. Only the splash rolls it; everywhere else
+    /// it sits upright.
+    var roll: Angle = .zero
+    /// 0...1: a highlight at the top-left that stays put while the orb turns
+    /// under it, the way light sits on glass. The art has its own highlight
+    /// there, so this is 0 while the orb is upright.
+    var glint: Double = 0
     /// The orb's coral-amber, matching the app icon.
     private static let glow = Color(red: 0xFF / 255, green: 0x8A / 255, blue: 0x5B / 255)
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -350,6 +357,21 @@ struct JoriMark: View {
             .resizable()
             .scaledToFit()
             .frame(width: size, height: size)
+            .rotationEffect(roll)
+            .overlay {
+                Circle()
+                    .fill(RadialGradient(colors: [.white.opacity(0.9), .white.opacity(0)],
+                                         center: .center,
+                                         startRadius: 0,
+                                         endRadius: size * 0.15))
+                    .frame(width: size * 0.3, height: size * 0.3)
+                    .scaleEffect(x: 1, y: 0.6)
+                    .rotationEffect(.degrees(-38))
+                    .offset(x: -size * 0.2, y: -size * 0.23)
+                    .blendMode(.screen)
+                    .opacity(0.6 * glint)
+                    .allowsHitTesting(false)
+            }
             .background {
                 // Centred on the orb.
                 Circle()
@@ -372,8 +394,8 @@ struct JoriMark: View {
     }
 }
 
-/// The icon's background under every opening screen: the same diagonal from
-/// lighter blue at the top-left to deep navy at the bottom-right. Its middle is the
+/// The icon's background under every opening screen: the icon's midnight
+/// indigo, a touch lighter at the top-left and deeper at the bottom-right. Its middle is the
 /// launch screen's flat JoriBlue, so the system launch image hands over to the
 /// splash without a seam behind the mark.
 struct JoriBackdrop: View {
@@ -386,17 +408,40 @@ struct JoriBackdrop: View {
 }
 
 /// The launch splash, while the session is read from the Keychain. The face
-/// sits exactly where the launch screen drew it (centred, 160 pt), so launch,
+/// starts exactly where the launch screen drew it (centred, 160 pt), so launch,
 /// splash and sign-in read as one moment; the name rises in underneath.
+///
+/// Then the orb rolls like a glass marble in a shallow dish, seen from the
+/// side: it eases out of rest, rocks from side to side with a slow wander,
+/// climbs a little as it leaves the middle, and turns by exactly the distance
+/// it has travelled, so the face tips over as it goes. A contact shadow
+/// follows it along the dish. Under Reduce Motion it stays where it started.
 struct SplashView: View {
     static let markSize: CGFloat = 160
+    /// The orb's radius in the art, as a share of the image's width (the
+    /// image has a transparent margin around the orb).
+    private static let orbRadius: CGFloat = 0.449
+    /// The farthest the orb rolls from the centre.
+    private static let reach: CGFloat = 60
+    /// The radius of the dish it rolls in: the larger, the flatter.
+    private static let dishRadius: CGFloat = 420
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var shown = false
+    @State private var started: Date?
 
     var body: some View {
         ZStack {
             JoriBackdrop()
-            JoriMark(size: Self.markSize)
+            if reduceMotion {
+                orb(Roll())
+            } else {
+                TimelineView(.animation) { ctx in
+                    orb(Roll(after: started.map { ctx.date.timeIntervalSince($0) } ?? 0))
+                }
+            }
+            // The name keeps its place under the centre while the orb rolls.
+            Color.clear
+                .frame(width: Self.markSize, height: Self.markSize)
                 .overlay(alignment: .bottom) {
                     Text(Install.displayName)
                         .font(JoriTheme.display(44))
@@ -414,7 +459,54 @@ struct SplashView: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Install.displayName)
         .onAppear {
+            started = Date()
             withAnimation(.easeOut(duration: 0.3)) { shown = true }
+        }
+    }
+
+    private func orb(_ roll: Roll) -> some View {
+        let size = Self.markSize
+        return ZStack {
+            // Where the orb touches the dish. It fades in as the orb starts
+            // to move: the launch image has no shadow to match.
+            Ellipse()
+                .fill(Color.black.opacity(0.45))
+                .frame(width: size * 0.5, height: size * 0.055)
+                .blur(radius: size * 0.03)
+                .offset(x: roll.x, y: size * (Self.orbRadius + 0.012) - roll.lift)
+                .opacity(roll.ease)
+            JoriMark(size: size, roll: roll.angle, glint: roll.glint)
+                .offset(x: roll.x, y: -roll.lift)
+        }
+    }
+
+    /// Where the orb is at one moment. The default is at rest in the centre,
+    /// which is also where every roll starts.
+    private struct Roll {
+        var x: CGFloat = 0
+        var lift: CGFloat = 0
+        var angle: Angle = .zero
+        var glint: Double = 0
+        var ease: Double = 0
+
+        init() {}
+
+        init(after seconds: TimeInterval) {
+            let t = max(0, seconds)
+            // Out of rest over the first second, with no jump in position or
+            // speed, however soon the splash ends.
+            let u = min(1, t / 1.0)
+            ease = u * u * (3 - 2 * u)
+            // Two swings that never line up the same way twice: a pendulum's
+            // rock, with a slower drift on top. Together they stay within 1.
+            let swing = 0.72 * sin(t * 2 * .pi / 3.4) + 0.28 * sin(t * 2 * .pi / 5.3)
+            x = SplashView.reach * CGFloat(ease * swing)
+            lift = x * x / (2 * SplashView.dishRadius)
+            // Rolling without slipping: angle = distance / radius. Rolling
+            // right turns it clockwise.
+            let radians = Double(x / (SplashView.markSize * SplashView.orbRadius))
+            angle = .radians(radians)
+            glint = min(1, abs(radians) / 0.45)
         }
     }
 }
