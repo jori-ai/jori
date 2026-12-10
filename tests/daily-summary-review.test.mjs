@@ -263,6 +263,26 @@ test("splitStays: back-to-back same-place stops are one stay, lodging included; 
   assert.match(f[0].detail, /one stay shown as 3 back-to-back stops/);
 });
 
+test("splitStays: stops with no name are one stay only when they sit on the same spot", () => {
+  const t = (h, m) => Date.UTC(2026, 11, 9, h, m);
+  const bare = (id, a, b, lat, lon) => ({ id, start_ts_ms: a, end_ts_ms: b, lat, lon, place: { name: null, source: "unknown" } });
+  // Two short pauses on one walk, about 230 m apart (0.0021 degrees of longitude at the equator): two places.
+  const walk = { stops: [bare("1", t(2, 23), t(2, 26), 10.0, 20.0), bare("2", t(2, 30), t(2, 33), 10.0, 20.0021)] };
+  assert.deepEqual(R.splitStays(walk), []);
+  // The same two pauses at the same spot (about 33 m apart) are one stay cut in two.
+  const spot = { stops: [bare("1", t(2, 23), t(2, 26), 10.0, 20.0), bare("2", t(2, 30), t(2, 33), 10.0003, 20.0)] };
+  const f = R.splitStays(spot);
+  assert.equal(f.length, 1);
+  assert.equal(f[0].severity, "high");
+  assert.match(f[0].detail, /one stay shown as 2 back-to-back stops/);
+  // No coordinates to tell them apart by: still read as one, as before.
+  const blind = { stops: [bare("1", t(2, 23), t(2, 26)), bare("2", t(2, 30), t(2, 33))] };
+  assert.equal(R.splitStays(blind).length, 1);
+  // A named stop beside a nameless one is never one stay, however close.
+  const named = { stops: [{ ...bare("1", t(2, 23), t(2, 26), 10.0, 20.0), title: "The Café" }, bare("2", t(2, 30), t(2, 33), 10.0, 20.0)] };
+  assert.deepEqual(R.splitStays(named), []);
+});
+
 test("duplicateTasks: the same task at the same minute twice is one task", () => {
   const f = R.duplicateTasks([{ title: "Check new mail at Example mailbox 120", completed_at: "23:39" }, { title: "Check new mail at Example mailbox 120", completed_at: "23:39" }, { title: "Other", completed_at: "10:00" }]);
   assert.equal(f.length, 1);
