@@ -340,38 +340,18 @@ struct JoriCommands: Commands {
 /// holds still under Reduce Motion.
 struct JoriMark: View {
     var size: CGFloat = 132
-    /// How far the orb has turned. Only `SpinningOrb` turns it; everywhere
-    /// else it sits upright.
-    var roll: Angle = .zero
-    /// 0...1: a highlight at the top-left that stays put while the orb turns
-    /// under it, the way light sits on glass. The art has its own highlight
-    /// there, so this is 0 while the orb is upright.
-    var glint: Double = 0
+    /// Turn the orb like a globe, so its face travels round it. Only
+    /// `SpinningOrb` asks for this; everywhere else, and under Reduce Motion,
+    /// the face looks straight out.
+    var turning = false
     /// The orb's coral-amber, matching the app icon.
     private static let glow = Color(red: 0xFF / 255, green: 0x8A / 255, blue: 0x5B / 255)
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var breathe = false
 
     var body: some View {
-        Image("JoriFace")
-            .resizable()
-            .scaledToFit()
+        orb
             .frame(width: size, height: size)
-            .rotationEffect(roll)
-            .overlay {
-                Circle()
-                    .fill(RadialGradient(colors: [.white.opacity(0.9), .white.opacity(0)],
-                                         center: .center,
-                                         startRadius: 0,
-                                         endRadius: size * 0.15))
-                    .frame(width: size * 0.3, height: size * 0.3)
-                    .scaleEffect(x: 1, y: 0.6)
-                    .rotationEffect(.degrees(-38))
-                    .offset(x: -size * 0.2, y: -size * 0.23)
-                    .blendMode(.screen)
-                    .opacity(0.6 * glint)
-                    .allowsHitTesting(false)
-            }
             .background {
                 // Centred on the orb.
                 Circle()
@@ -391,6 +371,187 @@ struct JoriMark: View {
                     breathe = true
                 }
             }
+    }
+
+    /// Still: the art with the face painted on (also the launch image).
+    /// Turning: the same glass with the face left off, and the face drawn on
+    /// its surface each frame. The glass and its highlights never move.
+    @ViewBuilder private var orb: some View {
+        if turning && !reduceMotion {
+            Image("JoriOrb")
+                .resizable()
+                .scaledToFit()
+                .overlay { TurningFace() }
+        } else {
+            Image("JoriFace")
+                .resizable()
+                .scaledToFit()
+        }
+    }
+}
+
+/// The orb's face — two dot eyes and a crescent smile — carried round the orb
+/// as it turns about its upright axis, the way a country crosses a globe: it
+/// slides to the right, narrows as it nears the edge, goes round the back and
+/// comes in again from the left. Laid over the face-less art (`JoriOrb`), and
+/// measured from the art with the face (`JoriFace`), so before it starts to
+/// turn it sits exactly where the launch image has it.
+///
+/// It eases from rest into the turn, so it takes over from the still launch
+/// image without a jump, and is visibly moving within half a second because
+/// the opening screens are often up only briefly.
+private struct TurningFace: View {
+    /// Seconds per full turn once up to speed.
+    private static let period: Double = 5.5
+    /// Seconds to come up to speed from rest.
+    private static let rampUp: Double = 0.5
+    /// 0..<1: how much the turn slows while the face is in front and hurries
+    /// while it is behind, so the orb is not blank for long. 0 turns evenly.
+    private static let linger: Double = 0.3
+    @State private var started: Date?
+
+    var body: some View {
+        TimelineView(.animation) { ctx in
+            let turned = Self.angle(after: started.map { ctx.date.timeIntervalSince($0) } ?? 0)
+            Canvas { context, canvasSize in
+                Self.draw(in: &context, size: canvasSize, turn: turned)
+            }
+        }
+        .allowsHitTesting(false)
+        .onAppear { if started == nil { started = Date() } }
+    }
+
+    /// Radians turned after `t` seconds: speeds up evenly over `rampUp` (no
+    /// jolt at the start), then keeps going, a little slower each time the
+    /// face comes round to the front (see `linger`).
+    private static func angle(after t: TimeInterval) -> Double {
+        let t = max(0, t)
+        let speed = 2 * Double.pi / period
+        let even = t < rampUp ? speed * t * t / (2 * rampUp) : speed * (t - rampUp / 2)
+        return even - linger * sin(even)
+    }
+
+    // The face as it is painted in the art, in units of the orb's radius from
+    // its centre (x to the right, y down), measured from JoriFace@3x.
+
+    /// The orb's radius as a share of the image's width.
+    private static let orbRadius: Double = 0.449
+    private static let eyeRadius: Double = 0.0186
+    private static let leftEye = (x: -0.326, y: -0.0935)
+    private static let rightEye = (x: 0.338, y: -0.0935)
+    /// The smile is the sliver between two parabolas that meet at its ends.
+    private static let smileMidX: Double = 0.0065
+    private static let smileHalfWidth: Double = 0.165
+    private static let smileEndY: Double = 0.060
+    private static let smileLowY: Double = 0.1086
+    private static let smileThickness: Double = 0.0167
+    /// The art's warm cream, and the coral haze it paints round it.
+    private static let cream = Color(red: 0xFF / 255, green: 0xEC / 255, blue: 0xBA / 255)
+    private static let haze = Color(red: 0xFF / 255, green: 0x6E / 255, blue: 0x5A / 255)
+
+    /// A place on the orb's surface, in radians: `lon` 0 faces the viewer and
+    /// grows to the viewer's right, `lat` grows upward.
+    private struct SpherePoint {
+        var lon: Double
+        var lat: Double
+    }
+
+    /// One eye or the smile: its outline on the surface, and its middle.
+    private struct Feature {
+        var centre: SpherePoint
+        var outline: [SpherePoint]
+    }
+
+    private static let features: [Feature] = [
+        eye(x: leftEye.x, y: leftEye.y),
+        eye(x: rightEye.x, y: rightEye.y),
+        smile(),
+    ]
+
+    /// The place on the front of the orb that the art shows at (x, y).
+    private static func onSphere(x: Double, y: Double) -> SpherePoint {
+        let lat = asin(max(-1, min(1, -y)))
+        let lon = asin(max(-1, min(1, x / cos(lat))))
+        return SpherePoint(lon: lon, lat: lat)
+    }
+
+    private static func eye(x: Double, y: Double) -> Feature {
+        let steps = 20
+        var outline: [SpherePoint] = []
+        for i in 0..<steps {
+            let a = 2 * Double.pi * Double(i) / Double(steps)
+            outline.append(onSphere(x: x + eyeRadius * cos(a), y: y + eyeRadius * sin(a)))
+        }
+        return Feature(centre: onSphere(x: x, y: y), outline: outline)
+    }
+
+    private static func smile() -> Feature {
+        let steps = 16
+        let depth = smileLowY - smileEndY
+        var outline: [SpherePoint] = []
+        // Along the upper edge, then back along the lower one.
+        for i in 0...steps {
+            outline.append(smilePoint(at: Double(i) / Double(steps), depth: depth - smileThickness / 2))
+        }
+        for i in stride(from: steps - 1, to: 0, by: -1) {
+            outline.append(smilePoint(at: Double(i) / Double(steps), depth: depth + smileThickness / 2))
+        }
+        return Feature(centre: onSphere(x: smileMidX, y: (smileEndY + smileLowY) / 2), outline: outline)
+    }
+
+    /// A point `along` (0...1, left to right) a parabola through the smile's
+    /// two ends that dips `depth` below them in the middle.
+    private static func smilePoint(at along: Double, depth: Double) -> SpherePoint {
+        let u = 2 * along - 1
+        return onSphere(x: smileMidX + smileHalfWidth * u, y: smileEndY + depth * (1 - u * u))
+    }
+
+    /// Draws the face as seen from straight ahead once the orb has turned by
+    /// `turn` radians: each outline point keeps its height and moves sideways
+    /// with the sine of its longitude, which is what narrows the face toward
+    /// the edge. Points that have gone round the back are held at the edge, so
+    /// a feature crossing it is cut off there, and each feature fades out over
+    /// the last stretch before the edge, where the glass's bright rim is.
+    private static func draw(in context: inout GraphicsContext, size: CGSize, turn: Double) {
+        let side = Double(min(size.width, size.height))
+        let midX = Double(size.width) / 2
+        let midY = Double(size.height) / 2
+        let radius = side * orbRadius
+        let quarter = Double.pi / 2
+
+        for feature in features {
+            // 1 facing the viewer, 0 on the edge, negative behind.
+            let facing = cos(feature.centre.lon + turn) * cos(feature.centre.lat)
+            let fade = max(0, min(1, (facing - 0.04) / 0.3))
+            let opacity = fade * fade * (3 - 2 * fade)
+            if opacity <= 0 { continue }
+
+            var path = Path()
+            for (i, point) in feature.outline.enumerated() {
+                let lon = (point.lon + turn).remainder(dividingBy: 2 * Double.pi)
+                let seen = max(-quarter, min(quarter, lon))
+                let x = midX + radius * cos(point.lat) * sin(seen)
+                let y = midY - radius * sin(point.lat)
+                if i == 0 {
+                    path.move(to: CGPoint(x: x, y: y))
+                } else {
+                    path.addLine(to: CGPoint(x: x, y: y))
+                }
+            }
+            path.closeSubpath()
+            let shape = path
+
+            // The haze: the shape a little fattened, blurred as one layer.
+            var soft = context
+            soft.opacity = 0.6 * opacity
+            soft.addFilter(.blur(radius: CGFloat(side * 0.01)))
+            soft.drawLayer { layer in
+                layer.fill(shape, with: .color(haze))
+                layer.stroke(shape, with: .color(haze), lineWidth: CGFloat(side * 0.008))
+            }
+
+            context.fill(shape, with: .color(cream.opacity(opacity)))
+        }
     }
 }
 
@@ -444,48 +605,15 @@ struct SplashView: View {
     }
 }
 
-/// The Jori orb turning slowly on its own axis, in place, like a glass marble
-/// spun on a table: it eases from rest into a steady spin (one turn every 6 s),
-/// so it takes over from a still mark without a jump, and is visibly turning
-/// within half a second because the opening screens are often up only briefly.
-/// The light on the glass stays put while the orb turns under it. Under Reduce
-/// Motion it holds still.
+/// The Jori orb turning slowly in place about its upright axis, like a globe:
+/// the face travels across it, round the back and in again from the other
+/// side, while the glass and the light on it stay put (see `TurningFace` for
+/// the pace). Under Reduce Motion it holds still, face to the front.
 struct SpinningOrb: View {
     var size: CGFloat = 132
-    /// Seconds per full turn once up to speed.
-    private static let period: Double = 6
-    /// Seconds to come up to speed from rest.
-    private static let rampUp: Double = 0.5
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var started: Date?
 
     var body: some View {
-        Group {
-            if reduceMotion {
-                JoriMark(size: size)
-            } else {
-                TimelineView(.animation) { ctx in
-                    let t = started.map { ctx.date.timeIntervalSince($0) } ?? 0
-                    JoriMark(size: size, roll: Self.angle(after: t), glint: Self.glint(after: t))
-                }
-            }
-        }
-        .frame(width: size, height: size)
-        .onAppear { if started == nil { started = Date() } }
-    }
-
-    /// Turns travelled after `t` seconds: speeds up evenly over `rampUp`
-    /// (no jolt at the start), then turns at a steady rate.
-    private static func angle(after t: TimeInterval) -> Angle {
-        let t = max(0, t)
-        let speed = 2 * Double.pi / period
-        let radians = t < rampUp ? speed * t * t / (2 * rampUp) : speed * (t - rampUp / 2)
-        return .radians(radians)
-    }
-
-    /// The fixed highlight fades in as the art's own highlight turns away.
-    private static func glint(after t: TimeInterval) -> Double {
-        min(1, max(0, t) / 1.2)
+        JoriMark(size: size, turning: true)
     }
 }
 
