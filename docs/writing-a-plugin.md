@@ -71,6 +71,7 @@ installation's own people, businesses or accounts, use `--local`: it goes in
 | `jobs` | Playbooks in the plugin's `jobs/` folder, with their routing (which agent, model, effort) and their task-registry entry (`task`: a `description`, and `phrases` that let `jori tasks match` find it from a request). Dispatch with `jori dispatch <job>`, `jori tasks run <job> [--task "this request"]`, or from a trigger. A job whose playbook drives the ops agent's `chrome-devtools` MCP adds `"chrome": true` (only the ops supervisor loads Chrome, so this pins it there). |
 | `cron_tags` | Crontab lines your plugin's own code writes and removes (a one-off reminder), marked with a comment tag. The manager leaves them alone while the plugin is on and removes them when it is turned off. |
 | `runtime/` | A folder with `manifest.json` + `index.mjs` adds MCP tools and skills to the agents while the plugin is on (`agent/plugins/loader.mjs`). |
+| `pages` | A web page the plugin serves from the memory site: `{ "module": "web/routes.mjs", "title", "hostname"? }`. See "A page of its own" below. |
 | `approvals` | Actions that run only after the user approves them with Face ID: `{ "<action>": { "title", "run", "ttl_minutes", "timeout_seconds" } }`. See "Actions that need your approval" below. |
 | `self_status` | A module (`lib/<name>.mjs`) exporting `collect({ now, root, match })` that returns `{ items, unknown, extra }` in `lib/self-status.mjs`'s item shape (optional `owner`, `due`). While the plugin is on, `jori status --work` and the `self_status` tool include what it reports, so Jori's own work kept by the plugin is never invisible. Read-only and fast (well under a second). |
 | `services` | Outside services the plugin uses, for the control room's Services page. |
@@ -148,6 +149,36 @@ so an action approval can never stand in for a purchase or a self-improvement
 change. Approvals never loosen the money rules: transfers stay forbidden and
 purchases go through the purchase flow (`agent/CLAUDE.md`, Financial
 Operations).
+
+## A page of its own
+
+A plugin can show a page without running a server: the memory site
+(`lib/wiki-serve.js`, every install has one) serves it while the plugin is on
+(`lib/plugin-pages.mjs`).
+
+```json
+"pages": { "module": "web/routes.mjs", "title": "Card benefits", "hostname": "benefits" }
+```
+
+- It is served at `/x/<plugin>/` on the memory site, wherever that is reachable
+  (the tailnet, the Cloudflare Access hostname, a rented server's host). The
+  Cloudflare worker passes `/x/*` straight to the host and never caches it.
+- `hostname` (optional): when the install routes `<hostname>.<domain>` to the
+  memory site's origin, the whole hostname is the plugin's. On a Cloudflare
+  install: add a public hostname `<hostname>.<domain>` → `http://localhost:<wiki_public port>`
+  to the tunnel, and add the same hostname to the memory site's existing Access
+  application (one application, so the origin's audience check is unchanged).
+- Who may open it is decided by the kernel before the plugin runs: the owner
+  (as for `/control`), plus emails listed in
+  `agent/local/config/plugin-pages.json` (`{ "<plugin>": { "allow": [...] } }`).
+  Anyone else gets a 404.
+- `module` exports `handle({ method, path, query, body, viewer, token, base })`
+  and returns `{ title, html }` (drawn in the site shell), `{ document }` (a
+  whole HTML page of its own), `{ json }`, `{ redirect }`, or `null` (404).
+  Put `base` before your own links. Every form that writes carries `token` as
+  `_token` (or the `X-Page-Token` header); the kernel refuses a write without it.
+- A thrown error becomes a 500 page; the memory site keeps serving.
+- Escape everything that came from outside (bank rows, mail, the web).
 
 ## 4. The rules
 

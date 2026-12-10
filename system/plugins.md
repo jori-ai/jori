@@ -18,6 +18,7 @@ agent/local/plugins/<name>/     this installation's own plugin (private overlay)
   jobs/<job>.md      playbooks the supervisor dispatches
   launchd/*.plist    launchd templates (__JORI_HOME__ / __JORI_TOOLS__ / __HOME__)
   runtime/           MCP tools, skills, context hooks (the WP5 loader: manifest.json + index.mjs)
+  web/               a page served by the memory site (manifest `pages`)
   config.defaults.json   defaults for agent/local/config/<config.name>.json
   tests/*.test.mjs   run with the kernel suite
   README.md
@@ -100,6 +101,7 @@ manifest's `default`. Everything reads the state through `lib/plugins.cjs`.
 | runtime tools / skills | the WP5 loader in `tools-mcp` loads `runtime/` of enabled plugins |
 | settings | `localConfig(config.name, defaults)`; `config.defaults.json` seeds the local file on first enable |
 | control room | Plugins page; Feature settings groups a plugin's settings under it |
+| web page | `pages`: served by the memory site at `/x/<name>/` (and on `pages.hostname`) through `lib/plugin-pages.mjs`; owner plus `plugin-pages.json` allow list |
 
 ## Lifecycle (`jori plugin …`, and the control room's Plugins page)
 

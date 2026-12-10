@@ -16,7 +16,7 @@
 //
 // Search is memory retrieval plus a model, and both live only on the host
 // (local embeddings, the association graph, the Max-authenticated Claude). So
-// /search, /api/* and /control* are passed through to the origin — `fetch(req)` from a
+// /search, /api/*, /control* and /x/* (plugin pages) are passed through to the origin — `fetch(req)` from a
 // route Worker goes to the zone's origin, the host's tunnel (wiki serve :9097),
 // which verifies the same Access JWT itself. If the host cannot be reached,
 // /search falls back to the mirror's full-text search with a notice saying so.
@@ -232,6 +232,13 @@ export default {
       scope = scopeFromConfig(await shareScopes(env), email);
     } catch {
       return deny("A valid Cloudflare Access session is required.");
+    }
+    // Plugin pages (lib/plugin-pages.mjs) are bank- or host-derived and decide
+    // who may see them on the host by their own allow list: always the
+    // origin, never cached, whatever this viewer's memory scope is.
+    if (u.pathname.startsWith("/x/")) {
+      const res = await viaOrigin(req, 60000);
+      return res || html(503, shell("Offline", `<h1>Offline</h1><p>The host is not answering, so this page cannot be shown. It comes back when the host does.</p>`));
     }
     if (!scope.known) return deny("This account has no access.");
     const canRead = (id) => scope.unrestricted || scope.canRead(id);

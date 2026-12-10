@@ -102,6 +102,7 @@ like an unconfigured feature and turns itself off.
 | `0150_spa` | spa heating telemetry | `spa_heating_sessions`, `spa_heating_ticks` | none |
 | `0180_action_approvals` | Face-ID approval for plugin actions | `action_approvals` (+ freeze trigger); keys are the paired `purchase_device_keys` | read; rows only `pending → signed/denied` on the decision columns |
 | `0191_places_photo_links` | the photo repository's usage index, the place registry | `photo_links`, `places`, `place_visits` | the app reads all three; writes are service role (`lib/photo-repo.js`, `plugins/place-pages`) |
+| `0193_card_benefits` | card benefits catalog, our cards, usage and period status (`plugins/card-benefits`) | `cb_products`, `cb_product_fees`, `cb_benefits`, `cb_benefit_versions`, `cb_rules`, `cb_accounts`, `cb_account_products`, `cb_account_links`, `cb_cardholders`, `cb_account_benefits`, `cb_usage`, `cb_decisions`, `cb_issuer_balances`, `cb_period_status`, `cb_proposals`, `cb_runs` | none (bank-derived, service role only) |
 | `9999_reload_schema` | always | `notify pgrst, 'reload schema'` | none |
 
 Config-dependent names:
