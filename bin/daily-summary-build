@@ -51,7 +51,7 @@ const { fetchCompletedTasks, localizeTasksToStops } = require("../lib/daily-summ
 const { dayCommits, routineTags } = require("../lib/daily-summary-commits.js");
 const { request } = require("../lib/supabase-rest.js");
 const { getDisplayTzForDate } = require("../lib/travel-timezone.js");
-const { harvestDay, countColumns, readCorrections, applyCorrectionArrivals, applyCorrectionEventTimes } = require("../lib/daily-summary-harvest.js");
+const { harvestDay, countColumns, readCorrections, applyCorrectionArrivals, applyCorrectionEventTimes, applyCorrectionTaskOmissions } = require("../lib/daily-summary-harvest.js");
 const { dayWindow: dayWindowOf, boundaryTzOf, defaultTz } = require("../lib/day-window.js");
 const { installTools } = require("../lib/root.cjs");
 const { crossesZones } = require("../lib/geo-timezone.js");
@@ -439,6 +439,10 @@ async function cmdPrep(date, resolvedOverride, confirmedPath, freshHarvest = fal
     resolved.tasks_completed = closed.tasks;
     delete resolved.tasks_completed_error;
   }
+  // A closed task the user asked to keep out of the record (`day-correction add
+  // --omit-task`) leaves the list, on a read failure's carried-over copy too.
+  const omittedTasks = applyCorrectionTaskOmissions(resolved, readCorrections(date));
+  if (omittedTasks.length) resolved.tasks_omitted = omittedTasks; else delete resolved.tasks_omitted;
   if (crossesZones(resolved.tzs, tz)) {
     resolved.tasks_completed = localizeTasksToStops(resolved.tasks_completed, resolved.stops, tz);
   }

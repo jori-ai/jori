@@ -257,6 +257,45 @@ test("applyCorrectionEventTimes: nothing changes without a usable window, a titl
   assert.deepEqual(H.applyCorrectionEventTimes({}, [{ text: "x", events: { A: { from: "2026-03-14T13:00:00-04:00", to: "2026-03-14T14:00:00-04:00" } } }]), []);
 });
 
+test("applyCorrectionTaskOmissions: a task the user asked to keep out leaves the list, copies and all, and nothing else does", () => {
+  const mk = () => ({ tasks_completed: [
+    { id: "t1", title: "Call the plumber", completed_at: "09:00" },
+    { id: "t2", title: "Renew the form", completed_at: "10:00", also_ids: ["t2b", "t2c"] },
+    { id: "t3", title: "Pay the invoice", completed_at: "11:00" },
+  ] });
+  const day = mk();
+  const applied = H.applyCorrectionTaskOmissions(day, [
+    { said_at: "2026-03-14T15:00:00Z", text: "leave that out", omit_tasks: ["t1"] },
+    { said_at: "2026-03-14T16:00:00Z", text: "and that copy", omit_tasks: ["t2c", " "] },
+  ]);
+  assert.deepEqual(day.tasks_completed.map((t) => t.id), ["t3"]);
+  assert.deepEqual(applied, [{ id: "t1", said_at: "2026-03-14T15:00:00Z" }, { id: "t2", said_at: "2026-03-14T16:00:00Z" }]);
+  assert.deepEqual(H.applyCorrectionTaskOmissions(day, [{ text: "leave that out", omit_tasks: ["t1"] }]), [], "idempotent");
+  for (const c of [undefined, [], [null], [{ text: "no ids" }], [{ text: "not a list", omit_tasks: "t3" }], [{ text: "unknown id", omit_tasks: ["zz"] }]]) {
+    const same = mk();
+    assert.deepEqual(H.applyCorrectionTaskOmissions(same, c), []);
+    assert.equal(same.tasks_completed.length, 3);
+  }
+  assert.deepEqual(H.applyCorrectionTaskOmissions(undefined, [{ text: "x", omit_tasks: ["t1"] }]), []);
+  assert.deepEqual(H.applyCorrectionTaskOmissions({}, [{ text: "x", omit_tasks: ["t1"] }]), []);
+});
+
+test("day-correction add --omit-task stores it, list shows it, readCorrections returns it; a bad one is refused", () => {
+  const dir = fs.mkdtempSync(path.join(process.env.TMPDIR || "/tmp", "day-corr-omit-"));
+  const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), "../bin/day-correction");
+  const run = (...a) => spawnSync(process.execPath, [bin, ...a], { encoding: "utf8", env: { ...process.env, JORI_DAY_CORRECTIONS_DIR: dir } });
+  const ok = run("add", "2099-03-14", "--text", "leave that task out of my record", "--omit-task", "abc123", "--omit-task", "def456", "--omit-task", "abc123");
+  assert.equal(ok.status, 0, ok.stderr);
+  assert.deepEqual(H.readCorrections("2099-03-14", dir)[0].omit_tasks, ["abc123", "def456"]);
+  assert.match(run("list", "2099-03-14").stdout, /omit tasks: abc123, def456/);
+  for (const bad of ["", "two words", "tab\tsplit"]) {
+    const r = run("add", "2099-03-14", "--text", `bad ${JSON.stringify(bad)}`, "--omit-task", bad);
+    assert.equal(r.status, 2, JSON.stringify(bad));
+  }
+  assert.equal(H.readCorrections("2099-03-14", dir).length, 1, "a refused add records nothing");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test("day-correction add --event stores it, list shows it, readCorrections returns it; a bad one is refused", () => {
   const dir = fs.mkdtempSync(path.join(process.env.TMPDIR || "/tmp", "day-corr-evt-"));
   const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), "../bin/day-correction");

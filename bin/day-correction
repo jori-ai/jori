@@ -36,6 +36,8 @@
  *       [--event-where "<title>=<the place, in the user's words>"]   where it was held
  *       [--event-with "<title>=<name>, <name>"]   who actually took part (the household included)
  *       [--event-what "<title>=<one or two sentences>"]   what took place
+ *       [--omit-task "<Google task id>"]    a closed task the user asked to keep out of the day's record
+ *                                           (repeatable; the id as `gog tasks list` shows it)
  *   day-correction list <YYYY-MM-DD>
  *   day-correction rm <YYYY-MM-DD> <n>                       1-based, as `list` numbers them
  *
@@ -61,6 +63,13 @@
  * applies them on top of every other signal (lib/meeting-record.mjs applyCorrections), so every
  * later render of the day uses them. The turn that read the user's words fills them (it is the one
  * reading language); `meeting-record file-answers` does it for a reply to its own question.
+ *
+ * `--omit-task` is how the user's "leave that out" reaches the day's closed-task list (2026-12-10):
+ * the day prints every task closed that day verbatim, so a task the user said was not to be
+ * flagged or followed still printed there. The turn that read the user's words (the one reading
+ * language) gives the task's id; `daily-summary-build prep` then drops that line from the day
+ * (lib/daily-summary-harvest.js applyCorrectionTaskOmissions) and so from the email, the wiki
+ * page and the stored day. The task in Google Tasks is never touched.
  *
  * `add` is idempotent on (date, text, source): the same sentence from the same source recorded
  * twice is one entry, so a re-dispatched email turn cannot double it, while the same short
@@ -120,7 +129,7 @@ if (cmd === "list") {
   const evText = (w) => [w.from ? `${w.from}/${w.to}` : null, w.happened ? `happened ${w.happened}` : null, w.how ? `how ${w.how}` : null,
     w.where ? `where ${w.where}` : null, (w.participants || []).length ? `with ${w.participants.join(", ")}` : null, w.what ? `what: ${w.what}` : null]
     .filter(Boolean).join("; ");
-  rows.forEach((r, i) => console.log(`${i + 1}. [${r.channel}] ${r.applies_from ? `${r.applies_from} → ${r.applies_to}` : "no window"} — ${r.text}${r.arrivals ? ` [arrivals: ${Object.entries(r.arrivals).map(([n, t]) => `${n}=${t}`).join(", ")}]` : ""}${r.events ? ` [events: ${Object.entries(r.events).map(([n, w]) => `${n}=${evText(w)}`).join(", ")}]` : ""}`));
+  rows.forEach((r, i) => console.log(`${i + 1}. [${r.channel}] ${r.applies_from ? `${r.applies_from} → ${r.applies_to}` : "no window"} — ${r.text}${r.arrivals ? ` [arrivals: ${Object.entries(r.arrivals).map(([n, t]) => `${n}=${t}`).join(", ")}]` : ""}${r.events ? ` [events: ${Object.entries(r.events).map(([n, w]) => `${n}=${evText(w)}`).join(", ")}]` : ""}${(r.omit_tasks || []).length ? ` [omit tasks: ${r.omit_tasks.join(", ")}]` : ""}`));
   process.exit(0);
 }
 
@@ -181,6 +190,14 @@ eventFact("--event-where", "where", (v) => v.length <= 200);
 eventFact("--event-with", "participants", (v) => v.length <= 400, (v) => v.split(",").map((x) => x.trim()).filter(Boolean));
 eventFact("--event-what", "what", (v) => v.length <= 400);
 
+// A closed task the user asked to keep out of the day's record, by its Google task id.
+const omitTasks = [];
+for (const a of allArgs(rest, "--omit-task")) {
+  const id = String(a).trim();
+  if (!id || /\s/.test(id) || id.length > 200) die("--omit-task must be one Google task id, no spaces"); // lang-regex-ok: checking an id argument has no whitespace, not language
+  if (!omitTasks.includes(id)) omitTasks.push(id);
+}
+
 const rows = readAll(date);
 // The same words from the same source are one entry. A source (an email's id, an answer's
 // question) keeps two identical replies about two different events apart ("No, it didn't happen").
@@ -195,6 +212,7 @@ rows.push({
   ...(arg(rest, "--reading") ? { reading: arg(rest, "--reading").trim() } : {}),
   ...(Object.keys(arrivals).length ? { arrivals } : {}),
   ...(Object.keys(events).length ? { events } : {}),
+  ...(omitTasks.length ? { omit_tasks: omitTasks } : {}),
 });
 writeAll(date, rows);
 console.log(`recorded for ${date} (${rows.length} total)`);
