@@ -31,9 +31,9 @@ struct LockScreen: View {
         VStack(spacing: 0) {
             Spacer()
 
-            // Rolls while Face ID runs: on iPhone this, not the splash, is
+            // Turns while Face ID runs: on iPhone this, not the splash, is
             // what each launch opens on.
-            RollingOrb(size: 112)
+            SpinningOrb(size: 112)
 
             Text(Install.displayName)
                 .font(JoriTheme.display(40))
