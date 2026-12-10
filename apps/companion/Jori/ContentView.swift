@@ -1824,7 +1824,7 @@ struct ContentView: View {
             // Skip anything settled or closed in this run. Checked again after
             // the fetch: the Touch ID panel itself makes the app inactive →
             // active, so this check can read a trade as still pending and
-            // finish just after it was approved (2026-12-10, SGOV popped back).
+            // finish just after it was approved (2026-12-10: an approved trade popped back up).
             guard TradeApproval.isRegistered, view.pendingApproval == nil, !view.showPendingApprovals,
                   let list = try? await TradeApproval.fetchPending(interactive: false),
                   let waiting = list.first(where: { !ApprovalMemory.shouldSkipAutoOpen("trade-\($0.executionId)") }),
