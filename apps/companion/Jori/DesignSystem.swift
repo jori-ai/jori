@@ -335,11 +335,13 @@ struct JoriCommands: Commands {
 
 // MARK: - Jori mark and the opening screens
 
-/// The Jori face with the cyan of its eyes glowing behind it — the opening
+/// The Jori orb with its warm coral glow behind it — the opening
 /// image of the splash, sign-in and lock screens. The glow breathes slowly; it
 /// holds still under Reduce Motion.
 struct JoriMark: View {
     var size: CGFloat = 132
+    /// The orb's coral-amber, matching the app icon.
+    private static let glow = Color(red: 0xFF / 255, green: 0x8A / 255, blue: 0x5B / 255)
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var breathe = false
 
@@ -349,10 +351,10 @@ struct JoriMark: View {
             .scaledToFit()
             .frame(width: size, height: size)
             .background {
-                // Centred at eye level, a little below the middle of the artwork.
+                // Centred on the orb.
                 Circle()
-                    .fill(RadialGradient(colors: [JoriTheme.eye.opacity(0.34), JoriTheme.eye.opacity(0.08), JoriTheme.eye.opacity(0)],
-                                         center: UnitPoint(x: 0.5, y: 0.52),
+                    .fill(RadialGradient(colors: [Self.glow.opacity(0.34), Self.glow.opacity(0.08), Self.glow.opacity(0)],
+                                         center: UnitPoint(x: 0.5, y: 0.5),
                                          startRadius: 0,
                                          endRadius: size * 0.95))
                     .frame(width: size * 2, height: size * 2)
