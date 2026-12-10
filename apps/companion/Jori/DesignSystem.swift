@@ -407,38 +407,19 @@ struct JoriBackdrop: View {
     }
 }
 
-/// The launch splash, while the session is read from the Keychain. The face
+/// The launch splash, while the session is read from the Keychain. The orb
 /// starts exactly where the launch screen drew it (centred, 160 pt), so launch,
-/// splash and sign-in read as one moment; the name rises in underneath.
-///
-/// Then the orb rolls like a glass marble in a shallow dish, seen from the
-/// side: it eases out of rest, rocks from side to side with a slow wander,
-/// climbs a little as it leaves the middle, and turns by exactly the distance
-/// it has travelled, so the face tips over as it goes. A contact shadow
-/// follows it along the dish. Under Reduce Motion it stays where it started.
+/// splash and sign-in read as one moment; the name rises in underneath, and
+/// the orb starts rolling at once (see `RollingOrb`).
 struct SplashView: View {
     static let markSize: CGFloat = 160
-    /// The orb's radius in the art, as a share of the image's width (the
-    /// image has a transparent margin around the orb).
-    private static let orbRadius: CGFloat = 0.449
-    /// The farthest the orb rolls from the centre.
-    private static let reach: CGFloat = 60
-    /// The radius of the dish it rolls in: the larger, the flatter.
-    private static let dishRadius: CGFloat = 420
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var shown = false
-    @State private var started: Date?
 
     var body: some View {
         ZStack {
             JoriBackdrop()
-            if reduceMotion {
-                orb(Roll())
-            } else {
-                TimelineView(.animation) { ctx in
-                    orb(Roll(after: started.map { ctx.date.timeIntervalSince($0) } ?? 0))
-                }
-            }
+            RollingOrb(size: Self.markSize)
             // The name keeps its place under the centre while the orb rolls.
             Color.clear
                 .frame(width: Self.markSize, height: Self.markSize)
@@ -459,14 +440,43 @@ struct SplashView: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Install.displayName)
         .onAppear {
-            started = Date()
             withAnimation(.easeOut(duration: 0.3)) { shown = true }
         }
     }
+}
+
+/// The Jori orb rolling like a glass marble in a shallow dish, seen from the
+/// side: it eases out of rest, rocks from side to side with a slow wander,
+/// climbs a little as it leaves the middle, and turns by exactly the distance
+/// it has travelled, so the face tips over as it goes. A contact shadow
+/// follows it along the dish. It starts at rest in the middle of its frame, so
+/// it takes over from a still mark without a jump, and gets moving within half
+/// a second: the opening screens are often up for only a moment. Under Reduce
+/// Motion it stays where it started.
+struct RollingOrb: View {
+    var size: CGFloat = 132
+    /// The orb's radius in the art, as a share of the image's width (the
+    /// image has a transparent margin around the orb).
+    fileprivate static let orbRadius: CGFloat = 0.449
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var started: Date?
+
+    var body: some View {
+        Group {
+            if reduceMotion {
+                orb(Roll())
+            } else {
+                TimelineView(.animation) { ctx in
+                    orb(Roll(after: started.map { ctx.date.timeIntervalSince($0) } ?? 0, size: size))
+                }
+            }
+        }
+        .frame(width: size, height: size)
+        .onAppear { if started == nil { started = Date() } }
+    }
 
     private func orb(_ roll: Roll) -> some View {
-        let size = Self.markSize
-        return ZStack {
+        ZStack {
             // Where the orb touches the dish. It fades in as the orb starts
             // to move: the launch image has no shadow to match.
             Ellipse()
@@ -491,20 +501,24 @@ struct SplashView: View {
 
         init() {}
 
-        init(after seconds: TimeInterval) {
+        init(after seconds: TimeInterval, size: CGFloat) {
             let t = max(0, seconds)
-            // Out of rest over the first second, with no jump in position or
-            // speed, however soon the splash ends.
-            let u = min(1, t / 1.0)
+            // Out of rest over the first 0.4 s, with no jump in position or
+            // speed, however soon the screen goes.
+            let u = min(1, t / 0.4)
             ease = u * u * (3 - 2 * u)
             // Two swings that never line up the same way twice: a pendulum's
             // rock, with a slower drift on top. Together they stay within 1.
-            let swing = 0.72 * sin(t * 2 * .pi / 3.4) + 0.28 * sin(t * 2 * .pi / 5.3)
-            x = SplashView.reach * CGFloat(ease * swing)
-            lift = x * x / (2 * SplashView.dishRadius)
+            let swing = 0.72 * sin(t * 2 * .pi / 2.6) + 0.28 * sin(t * 2 * .pi / 4.1)
+            // The farthest it rolls from the centre, and the radius of the
+            // dish (the larger, the flatter), both in proportion to the orb.
+            let reach = size * 0.4
+            let dishRadius = size * 2.6
+            x = reach * CGFloat(ease * swing)
+            lift = x * x / (2 * dishRadius)
             // Rolling without slipping: angle = distance / radius. Rolling
             // right turns it clockwise.
-            let radians = Double(x / (SplashView.markSize * SplashView.orbRadius))
+            let radians = Double(x / (size * RollingOrb.orbRadius))
             angle = .radians(radians)
             glint = min(1, abs(radians) / 0.45)
         }
