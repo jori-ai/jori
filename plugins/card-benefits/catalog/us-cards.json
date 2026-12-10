@@ -589,6 +589,7 @@
      "slug": "free-night",
      "title": "Free night award (85k)",
      "kind": "certificate",
+     "aw_label": "Amex Brilliant Benefit",
      "versions": [
       {
        "from": "2022-09-22",
