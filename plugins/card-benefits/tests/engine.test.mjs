@@ -136,3 +136,9 @@ test("period states and the score", () => {
   const opt = periodStatus({ periods: ps, usage: [], settings: { opted_out: true }, today: "2026-12-10" });
   assert.equal(score(opt).pct, null);
 });
+
+test("a membership charge that reads like its credit is not a reversal", () => {
+  const txns = [tx("m1", "2026-12-03", 13.55, "Walmart"), tx("w1", "2026-12-04", -13.55, "Walmart")];
+  const r = matchAccount({ account, txns, catalog, decisions: none, today: "2026-12-10" });
+  assert.deepEqual(r.usage.filter((u) => u.benefit_id === "plat/walmart").map((u) => u.amount), [13.55]);
+});
