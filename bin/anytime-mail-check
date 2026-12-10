@@ -21,6 +21,8 @@
 //      the portal's JSON feed /app/mailbox-ajax/inbox (signing in first when
 //      the session has expired) and resolves a presigned S3 link for each
 //      scan not in the seen set — see § CDP for why it is shaped this way.
+//      A thrown failure in this step (a navigation the portal never answered, the
+//      websocket dropping) is retried up to three times, 45 s apart, before the run fails.
 //   3. With the tab closed, each new envelope is downloaded from S3 and OCR'd
 //      on-device (lib/photo-ocr.swift, Apple Vision), in parallel.
 //   4. Jev judges important/junk, the recipient and which OCR line is the
@@ -270,16 +272,44 @@ function send(msg) {
 
 // ---- run ------------------------------------------------------------------
 
-async function runOnce(state) {
+// The browser step (open a tab, read the feed, sign in once if the portal asks)
+// is the one part of a run that depends on something this host does not control,
+// and one stall in it (a navigation the portal never answered) used to end the
+// whole run. The job is event-driven, so nothing runs it again until the next
+// notice: the piece that triggered the run stayed unchecked. A thrown failure
+// here is retried a couple of times; nothing in this step writes state or sends
+// a message, so another go cannot double anything. A feed of null (signed out and
+// the sign-in refused) is an answer, not a failure, and is not retried.
+const BROWSER_TRIES = Number(process.env.ANYTIME_MAIL_BROWSER_TRIES || 3);
+const RETRY_S = Number(process.env.ANYTIME_MAIL_RETRY_S || 45);
+
+export async function withRetries(fn, { tries = BROWSER_TRIES, waitMs = RETRY_S * 1000, sleepFn = sleep, onRetry = () => {} } = {}) {
+  for (let attempt = 1; ; attempt++) {
+    try { return await fn(attempt); }
+    catch (e) {
+      if (attempt >= tries) { if (e && typeof e === "object") e.message = `${e.message} (after ${attempt} tries)`; throw e; }
+      onRetry(attempt, e);
+      await sleepFn(waitMs);
+    }
+  }
+}
+
+async function readFeedSignedIn(state) {
   const page = await Page.create();
-  let feed;
   try {
-    feed = await readFeed(page, Object.keys(state.seen));
+    let feed = await readFeed(page, Object.keys(state.seen));
     if (!feed) {
       log(`signed out; sign-in: ${await signIn(page)}`);
       feed = await readFeed(page, Object.keys(state.seen));
     }
+    return feed;
   } finally { await page.close(); }
+}
+
+async function runOnce(state) {
+  const feed = await withRetries(() => readFeedSignedIn(state), {
+    onRetry: (n, e) => log(`browser step failed (${e.message}); try ${n + 1} of ${BROWSER_TRIES} in ${RETRY_S}s`),
+  });
   if (!feed) {
     if (!state.session_broken) {
       send(`📬 New mail arrived at ${CFG.label || DEFAULTS.label}, but the Anytime Mailbox portal is signed out on this host and signing back in failed — please sign in on the automation Chrome. ${BASE}/app/home`);

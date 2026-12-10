@@ -13,7 +13,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { buildQuestions, interpretAnswers, judgeEnvelope, acceptLook, lookPrompt, readSenderFromImage } from "../lib/anytime-mail-jev.mjs";
-import { composeMessage, loadConfig, DEFAULTS } from "../bin/anytime-mail-check";
+import { composeMessage, loadConfig, DEFAULTS, withRetries } from "../bin/anytime-mail-check";
 
 const BIN = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "anytime-mail-check");
 const OPTS = { label: "the city mailbox", base: "https://portal.example" };
@@ -134,4 +134,54 @@ test("readSenderFromImage: no file, no answer, a weak answer or a crash all leav
   assert.equal(await readSenderFromImage({ file: scan, tmpRoot: dir, run: async () => "" }), null);
   assert.equal(await readSenderFromImage({ file: scan, tmpRoot: dir, run: async () => '{"sender":"X","confidence":0.3}' }), null);
   assert.equal(await readSenderFromImage({ file: scan, tmpRoot: dir, run: async () => { throw new Error("boom"); } }), null);
+});
+
+// ---- a stalled browser step is retried -------------------------------------
+
+// Guards the "anytime-mail-check failed, so new Anytime Mailbox mail was not
+// checked: Page.navigate timed out" page: the job is kicked only by a new-mail
+// notice, so one stalled navigation used to leave that notice's mail unchecked
+// until the next notice. The browser step now gets a few tries before the run fails.
+test("withRetries: a stall is tried again, and the first good answer is returned", async () => {
+  let calls = 0;
+  const waits = [];
+  const seen = [];
+  const out = await withRetries(async (attempt) => {
+    calls++;
+    if (attempt < 3) throw new Error("Page.navigate timed out");
+    return { total: 2, fresh: [] };
+  }, { tries: 3, waitMs: 7, sleepFn: async (ms) => { waits.push(ms); }, onRetry: (n, e) => seen.push([n, e.message]) });
+  assert.deepEqual(out, { total: 2, fresh: [] });
+  assert.equal(calls, 3);
+  assert.deepEqual(waits, [7, 7], "it waits between tries, not after the last");
+  assert.deepEqual(seen, [[1, "Page.navigate timed out"], [2, "Page.navigate timed out"]]);
+});
+
+test("withRetries: after the last try the failure is thrown, saying how many tries it took", async () => {
+  let calls = 0;
+  await assert.rejects(
+    withRetries(async () => { calls++; throw new Error("Page.navigate timed out"); }, { tries: 3, waitMs: 0, sleepFn: async () => {} }),
+    (e) => e.message === "Page.navigate timed out (after 3 tries)",
+  );
+  assert.equal(calls, 3);
+  await assert.rejects(withRetries(async () => { throw "not an Error object"; }, { tries: 1, sleepFn: async () => {} }), (e) => e === "not an Error object");
+});
+
+test("withRetries: a null feed (signed out, sign-in refused) is an answer and is not retried", async () => {
+  let calls = 0;
+  const out = await withRetries(async () => { calls++; return null; }, { tries: 3, waitMs: 0, sleepFn: async () => { throw new Error("must not wait"); } });
+  assert.equal(out, null);
+  assert.equal(calls, 1);
+});
+
+test("a run whose browser step keeps failing retries it, then fails (nothing is sent in a dry run)", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "anytime-retry-"));
+  fs.mkdirSync(path.join(dir, "config"), { recursive: true });
+  fs.mkdirSync(path.join(dir, "data"), { recursive: true }); // JORI_HOME below: the run's lock file lands here, not in the real data dir
+  fs.writeFileSync(path.join(dir, "config", "anytime-mail.json"), JSON.stringify({ base_url: "https://portal.example", label: "the test box" }));
+  const r = spawnSync(process.execPath, [BIN, "--dry-run", "--now"], { encoding: "utf8", timeout: 30000,
+    env: { ...process.env, JORI_HOME: dir, JORI_LOCAL_DIR: dir, CDP_PORT: "1", ANYTIME_MAIL_BROWSER_TRIES: "2", ANYTIME_MAIL_RETRY_S: "0" } });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.ok(r.stdout.includes("browser step failed"), r.stdout);
+  assert.ok(r.stdout.includes("try 2 of 2"), r.stdout);
 });
