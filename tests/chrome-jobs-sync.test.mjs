@@ -14,6 +14,7 @@
 //      kernel or local — a playbook file nothing registers is not dispatched);
 //   2. a listed job must have a playbook that still drives the MCP.
 // "Live" = not marked SUPERSEDED/RETIRED on its first line.
+// Also covers bin/chrome-session-vault discovery (its section at the end).
 //
 // Run: node --test tests/chrome-jobs-sync.test.mjs
 
@@ -71,4 +72,63 @@ test("webhook-auth.sh reads the list instead of hardcoding it", () => {
   const sh = fs.readFileSync(path.join(REPO, "agent", "scripts", "lib", "webhook-auth.sh"), "utf8");
   assert.match(sh, /chrome-jobs\.json/);
   assert.doesNotMatch(sh, /new Set\(\[\s*"/, "inline chrome set is back in webhook-auth.sh");
+});
+
+// ─── bin/chrome-session-vault: which running Chromes the sign-in sweep reads ──
+// parseChromes, fed fixture `ps -axo pid=,lstart=,command=` lines. A headless
+// test Chrome started with --remote-debugging-port=0 and a profile in the temp
+// directory is not a browser with sign-ins to keep: taking it for one made
+// every sweep fail on localhost:0 and buried the real profiles' failures.
+
+const vault = () => import("../bin/chrome-session-vault");
+const APP = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+const TMP = ["/var/folders", "/private/var/folders", "/tmp", "/private/tmp"];
+const psLine = (pid, args) => `${pid} Mon Dec  7 10:14:13 2026     ${APP} ${args}`;
+const REAL = psLine(43789, "--remote-debugging-port=9222 --user-data-dir=/Users/someone/.cache/chrome-devtools-mcp/chrome-profile --no-first-run");
+const SHOP = psLine(90152, "--remote-debugging-port=9224 --user-data-dir=/Users/someone/.cache/chrome-devtools-mcp/chrome-profile-shop --no-first-run");
+const HEADLESS_TEST = psLine(33525, "--headless=new --use-mock-keychain --remote-debugging-port=0 --user-data-dir=/var/folders/c0/abc123/T/dbg-Z6Dafz --no-first-run");
+const RENDERER = psLine(43790, "--type=renderer --remote-debugging-port=9222 --user-data-dir=/Users/someone/.cache/chrome-devtools-mcp/chrome-profile");
+
+test("session vault: the signed-in automation Chromes are kept, with port, profile, pid and start time", async () => {
+  const { parseChromes } = await vault();
+  const got = parseChromes([REAL, SHOP, RENDERER].join("\n"), { tmp: TMP });
+  assert.deepEqual(got.map((c) => c.port), ["9222", "9224"]);
+  assert.equal(got[0].profile, "chrome-profile");
+  assert.equal(got[0].pid, "43789");
+  assert.ok(got[0].started && !Number.isNaN(Date.parse(got[0].started)));
+});
+
+test("session vault: a headless test Chrome on port 0 with a temp profile is skipped", async () => {
+  const { parseChromes } = await vault();
+  assert.deepEqual(parseChromes([HEADLESS_TEST, REAL].join("\n"), { tmp: TMP }).map((c) => c.port), ["9222"]);
+});
+
+test("session vault: each disqualifier is enough on its own", async () => {
+  const { parseChromes } = await vault();
+  const lines = [
+    psLine(1, "--remote-debugging-port=0 --user-data-dir=/Users/someone/profile-a"),
+    psLine(2, "--headless --remote-debugging-port=9300 --user-data-dir=/Users/someone/profile-b"),
+    psLine(3, "--headless=new --remote-debugging-port=9301 --user-data-dir=/Users/someone/profile-c"),
+    psLine(4, "--remote-debugging-port=9302 --user-data-dir=/private/tmp/puppeteer_dev_profile-x"),
+    psLine(5, "--user-data-dir=/Users/someone/profile-d"),
+  ];
+  assert.deepEqual(parseChromes(lines.join("\n"), { tmp: TMP }), []);
+});
+
+test("session vault: a persistent profile whose name merely contains 'tmp' or 'headless' is kept", async () => {
+  const { parseChromes } = await vault();
+  const line = psLine(6, "--remote-debugging-port=9225 --user-data-dir=/Users/someone/.cache/headless-tmp-profile --no-first-run");
+  assert.deepEqual(parseChromes(line, { tmp: TMP }).map((c) => c.port), ["9225"]);
+});
+
+test("session vault: the default temp list includes the system temp dir and the usual roots", async () => {
+  const { tempDirs } = await vault();
+  const dirs = tempDirs({ TMPDIR: "/var/folders/zz/yy/T/" });
+  for (const d of ["/tmp", "/private/tmp", "/var/folders", "/private/var/folders", "/var/folders/zz/yy/T"]) assert.ok(dirs.includes(d), d);
+});
+
+test("session vault: empty or unreadable ps output yields no Chromes", async () => {
+  const { parseChromes } = await vault();
+  assert.deepEqual(parseChromes(""), []);
+  assert.deepEqual(parseChromes(undefined), []);
 });
