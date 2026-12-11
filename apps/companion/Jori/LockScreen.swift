@@ -111,7 +111,7 @@ struct LockScreen: View {
                 authenticating = false
                 // Went to the background while waiting: stay locked, and
                 // offer the unlock button in case the app is already back.
-                guard wait == 0 || attempt == thisAttempt else {
+                guard !success || attempt == thisAttempt else {
                     authFailed = true
                     return
                 }
