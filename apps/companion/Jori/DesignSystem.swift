@@ -779,6 +779,9 @@ struct SplashView: View {
                         .offset(y: shown || reduceMotion ? 0 : 8)
                 }
         }
+        // Centred on the whole screen, as iOS centres the launch image, so
+        // the orb doesn't jump when the splash takes over from it.
+        .ignoresSafeArea()
         .environment(\.colorScheme, .dark)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Install.displayName)

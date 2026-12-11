@@ -33,7 +33,15 @@ struct JoriApp: App {
 
     var body: some Scene {
         WindowGroup {
-            rootView
+            ZStack {
+                // The opening screens' backdrop, kept behind them while one
+                // cross-fades to the next (splash to lock screen or sign-in)
+                // so the window's own background never shows through.
+                if !showsApp {
+                    JoriBackdrop()
+                }
+                rootView
+            }
                 .tint(JoriTheme.cobalt)
                 .animation(.smooth(duration: 0.35), value: isSignedIn)
                 .animation(.smooth(duration: 0.35), value: isUnlocked)
@@ -114,6 +122,9 @@ struct JoriApp: App {
             }
         }
     }
+
+    /// The app itself is up, past the splash, sign-in and lock screens.
+    private var showsApp: Bool { isSignedIn == true && isUnlocked }
 
     @ViewBuilder
     private var rootView: some View {

@@ -81,6 +81,8 @@ struct LockScreen: View {
             .animation(.snappy, value: authFailed)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        // Centred on the whole screen like the splash and the launch image.
+        .ignoresSafeArea()
         .foregroundStyle(.white)
         .tint(JoriTheme.eye)
         .environment(\.colorScheme, .dark)
