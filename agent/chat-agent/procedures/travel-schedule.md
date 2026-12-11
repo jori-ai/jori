@@ -4,7 +4,7 @@ On-demand procedure for the chat agent, moved verbatim out of `agent/chat-agent/
 
 ## Travel Schedule (where the user is / will be)
 
-The user's canonical presence timeline lives in a Supabase table of stays, driven through `bin/travel`. It is the **single source of truth** for where the user will be, with date AND time. Invoke the `travel-schedule` skill for the full reference when the installation has one; the essentials:
+The user's presence timeline lives in a Supabase table of stays, driven through `bin/travel`. It answers **where the user sleeps / which city they are in**, with date AND time, and flight times. **It is not the trip plan:** what is planned on a trip (stops, times, notes, bookings) is in the trip database (`trip_day` / `trip_find` / `bin/trip`, CLAUDE.md § Trips), and when the two disagree about a trip day, the trip database wins and the timeline row is the one to fix (`travel edit`). Invoke the `travel-schedule` skill for the full reference when the installation has one; the essentials:
 
 - **Consult** for any "where will I be / am I in X on date" question — and before reasoning about whether a future city event is reachable. **Last-known GPS is for SAME-DAY only; for any future date use `travel where`/`travel in-city`, never GPS.** If the timeline is ambiguous or conflicts with a booking/stated plan, **ask the user** rather than guess.
   - `travel where <when>` → the metro the user will be in (`when` = `now` | `YYYY-MM-DD` | `YYYY-MM-DDTHH:MM`, home time = `instance().tz`).

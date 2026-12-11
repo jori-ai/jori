@@ -163,7 +163,7 @@ test("runner tool grant: built-ins off, strict MCP, and exactly the documented t
   assert.match(src, /tools: ""/);
   assert.match(src, /strictMcpConfig: true/);
   const grant = JSON.parse(src.match(/const TOOL_NAMES = (\[[^\]]+\])/)[1].replace(/"/g, '"')); // lang-regex-ok: parsing our own source for the grant list
-  assert.deepEqual(grant.sort(), ["calendar_list", "escalate_to_ops", "mkt_apply", "recall", "travel_list", "travel_where", "wiki_list", "wiki_read", "wiki_search"]);
+  assert.deepEqual(grant.sort(), ["calendar_list", "escalate_to_ops", "mkt_apply", "recall", "travel_list", "travel_where", "trip_day", "trip_find", "wiki_list", "wiki_read", "wiki_search"]);
   // The MCP server defines the same set, and the doc table names each one.
   const server = fs.readFileSync(path.join(ROOT, "agent/tools-mcp/email-inbound.mjs"), "utf8");
   for (const t of grant) {

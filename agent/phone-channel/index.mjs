@@ -1041,6 +1041,12 @@ async function handleIncomingMessage(row) {
   const improvementBlockP = buildImprovementBlock(row);
   const openStopBlockP = buildOpenStopBlock(row);
   const foundBlockP = buildFoundAnswersBlock();
+  // The trip plan from the trip companion's database (lib/trip-plan-turn.mjs):
+  // near or during a trip, or when the message names a trip date. Bounded and
+  // fail-soft like recall.
+  const tripBlockP = withCap(
+    import("../../lib/trip-plan-turn.mjs").then((m) => m.tripPlanTurn({ text, tz: tz !== "unknown" ? tz : null })).catch(() => ""),
+    TRIP_PLAN_CAP_MS, "");
 
   // Fire-and-forget; see the header on startAck for the race with the reply.
   startAck(msgId, row, text).catch((err) => log(`ack task error: ${err.message}`));
@@ -1096,8 +1102,8 @@ async function handleIncomingMessage(row) {
     // them into this one message, photos first.
     const shareLine = metadata.source === "share" ? "\n[Shared into Jori from another app via the share sheet]" : ""; // control-scan-ok: the software's name
 
-    const [recallBlock, replyBlock, humBlock, improvementBlock, foundBlock, answerOutcome, openStopBlock] =
-      await Promise.all([recallP, replyBlockP, humBlockP, improvementBlockP, foundBlockP, withCap(answerP, ANSWER_ROUTE_CAP_MS, null), openStopBlockP]);
+    const [recallBlock, replyBlock, humBlock, improvementBlock, foundBlock, answerOutcome, openStopBlock, tripBlock] =
+      await Promise.all([recallP, replyBlockP, humBlockP, improvementBlockP, foundBlockP, withCap(answerP, ANSWER_ROUTE_CAP_MS, null), openStopBlockP, tripBlockP]);
     let answerBlock = "";
     try { answerBlock = (await import("../../lib/answer-router.mjs")).routingBlock(answerOutcome, OWNER_LABEL); } catch { /* the hint is optional */ }
     profLog(msgId, "t1b_context", `recall=${recallBlock ? "yes" : "no"}`);
@@ -1109,7 +1115,7 @@ async function handleIncomingMessage(row) {
     // advances only once this turn has been handed over (live.commit below).
     const live = liveMessagesTurn({ tz: tz !== "unknown" ? tz : null, ownerLabel: OWNER_LABEL });
     profLog(msgId, "t1c_live_messages", `live=${live.block ? "yes" : "no"}`);
-    const builtContent = `${recallBlock}${live.block}${convoBlock}${replyBlock}${humBlock}${improvementBlock}${openStopBlock}${foundBlock}${answerBlock}New message from ${OWNER}:\n\n${text}\n\n[Current time: ${localTimeStr} ${tzAbbr}]${locationLine}${shareLine}${conversationLine}`;
+    const builtContent = `${recallBlock}${tripBlock}${live.block}${convoBlock}${replyBlock}${humBlock}${improvementBlock}${openStopBlock}${foundBlock}${answerBlock}New message from ${OWNER}:\n\n${text}\n\n[Current time: ${localTimeStr} ${tzAbbr}]${locationLine}${shareLine}${conversationLine}`;
     const DISPATCH_URL = process.env.JORI_DISPATCH_URL;
 
     if (DISPATCH_URL) {
@@ -1158,6 +1164,9 @@ async function handleIncomingMessage(row) {
 // bounds retrieval (1.2s) and its judge (Jev 2.5s → Sonnet 4s) itself; this is
 // the backstop so no future change inside it can stall the chat again.
 const AUTO_RECALL_CAP_MS = 6_000;
+// The trip plan block reads the trip database once a minute at most (cached in
+// lib/trip-db.mjs); a slow read gives no block rather than a late turn.
+const TRIP_PLAN_CAP_MS = 4_000;
 // How long the coordinator's turn waits for the answer router (lib/answer-router.mjs) to say what it filed.
 // The router runs to completion either way; past this the turn starts without the note.
 const ANSWER_ROUTE_CAP_MS = 3_000;

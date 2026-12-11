@@ -1,0 +1,75 @@
+#!/usr/bin/env node
+// trip — the trip plans, from the trip companion's database (lib/trip-db.mjs).
+// This is the record of what is planned on a trip: every stop with its time,
+// notes and bookings. Check it before saying anything is or isn't planned.
+//
+//   trip list [--json]                               trips (id, name, dates)
+//   trip day <YYYY-MM-DD|today|tomorrow> [--trip id] [--brief] [--json]
+//   trip find "<words>" [--trip id] [--from D] [--to D] [--json]
+//   trip bookings [--trip id] [--status to_book|pending|confirmed] [--from D] [--to D] [--json]
+//   trip near [<date>] [--days 14] [--json]          the trip under way, or the next one
+//
+//   --for <person id|email>   only the trips that person is on (default: the owner, every trip).
+//                             Use it whenever the answer goes to someone other than the owner.
+//
+// Exit 0 with output; 2 when the database couldn't be read (the message says so:
+// never read that as "nothing planned"); 1 on bad usage.
+
+import { createRequire } from "node:module";
+import * as db from "../lib/trip-db.mjs";
+
+const require = createRequire(import.meta.url);
+try { require("../lib/load-env.js").loadEnv(); } catch {}
+const tz = (() => { try { return require("../lib/instance.cjs").instance().tz; } catch { return "UTC"; } })();
+
+const args = process.argv.slice(2);
+const flag = (f) => args.includes(f);
+const opt = (f) => { const i = args.indexOf(f); return i >= 0 ? args[i + 1] : undefined; };
+const positional = args.filter((a, i) => !a.startsWith("--") && !(i > 0 && args[i - 1].startsWith("--") && !["--json", "--brief"].includes(args[i - 1])));
+const [cmd, arg] = positional;
+const audience = opt("--for") || "owner";
+const json = flag("--json");
+
+function today(offset = 0) {
+  const d = new Date(Date.now() + offset * 86400e3);
+  return new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit" }).format(d);
+}
+const dateArg = (s) => (!s || s === "today" ? today() : s === "tomorrow" ? today(1) : s === "yesterday" ? today(-1) : s);
+const out = (obj, text) => { console.log(json ? JSON.stringify(obj, null, 1) : text); };
+
+try {
+  if (cmd === "list") {
+    const r = await db.listTrips({ audience });
+    out(r, [...r.trips.map((t) => `${t.id}  ${t.starts} → ${t.ends}  ${t.name}${t.travellers.length ? `  (${t.travellers.join(", ")})` : ""}`), db.sourceLine(r)].join("\n"));
+  } else if (cmd === "day") {
+    const date = dateArg(arg);
+    const r = await db.day(date, { trip: opt("--trip"), audience });
+    const text = r.days.length
+      ? [...r.days.map((d) => db.dayText(d, { full: !flag("--brief") })), db.sourceLine(r)].join("\n\n")
+      : `No trip day on ${date} in the trip database (trips: ${r.trips.map((t) => `${t.id} ${t.starts}→${t.ends}`).join("; ") || "none"}).\n${db.sourceLine(r)}`;
+    out({ date, ...r }, text);
+  } else if (cmd === "find") {
+    if (!arg) throw Object.assign(new Error('usage: trip find "<words>"'), { usage: true });
+    const r = await db.find(arg, { trip: opt("--trip"), from: opt("--from"), to: opt("--to"), audience });
+    const text = r.hits.length
+      ? [...r.hits.map((h) => `${h.trip} ${h.date} ${h.start || ""}${h.end ? `–${h.end}` : ""}  [${h.where}] ${h.title || h.text}${h.status ? ` (${h.status})` : ""}`.replace(/\s+/g, " ")), db.sourceLine(r)].join("\n") // lang-regex-ok: whitespace
+      : `No match for "${arg}" in the trip database (searched every stop, its notes, day intros and bookings of: ${r.trips.map((t) => t.id).join(", ")}). Try other words (a place's other name, the neighbourhood) and \`trip day <date>\` before saying it isn't planned.\n${db.sourceLine(r)}`;
+    out({ query: arg, ...r }, text);
+  } else if (cmd === "bookings") {
+    const r = await db.bookings({ trip: opt("--trip"), status: opt("--status"), from: opt("--from"), to: opt("--to"), audience });
+    out(r, [...r.bookings.map((b) => `${b.trip} ${b.date || "?"} ${b.start || ""} ${b.start_tz || ""}  ${b.kind}  ${b.title}  [${b.status}]${b.confirmation ? ` conf ${b.confirmation}` : ""}`), db.sourceLine(r)].join("\n"));
+  } else if (cmd === "near") {
+    const date = dateArg(arg);
+    const r = await db.listTrips({ audience });
+    const n = db.tripNear(r.trips, date, Number(opt("--days") || 14));
+    out({ date, near: n, read_at: r.read_at, stale: r.stale }, n ? `${n.under_way ? "Under way" : "Next"}: ${n.trip.id} ${n.trip.starts} → ${n.trip.ends} ${n.trip.name}` : `No trip under way or within ${opt("--days") || 14} days of ${date}.`);
+  } else {
+    console.error("usage: trip list | day <date> | find \"<words>\" | bookings | near [--for <person>] [--json]");
+    process.exit(1);
+  }
+} catch (e) {
+  if (e.usage) { console.error(e.message); process.exit(1); }
+  console.error(`trip: ${e.message}`);
+  if (json) console.log(JSON.stringify({ error: e.message }));
+  process.exit(2);
+}

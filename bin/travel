@@ -448,10 +448,44 @@ function buildAuditIssues(flights, segments) {
   return issues;
 }
 
+// The trip plan's nights against the timeline (since 2026-12-11). The trip
+// companion's database (lib/trip-db.mjs) is the plan; for each trip night it
+// names a city, the timeline should put the user in that city at 23:00 local.
+// A mismatch is an audit issue like any other (the travel-audit lane asks about
+// it); the timeline is never rewritten from here. Fail-open: an unreadable trip
+// database adds nothing. JORI_TRAVEL_TRIP_AUDIT=0 turns it off.
+const citySlug = (s) => String(s || "").toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, ""); // lang-regex-ok: metro slug structure
+function localInstantMs(date, hm, tz) {
+  const guess = Date.parse(`${date}T${hm}:00Z`);
+  const f = new Intl.DateTimeFormat("en-CA", { timeZone: tz, year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+  const p = Object.fromEntries(f.formatToParts(new Date(guess)).map((x) => [x.type, x.value]));
+  const asUtc = Date.parse(`${p.year}-${p.month}-${p.day}T${p.hour}:${p.minute}:00Z`);
+  return guess - (asUtc - guess);
+}
+async function tripPlanIssues(segments, flights) {
+  if (process.env.JORI_TRAVEL_TRIP_AUDIT === "0") return [];
+  let data;
+  try { data = await (await import("../lib/trip-db.mjs")).load({ audience: "owner" }); } catch { return []; }
+  const today = new Date().toISOString().slice(0, 10);
+  const out = [];
+  for (const d of data.days) {
+    // Only nights the plan puts in a hotel: a travel day (a flight out, the way home) has none.
+    if (d.date < today || !d.city || !d.tz || !d.night?.name) continue;
+    let at;
+    try { at = localInstantMs(d.date, "23:00", d.tz); } catch { continue; }
+    const r = P.resolvePresenceAt(at, segments, flights);
+    const want = citySlug(d.city);
+    const got = r.metro || (r.candidates || []).join(",") || "";
+    if (!got || got.split(",").some((m) => citySlug(m) === want || citySlug(m).includes(want) || want.includes(citySlug(m)))) continue;
+    out.push({ kind: "trip_plan_mismatch", detail: `trip plan (${d.trip}) has the night of ${d.date} in ${d.city}${d.night?.name ? ` (${d.night.name})` : ""}, the timeline says ${got}${r.label && r.label !== got ? ` (${r.label})` : ""}`, suggest: "the trip database is the plan: fix the timeline row (travel edit/add), or the trip plan if it is the one that is wrong", date: d.date });
+  }
+  return out;
+}
+
 async function cmdAudit() {
   const flights = P.loadFlights();
   const segments = await P.fetchSegmentsStrict();
-  const issues = buildAuditIssues(flights, segments);
+  const issues = [...buildAuditIssues(flights, segments), ...(await tripPlanIssues(segments, flights))];
   if (has("json")) return console.log(JSON.stringify({ ok: issues.length === 0, count: issues.length, issues }, null, 2));
   if (!issues.length) return console.log("audit: clean — timeline consistent with bookings");
   console.log(`audit: ${issues.length} issue(s)`);

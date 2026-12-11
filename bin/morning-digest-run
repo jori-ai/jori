@@ -133,7 +133,18 @@ function buildPacket() {
     travelling: isTravelling(where),
     events: isTravelling(where) ? [] : eventsToday(today, metro),
     events_tracked: EVENT_METROS.includes(metro),
+    trip_day: tripDay(today),
   };
+}
+
+// Today on a trip, from the trip database (bin/trip, the trip companion's plan):
+// the stops with their local times and heads-ups, and the bookings of the day.
+// null when no trip covers today; { error } when the database couldn't be read.
+function tripDay(today) {
+  const r = runJson(process.execPath, [BIN("trip"), "day", today, "--json", ...(CFG.trip_audience ? ["--for", CFG.trip_audience] : [])], { timeout: 30000 });
+  if (!r) return { error: "the trip plan couldn't be read this morning" };
+  if (r.error) return { error: `the trip plan couldn't be read this morning (${String(r.error).slice(0, 120)})` };
+  return (r.days || [])[0] || null;
 }
 
 function offsetOf(tz, ymd) {
