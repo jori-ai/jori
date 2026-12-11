@@ -114,7 +114,7 @@ async function main() {
   const { judge } = require("../lib/max-judge.js");
   const res = await judge({
     model: MODELS.sonnet, effort: "low", timeoutMs: 300000, schema: SCHEMA,
-    system: "You write the user's daily newsletter digest. For EACH newsletter given, return its name and a 1-2 paragraph summary of the key takeaway only, in plain warm prose (no hype, no emojis, no exclamation marks). Cite up to 3 story links by index when the summary mentions that story. Use only what the newsletter text says. Then name the single most useful finding across all of them in one line, or null if nothing genuinely stands out.",
+    system: "You write the user's daily newsletter digest. For EACH newsletter given, return its name and a 1-2 paragraph summary of the key takeaway only, in plain warm prose (no hype, no emojis, no exclamation marks). Cite up to 3 story links by index when the summary mentions that story. Use only what the newsletter text says. When two newsletters given are the same post or issue (sent twice), return it ONCE, under the first one's id, and leave the copy out. Then name the single most useful finding across all of them in one line, or null if nothing genuinely stands out.",
     prompt: JSON.stringify({ newsletters: rows }),
   });
 
