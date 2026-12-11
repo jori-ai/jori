@@ -71,7 +71,9 @@ try {
       const stops = ctx.data.days.flatMap((d) => d.stops.filter((s) => !s.leg).map((s) => ({ ...s, date: d.date })));
       let stop = stops.find((s) => s.id === arg);
       if (!stop) {
-        const hit = db.findInTrips({ days: ctx.data.days }, arg).find((h) => h.where === "stop");
+        // A stop whose TITLE has the words beats one that only mentions them in its notes.
+        const titlesOnly = { days: ctx.data.days.map((d) => ({ ...d, stops: d.stops.map((s) => (s.leg ? s : { ...s, why: null, note: null, notes: [] })) })) };
+        const hit = db.findInTrips(titlesOnly, arg).find((h) => h.where === "stop") || db.findInTrips({ days: ctx.data.days }, arg).find((h) => h.where === "stop");
         stop = hit && stops.find((s) => s.id === hit.id);
       }
       if (!stop) throw new Error(`no planned stop matches "${arg}" (try trip find, then pass the stop id)`);

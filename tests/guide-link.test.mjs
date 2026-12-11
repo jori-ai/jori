@@ -137,3 +137,39 @@ test("gaps: windows of 45+ min, soft when the stop before has no end, picks by d
 test("haversine sanity", () => {
   assert.ok(Math.abs(haversineM(...at(0), ...at(1)) - 111) <= 1);
 });
+
+test("a stop inside another's time doesn't open a false gap", () => {
+  const d = {
+    trip: "t1", date: "2027-01-04",
+    stops: [
+      { id: "a", title: "Market morning", kind: "sight", start: "09:30", end: "12:00", latlng: at(0), notes: [] },
+      { id: "b", title: "One shop in the market", kind: "sight", start: "10:30", end: "11:15", notes: [] },
+      { id: "c", title: "Lunch", kind: "lunch", start: "12:30", end: "13:30", latlng: at(1), notes: [] },
+      { id: "d", title: "Tour", kind: "sight", start: "15:00", end: "17:00", latlng: at(2), notes: [] },
+    ],
+  };
+  const g = findGaps(d, ctxFor());
+  assert.deepEqual(g.map((x) => `${x.from}-${x.to}`), ["13:30-15:00"]);
+  assert.equal(g[0].after.id, "c");
+});
+
+test("mainland map shift: a GPS stop matches its shifted guide place; Hong Kong stays plain", async () => {
+  const { placeDistanceM, wgsToGcj, onMainland } = await import("../lib/guide-link.mjs");
+  const gps = [22.5479, 114.0915]; // Shenzhen, plain GPS
+  const shifted = wgsToGcj(...gps);
+  assert.ok(haversineM(...gps, ...shifted) > 300, "the shift is several hundred metres");
+  assert.ok(placeDistanceM(...gps, ...shifted) < 5);
+  assert.ok(placeDistanceM(...shifted, ...shifted) < 5, "a stop already on the guide's datum still matches");
+  assert.equal(onMainland(22.2848, 114.1503), false, "Hong Kong");
+  assert.equal(onMainland(22.1987, 113.5439), false, "Macau");
+  assert.equal(onMainland(48.85, 2.35), false, "Paris");
+});
+
+test("the Hong Kong / Shenzhen line", async () => {
+  const { onMainland } = await import("../lib/guide-link.mjs");
+  for (const [name, ll, main] of [
+    ["Huaqiangbei", [22.5479, 114.0915], true], ["Shekou", [22.483, 113.912], true], ["Nanshan", [22.523, 113.918], true],
+    ["Dapeng", [22.594, 114.514], true], ["Sham Shui Po", [22.330, 114.162], false], ["Sheung Wan", [22.286, 114.150], false],
+    ["Tuen Mun", [22.391, 113.977], false], ["Sheung Shui", [22.501, 114.128], false], ["Lantau", [22.25, 113.90], false],
+  ]) assert.equal(onMainland(...ll), main, name);
+});
