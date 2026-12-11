@@ -36,8 +36,8 @@ struct LockScreen: View {
         VStack(spacing: 0) {
             Spacer()
 
-            // Turns while Face ID runs: on iPhone this, not the splash, is
-            // what each launch opens on.
+            // Turns while Face ID runs: the splash opens a cold launch, but
+            // coming back to the app opens straight on this.
             SpinningOrb(size: 112)
 
             Text(Install.displayName)
