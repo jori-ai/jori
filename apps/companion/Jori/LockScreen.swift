@@ -33,16 +33,24 @@ struct LockScreen: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            Spacer()
+        // Laid out exactly like the splash (same orb, same name, same
+        // places) so the hand-over from one to the other doesn't show; only
+        // the Face ID controls are added, below the name.
+        ZStack {
+            JoriBackdrop()
 
             // Turns while Face ID runs: the splash opens a cold launch, but
             // coming back to the app opens straight on this.
-            SpinningOrb(size: 112)
+            SpinningOrb(size: SplashView.markSize)
 
-            Text(Install.displayName)
-                .font(JoriTheme.display(40))
-                .padding(.top, 32)
+            Color.clear
+                .frame(width: SplashView.markSize, height: SplashView.markSize)
+                .overlay(alignment: .bottom) {
+                    Text(Install.displayName)
+                        .font(JoriTheme.display(44))
+                        .fixedSize()
+                        .offset(y: 72)
+                }
 
             Group {
                 if authenticating {
@@ -66,16 +74,14 @@ struct LockScreen: View {
                 }
             }
             .frame(height: 56)
-            .padding(.top, 24)
+            // Centred under the name: half the orb, the name's drop, a gap
+            // and half this row.
+            .offset(y: SplashView.markSize / 2 + 72 + 24 + 28)
             .animation(.snappy, value: authenticating)
             .animation(.snappy, value: authFailed)
-
-            Spacer()
-            Spacer()
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .foregroundStyle(.white)
-        .background(JoriBackdrop())
         .tint(JoriTheme.eye)
         .environment(\.colorScheme, .dark)
         .sensoryFeedback(.error, trigger: authFailed) { _, failed in failed }

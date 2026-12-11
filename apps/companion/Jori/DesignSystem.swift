@@ -415,7 +415,32 @@ private struct TurningGlobe: View {
     var body: some View {
         frames
             .allowsHitTesting(false)
-            .onAppear { if started == nil { started = Date() } }
+            .onAppear {
+                if started == nil { started = Self.handOver() }
+                Self.onScreen += 1
+            }
+            .onDisappear {
+                Self.onScreen -= 1
+                Self.lastGone = Date()
+            }
+    }
+
+    /// One turn shared by the opening screens: the splash hands over to the
+    /// lock screen (or sign-in) with a cross-fade, and a globe that came up
+    /// while another was still showing, or just after, carries on from the
+    /// same angle rather than starting again from rest.
+    @MainActor private static var sharedStart: Date?
+    @MainActor private static var onScreen = 0
+    @MainActor private static var lastGone: Date?
+
+    @MainActor private static func handOver() -> Date {
+        let now = Date()
+        if let start = sharedStart,
+           onScreen > 0 || lastGone.map({ now.timeIntervalSince($0) < 0.5 }) == true {
+            return start
+        }
+        sharedStart = now
+        return now
     }
 
     #if os(iOS)
