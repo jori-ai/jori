@@ -408,18 +408,40 @@ private struct TurningGlobe: View {
     /// Seconds for the veils and the drawn light to fade in.
     private static let lightUp: Double = 0.4
     @State private var started: Date?
+    #if os(iOS)
+    @StateObject private var clock = FrameClock()
+    #endif
 
     var body: some View {
-        TimelineView(.animation) { ctx in
-            let elapsed = started.map { ctx.date.timeIntervalSince($0) } ?? 0
-            let turned = Self.angle(after: elapsed)
-            let lit = Self.eased(elapsed / Self.lightUp)
-            Canvas { context, canvasSize in
-                Self.draw(in: &context, size: canvasSize, turn: turned, lit: lit)
-            }
+        frames
+            .allowsHitTesting(false)
+            .onAppear { if started == nil { started = Date() } }
+    }
+
+    #if os(iOS)
+    /// On iPhone the globe is on screen at the worst moments for SwiftUI's
+    /// own animation timeline: the opening screens are built while the scene is
+    /// still in the background (at launch, and when the app locks on leaving)
+    /// and is then inactive under the Face ID sheet. A display link of our
+    /// own keeps firing whenever the app is on screen, active or not.
+    private var frames: some View {
+        frame(at: clock.now)
+            .onAppear { clock.start() }
+            .onDisappear { clock.stop() }
+    }
+    #else
+    private var frames: some View {
+        TimelineView(.animation) { ctx in frame(at: ctx.date) }
+    }
+    #endif
+
+    private func frame(at date: Date) -> some View {
+        let elapsed = started.map { date.timeIntervalSince($0) } ?? 0
+        let turned = Self.angle(after: elapsed)
+        let lit = Self.eased(elapsed / Self.lightUp)
+        return Canvas { context, canvasSize in
+            Self.draw(in: &context, size: canvasSize, turn: turned, lit: lit)
         }
-        .allowsHitTesting(false)
-        .onAppear { if started == nil { started = Date() } }
     }
 
     /// Radians turned after `t` seconds: speeds up evenly over `rampUp` (no
@@ -663,6 +685,33 @@ private struct TurningGlobe: View {
         spark.fill(glint, with: .color(.white))
     }
 }
+
+#if os(iOS)
+/// The time of each screen refresh, from a display link on the main run loop
+/// (common modes, so it also fires during touches and scrolling). The link
+/// stops while the app is suspended and picks up again by itself.
+private final class FrameClock: NSObject, ObservableObject {
+    @Published private(set) var now = Date()
+    private var link: CADisplayLink?
+
+    func start() {
+        guard link == nil else { return }
+        let link = CADisplayLink(target: self, selector: #selector(tick))
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    /// The link holds on to the clock until it is stopped.
+    func stop() {
+        link?.invalidate()
+        link = nil
+    }
+
+    @objc private func tick() {
+        now = Date()
+    }
+}
+#endif
 
 /// The icon's background under every opening screen: the icon's midnight
 /// indigo, a touch lighter at the top-left and deeper at the bottom-right. Its middle is the
