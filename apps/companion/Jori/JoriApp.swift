@@ -34,11 +34,14 @@ struct JoriApp: App {
     var body: some Scene {
         WindowGroup {
             ZStack {
-                // The opening screens' backdrop, kept behind them while one
-                // cross-fades to the next (splash to lock screen or sign-in)
-                // so the window's own background never shows through.
-                if !showsApp {
+                // One orb and name for the whole opening: the splash stays up
+                // behind the lock screen, which draws only its Face ID controls,
+                // so nothing changes from one to the other. Sign-in draws its
+                // own, over the same backdrop.
+                if isSignedIn == false {
                     JoriBackdrop()
+                } else if !showsApp {
+                    SplashView()
                 }
                 rootView
             }
@@ -130,11 +133,8 @@ struct JoriApp: App {
     private var rootView: some View {
         switch isSignedIn {
         case .none:
-            // Brief splash while Supabase reads the Keychain session — the
-            // same mark the sign-in and lock screens open on, so launch reads
-            // as one continuous moment.
-            SplashView()
-                .transition(.opacity)
+            // Still reading the Keychain session: only the splash shows.
+            Color.clear
         case .some(false):
             SignInView {
                 isSignedIn = true

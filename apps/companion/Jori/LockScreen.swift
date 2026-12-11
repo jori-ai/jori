@@ -33,25 +33,9 @@ struct LockScreen: View {
     }
 
     var body: some View {
-        // Laid out exactly like the splash (same orb, same name, same
-        // places) so the hand-over from one to the other doesn't show; only
-        // the Face ID controls are added, below the name.
+        // The splash stays up behind this (see JoriApp) with the orb and the
+        // name; only the Face ID controls are added, below the name.
         ZStack {
-            JoriBackdrop()
-
-            // Turns while Face ID runs: the splash opens a cold launch, but
-            // coming back to the app opens straight on this.
-            SpinningOrb(size: SplashView.markSize)
-
-            Color.clear
-                .frame(width: SplashView.markSize, height: SplashView.markSize)
-                .overlay(alignment: .bottom) {
-                    Text(Install.displayName)
-                        .font(JoriTheme.display(44))
-                        .fixedSize()
-                        .offset(y: 72)
-                }
-
             Group {
                 if authenticating {
                     ProgressView()
