@@ -9,6 +9,12 @@
 //   trip bookings [--trip id] [--status to_book|pending|confirmed] [--from D] [--to D] [--json]
 //   trip near [<date>] [--days 14] [--json]          the trip under way, or the next one
 //
+// The trip's guides against its plan (lib/trip-guide.mjs; suggestions, never the plan):
+//   trip day <date> --guide                          the day, then each stop's guide entries and what's near it
+//   trip around <stop id | "words"> [--radius 600]   what the guide has around a planned stop, and which picks are planned when
+//   trip around --at <lat,lon> [--radius 600]        the same around a point
+//   trip gaps <date>                                 free windows in the day and guide picks that fit between the stops
+//
 //   --for <person id|email>   only the trips that person is on (default: the owner, every trip).
 //                             Use it whenever the answer goes to someone other than the owner.
 //
@@ -17,6 +23,7 @@
 
 import { createRequire } from "node:module";
 import * as db from "../lib/trip-db.mjs";
+import * as tg from "../lib/trip-guide.mjs";
 
 const require = createRequire(import.meta.url);
 try { require("../lib/load-env.js").loadEnv(); } catch {}
@@ -25,7 +32,7 @@ const tz = (() => { try { return require("../lib/instance.cjs").instance().tz; }
 const args = process.argv.slice(2);
 const flag = (f) => args.includes(f);
 const opt = (f) => { const i = args.indexOf(f); return i >= 0 ? args[i + 1] : undefined; };
-const positional = args.filter((a, i) => !a.startsWith("--") && !(i > 0 && args[i - 1].startsWith("--") && !["--json", "--brief"].includes(args[i - 1])));
+const positional = args.filter((a, i) => !a.startsWith("--") && !(i > 0 && args[i - 1].startsWith("--") && !["--json", "--brief", "--guide"].includes(args[i - 1])));
 const [cmd, arg] = positional;
 const audience = opt("--for") || "owner";
 const json = flag("--json");
@@ -47,7 +54,44 @@ try {
     const text = r.days.length
       ? [...r.days.map((d) => db.dayText(d, { full: !flag("--brief") })), db.sourceLine(r)].join("\n\n")
       : `No trip day on ${date} in the trip database (trips: ${r.trips.map((t) => `${t.id} ${t.starts}→${t.ends}`).join("; ") || "none"}).\n${db.sourceLine(r)}`;
-    out({ date, ...r }, text);
+    if (flag("--guide") && r.days.length) {
+      const ctx = await tg.loadGuideContext({ audience, trip: opt("--trip") });
+      const gs = r.days.map((d) => tg.dayGuide(d, ctx));
+      out({ date, ...r, guide: gs }, `${text}\n\n${gs.map(tg.dayGuideText).join("\n\n")}`);
+    } else out({ date, ...r }, text);
+  } else if (cmd === "around") {
+    const ctx = await tg.loadGuideContext({ audience, trip: opt("--trip") });
+    const radiusM = Number(opt("--radius") || tg.NEAR_RADIUS_M);
+    let label, lat, lon, linked = [];
+    if (opt("--at")) {
+      [lat, lon] = opt("--at").split(",").map(Number);
+      label = `${lat},${lon}`;
+    } else {
+      if (!arg) throw Object.assign(new Error('usage: trip around <stop id | "words"> | --at <lat,lon>'), { usage: true });
+      const stops = ctx.data.days.flatMap((d) => d.stops.filter((s) => !s.leg).map((s) => ({ ...s, date: d.date })));
+      let stop = stops.find((s) => s.id === arg);
+      if (!stop) {
+        const hit = db.findInTrips({ days: ctx.data.days }, arg).find((h) => h.where === "stop");
+        stop = hit && stops.find((s) => s.id === hit.id);
+      }
+      if (!stop) throw new Error(`no planned stop matches "${arg}" (try trip find, then pass the stop id)`);
+      if (!Array.isArray(stop.latlng)) throw new Error(`stop ${stop.id} "${stop.title}" has no coordinates in the plan, so nothing can be measured around it`);
+      [lat, lon] = stop.latlng;
+      label = `${stop.date} ${stop.start || ""} "${stop.title}" (${stop.id})`;
+      linked = (ctx.byItem.get(stop.id) || []).map((l) => ({ ...l, entry: ctx.entryByKey.get(`${l.area}/${l.entry_id}`) }));
+    }
+    const exclude = new Set(linked.map((l) => `${l.area}/${l.entry_id}`));
+    const list = tg.aroundPoint(ctx, lat, lon, { radiusM, exclude });
+    out({ at: [lat, lon], linked, around: list, read_at: ctx.data.read_at }, `${tg.aroundText(label, list, linked)}\n${db.sourceLine(ctx.data)}`);
+  } else if (cmd === "gaps") {
+    const date = dateArg(arg);
+    const ctx = await tg.loadGuideContext({ audience, trip: opt("--trip") });
+    const days = ctx.data.days.filter((d) => d.date === date && (!opt("--trip") || d.trip === opt("--trip")));
+    if (!days.length) out({ date, days: [] }, `No trip day on ${date} in the trip database.\n${db.sourceLine(ctx.data)}`);
+    else {
+      const res = days.map((d) => ({ trip: d.trip, date, gaps: tg.findGaps(d, ctx) }));
+      out({ date, days: res, read_at: ctx.data.read_at }, `${res.map((x) => tg.gapsText(date, x.gaps)).join("\n\n")}\n${db.sourceLine(ctx.data)}`);
+    }
   } else if (cmd === "find") {
     if (!arg) throw Object.assign(new Error('usage: trip find "<words>"'), { usage: true });
     const r = await db.find(arg, { trip: opt("--trip"), from: opt("--from"), to: opt("--to"), audience });
@@ -64,7 +108,7 @@ try {
     const n = db.tripNear(r.trips, date, Number(opt("--days") || 14));
     out({ date, near: n, read_at: r.read_at, stale: r.stale }, n ? `${n.under_way ? "Under way" : "Next"}: ${n.trip.id} ${n.trip.starts} → ${n.trip.ends} ${n.trip.name}` : `No trip under way or within ${opt("--days") || 14} days of ${date}.`);
   } else {
-    console.error("usage: trip list | day <date> | find \"<words>\" | bookings | near [--for <person>] [--json]");
+    console.error("usage: trip list | day <date> [--guide] | find \"<words>\" | bookings | near | around <stop|words> | gaps <date> [--for <person>] [--json]");
     process.exit(1);
   }
 } catch (e) {

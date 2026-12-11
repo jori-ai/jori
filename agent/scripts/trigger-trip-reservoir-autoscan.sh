@@ -28,6 +28,15 @@ if ! command -v node > /dev/null 2>&1; then
   exit 1
 fi
 
+# Link each trip's planned stops to its guide entries (tc_guide_links). Only days whose
+# stops or nearby guide entries changed are re-linked (one Sonnet call each), so a
+# quiet night costs nothing. Runs here, under launchd, because the model call needs
+# the keychain-held Max session; before the research below so a guide built tonight
+# is linked tomorrow night. A failure is logged, never fatal to the research.
+LINK=$("$BIN/trip-guide-link" 2>&1); LRC=$?
+echo "$LINK" | tail -40 >> "$LOG"
+log "trip-guide-link exited $LRC"
+
 # --check exits 0 iff at least one upcoming non-home location lacks a guide.
 if ! "$BIN/trip-reservoir-autoscan" --check; then
   log "nothing to research (all upcoming non-home stays have guides)"

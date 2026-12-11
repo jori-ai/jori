@@ -16,10 +16,11 @@ export function tools({ BIN, run }) {
           date: { type: "string", description: "YYYY-MM-DD, or today / tomorrow" },
           trip: { type: "string", description: "Trip id (optional; default every trip on that date)" },
           brief: { type: "boolean", description: "Times and titles only, no notes" },
+          guide: { type: "boolean", description: "Also list, after the plan, each stop's guide entries (which guide place the stop is, dishes to eat there) and guide picks near it that aren't planned. Suggestions only" },
         },
         required: ["date"],
       },
-      run: (a) => run("node", [`${BIN}/trip`, "day", a.date, ...(a.trip ? ["--trip", a.trip] : []), ...(a.brief ? ["--brief"] : [])]),
+      run: (a) => run("node", [`${BIN}/trip`, "day", a.date, ...(a.trip ? ["--trip", a.trip] : []), ...(a.brief ? ["--brief"] : []), ...(a.guide ? ["--guide"] : [])]),
     },
     {
       name: "trip_find",
@@ -49,6 +50,33 @@ export function tools({ BIN, run }) {
         },
       },
       run: (a) => run("node", [`${BIN}/trip`, "bookings", ...(a.trip ? ["--trip", a.trip] : []), ...(a.status ? ["--status", a.status] : []), ...(a.from ? ["--from", a.from] : []), ...(a.to ? ["--to", a.to] : [])]),
+    },
+    {
+      name: "trip_around",
+      description: "What the trip's guide (the places, dishes and experiences researched for each stay) has around a planned stop or a point, nearest first, with distance, hours and why; which of those picks are ALREADY PLANNED (and when); and which guide entries the stop itself is or covers. Use it for 'what else is near X', 'anything worth seeing around the hotel', or before suggesting a guide pick (it may be planned for another day). Everything it lists is a suggestion unless it says ALREADY PLANNED.",
+      schema: {
+        type: "object",
+        properties: {
+          stop: { type: "string", description: "A planned stop's id (from trip_day / trip_find) or words that find it" },
+          at: { type: "string", description: "Instead of a stop: 'lat,lon'" },
+          radius: { type: "number", description: "Metres (default 600)" },
+          trip: { type: "string", description: "Trip id (optional)" },
+        },
+      },
+      run: (a) => run("node", [`${BIN}/trip`, "around", ...(a.stop ? [a.stop] : []), ...(a.at ? ["--at", a.at] : []), ...(a.radius ? ["--radius", String(a.radius)] : []), ...(a.trip ? ["--trip", a.trip] : [])]),
+    },
+    {
+      name: "trip_gaps",
+      description: "Free windows in a trip day's plan (between timed stops, 45 minutes or more) and the guide picks that fit between the stop before and the stop after, by detour. Use it for 'what can we do in the free time', 'anything between lunch and the tour'. Suggestions only: nothing is added to the plan; adding happens in the trip app.",
+      schema: {
+        type: "object",
+        properties: {
+          date: { type: "string", description: "YYYY-MM-DD, or today / tomorrow" },
+          trip: { type: "string", description: "Trip id (optional)" },
+        },
+        required: ["date"],
+      },
+      run: (a) => run("node", [`${BIN}/trip`, "gaps", a.date, ...(a.trip ? ["--trip", a.trip] : [])]),
     },
     {
       name: "trip_list",
