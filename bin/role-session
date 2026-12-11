@@ -200,7 +200,7 @@ async function reply() {
   // role's answer is a reply, so it is sent as written or as the gate's
   // correction, never held. Fails open.
   let body = String(text).trim();
-  let review = null;
+  let review = null, rewritten = null;
   try {
     const { gateOutbound } = await import("../lib/speak-gate-live.mjs");
     let replyToText = null;
@@ -211,8 +211,13 @@ async function reply() {
       const p = await rest.request(q);
       replyToText = p && p[0] ? p[0].content : null;
     } catch {}
-    const g = await gateOutbound({ message: body, sender: roleId, intent: `role:${roleId}`, channel: "chat", kind: "reply", reply_to_text: replyToText, conversation_id: conv });
+    // What this role's tools returned this turn, so the gate can see what the answer rests on.
+    let turn = "";
+    try { turn = (await import("../lib/turn-evidence.mjs")).evidenceForSession(); } catch {}
+    const g = await gateOutbound({ message: body, sender: roleId, intent: `role:${roleId}`, channel: "chat", kind: "reply", reply_to_text: replyToText, conversation_id: conv,
+      ...(turn ? { supporting_data: { turn_evidence: turn } } : {}) });
     if (g.deliver && g.text) body = g.text;
+    if (body !== String(text).trim()) rewritten = String(g.reason || "no reason given");
     review = g.review;
   } catch { /* gate unavailable: send as written */ }
   const row = { role: "assistant", content: body, read: false, conversation_id: conv, sender: roleId, channel: "chat", ...(replyTo ? { reply_to: replyTo } : {}) };
@@ -223,6 +228,10 @@ async function reply() {
   spawnSync(path.join(ROOT, "bin", "jori-notify"), ["--title", org.signature(role), ...(id ? ["--message-id", id] : []), body.slice(0, 300)],
     { stdio: "ignore", timeout: 30000, env: { ...process.env, JORI_NO_SIGN: "1" } });
   console.log(JSON.stringify({ id, conversation: conv, sender: roleId }));
+  if (rewritten) {
+    const { rewriteNotice } = await import("../lib/speak-gate-live.mjs");
+    console.log(rewriteNotice(rewritten, body));
+  }
 }
 
 (async () => {

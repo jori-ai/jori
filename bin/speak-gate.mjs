@@ -101,7 +101,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { resolvedAnswers } from "../lib/speak-gate-live.mjs";
-import { OWNER, ASSISTANT, TOOLS_DOC, IDENTITY_RULE, GOG, webAllowed as webAllowedFor, runAgent, lastJson, readLessons, checkRewrite, trimOriginal, isPureDeletion } from "../lib/speak-gate-agent.mjs";
+import { OWNER, ASSISTANT, TOOLS_DOC, IDENTITY_RULE, GOG, webAllowed as webAllowedFor, runAgent, lastJson, readLessons, TURN_EVIDENCE_TITLE, TURN_EVIDENCE_RULE, checkRewrite, trimOriginal, isPureDeletion } from "../lib/speak-gate-agent.mjs";
 import { eventPeopleLine } from "../lib/meeting-event.mjs";
 import { financeScope, financeRecords, FINANCE_EVIDENCE_TITLE, PREMISE_RULE, applyPremiseRule } from "../lib/speak-gate-finance.mjs";
 import { partsLeft, secondReviewBlock, mergeSecond } from "../lib/speak-gate-second.mjs";
@@ -137,13 +137,23 @@ function out(result, ctx) {
 
 // ─── Evidence ───────────────────────────────────────────────────────────────
 
+// What the sender's own tools returned this turn (lib/turn-evidence.mjs) travels
+// in supporting_data.turn_evidence. The judge and the rewrite check read it; the
+// precheck does not (its claim check would pair every place and date on a page).
+const turnEvidence = (input) => String(input.supporting_data?.turn_evidence || "").slice(0, 16000);
+function withoutTurn(sd) {
+  if (!sd || typeof sd !== "object" || Array.isArray(sd) || !sd.turn_evidence) return sd;
+  const { turn_evidence, ...rest } = sd;
+  return Object.keys(rest).length ? rest : undefined;
+}
+
 function precheckEvidence(input) {
   const env = { ...process.env, OUTBOUND_PRECHECK_EVIDENCE: "1", OUTBOUND_PRECHECK_NO_ALERT: "1",
     OUTBOUND_PRECHECK_LOG: process.env.SPEAK_GATE_PRECHECK_LOG || path.join(ROOT, "data", "speak-gate-precheck-log.jsonl") };
   if (input.as_of) env.OUTBOUND_PRECHECK_AS_OF = input.as_of;
   const r = spawnSync(process.execPath, [path.join(ROOT, "bin", "outbound-precheck.mjs")], {
     input: JSON.stringify({ message: input.message, intent: input.intent, agent: input.sender || "ops",
-      supporting_data: input.supporting_data, created_at: input.as_of || null, solicited: input.kind !== "proactive" }),
+      supporting_data: withoutTurn(input.supporting_data), created_at: input.as_of || null, solicited: input.kind !== "proactive" }),
     encoding: "utf8", timeout: 90000, env,
   });
   try { return JSON.parse(String(r.stdout || "").trim().split("\n").pop()); } catch { return null; }
@@ -308,7 +318,7 @@ function repliedTo(input) {
 function evidenceText(input, ev, extra) {
   const reply = input.kind === "reply" || input.kind === "report";
   const onBehalf = input.onbehalf ? `${E("WHO IT GOES TO", input.recipients)}${E(`WHAT ${OWNER.toUpperCase()} ASKED FOR (their words, as the writer gives them; the email may say and commit only this)`, input.request_text)}${E("THE EMAIL BEING ANSWERED, AND ITS THREAD (the other side's own words: what they asked and said; the reply must fit it)", input.thread_text)}` : "";
-  return `${onBehalf}${E("TAPPABLE CHOICES SENT WITH IT (fixed: a rewrite must still be a question these answer)", Array.isArray(input.fixed_choices) ? input.fixed_choices.join(" | ") : "")}${reply ? E(`WHAT ${OWNER.toUpperCase()} WROTE (being answered)`, input.reply_to_text) : ""}${reply ? E(`THE MESSAGE ${OWNER.toUpperCase()} REPLIED TO (they tapped Reply on it: what they wrote answers THIS, not the newest message in the chat)`, repliedTo(input)) : ""}${E("THIS ROLE'S CONVERSATION, LAST 14 DAYS (question states are authoritative)", extra.thread)}${E("QUESTIONS STILL OPEN (any role)", extra.open)}${E("NEWEST RECORDS (read by code just before you; they may be newer than a search reaches, and a claim they contradict is false)", extra.recent)}${E(FINANCE_EVIDENCE_TITLE, extra.finance)}${E(`EARLIER WORK DONE FOR ${OWNER.toUpperCase()} (work records: the newest record and its updates win; a superseded recommendation is not the current one; work-record show <id> has the full text)`, extra.work)}${E("ANSWERS THIS GATE ALREADY FOUND (a question it held because it found the answer; asking the same question about the same day or window again is a re-ask: resolve it with the same answer; the same place or topic on another day is a new question)", extra.found)}${E(`WHAT ${OWNER.toUpperCase()} SAID (dated, from the reply log)`, ev.owner_said)}${E("TRAVEL TIMELINE FACTS", ev.authoritative_facts)}${E("TRAVEL CHECK FLAGGED (code paired a place and a date; decide yourself whether the message actually claims where the user is)", ev.travel_check_flagged)}${E("LONG-TERM MEMORY (wiki hits)", ev.long_term_memory)}${E("TOPICS ACKNOWLEDGED IN THE LAST 48H", ev.acknowledged_topics_48h)}${E("PINGS ALREADY SENT TODAY", ev.hum_pings_today)}${E("SENDER'S SUPPORTING DATA", ev.supporting_data)}${E("CHAT, LAST 8H", ev.transcript_last_8h)}${E("CALENDAR, REST OF TODAY", ev.calendar_today)}`;
+  return `${onBehalf}${E(TURN_EVIDENCE_TITLE, turnEvidence(input))}${E("TAPPABLE CHOICES SENT WITH IT (fixed: a rewrite must still be a question these answer)", Array.isArray(input.fixed_choices) ? input.fixed_choices.join(" | ") : "")}${reply ? E(`WHAT ${OWNER.toUpperCase()} WROTE (being answered)`, input.reply_to_text) : ""}${reply ? E(`THE MESSAGE ${OWNER.toUpperCase()} REPLIED TO (they tapped Reply on it: what they wrote answers THIS, not the newest message in the chat)`, repliedTo(input)) : ""}${E("THIS ROLE'S CONVERSATION, LAST 14 DAYS (question states are authoritative)", extra.thread)}${E("QUESTIONS STILL OPEN (any role)", extra.open)}${E("NEWEST RECORDS (read by code just before you; they may be newer than a search reaches, and a claim they contradict is false)", extra.recent)}${E(FINANCE_EVIDENCE_TITLE, extra.finance)}${E(`EARLIER WORK DONE FOR ${OWNER.toUpperCase()} (work records: the newest record and its updates win; a superseded recommendation is not the current one; work-record show <id> has the full text)`, extra.work)}${E("ANSWERS THIS GATE ALREADY FOUND (a question it held because it found the answer; asking the same question about the same day or window again is a re-ask: resolve it with the same answer; the same place or topic on another day is a new question)", extra.found)}${E(`WHAT ${OWNER.toUpperCase()} SAID (dated, from the reply log)`, ev.owner_said)}${E("TRAVEL TIMELINE FACTS", ev.authoritative_facts)}${E("TRAVEL CHECK FLAGGED (code paired a place and a date; decide yourself whether the message actually claims where the user is)", ev.travel_check_flagged)}${E("LONG-TERM MEMORY (wiki hits)", ev.long_term_memory)}${E("TOPICS ACKNOWLEDGED IN THE LAST 48H", ev.acknowledged_topics_48h)}${E("PINGS ALREADY SENT TODAY", ev.hum_pings_today)}${E("SENDER'S SUPPORTING DATA", ev.supporting_data)}${E("CHAT, LAST 8H", ev.transcript_last_8h)}${E("CALENDAR, REST OF TODAY", ev.calendar_today)}`;
 }
 
 function prompt(input, ev, extra) {
@@ -356,7 +366,9 @@ ${checks}
 
 ${IDENTITY_RULE}
 
-${PREMISE_RULE}
+${turnEvidence(input) ? `${TURN_EVIDENCE_RULE}
+
+` : ""}${PREMISE_RULE}
 
 A REWRITE NEVER CLAIMS MORE than the original and the sources you checked show. Repair by removing, softening, shortening or reordering what is there. A message that says a change was approved, applied or committed must not become "live", "running" or "working" unless a source you checked shows it running. Add a fact the original did not state (a time, a name, a status, that something did or did not happen) only when you found it in a source you checked, and put it in checks with where you found it. When a correction would need a fact you did not find, say less instead: cut the wrong part rather than replace it with a guess. Not finding something does not show it is not there: never write that something is missing, unanswered or not on record unless a source you read says so. A separate check reads your rewrite against the original, the evidence below and your checks; when the rewrite says anything none of them shows, the rewrite is withdrawn, and if you found the original wrong, only the wrong part is cut from it when that can be done cleanly (a proactive message whose whole point is wrong is held); otherwise the original is sent as written.
 

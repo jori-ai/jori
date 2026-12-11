@@ -16,7 +16,8 @@ import { spoolEvent } from "../../lib/hum-events.mjs";
 import { displayableDraft } from "../../lib/reply-stream.mjs";
 import { composeReply } from "../../lib/reply-file.mjs";
 import { recordSuperseded } from "../../lib/superseded-replies.mjs";
-import { gateOutbound, recordReview, liveEnabled as speakGateLive } from "../../lib/speak-gate-live.mjs";
+import { gateOutbound, recordReview, rewriteNotice, liveEnabled as speakGateLive } from "../../lib/speak-gate-live.mjs";
+import { evidenceForReply } from "../../lib/turn-evidence.mjs";
 import { ShareBundler, laterTimestamp } from "./share-bundle.mjs";
 import { loadHook } from "../../lib/ext-hooks.mjs";
 import { fileURLToPath } from "node:url";
@@ -338,12 +339,16 @@ mcp.setRequestHandler(CallToolRequestSchema, async (request) => {
     // source of record seconds ago and is sent exactly as written (see the
     // freshness note below), so it is not judged. Fails open.
     let gateReview = null;
+    let gateRewrite = null; // why the gate changed the text, for the tool result below
     if (!request.params.arguments?.message_file) {
       try {
         // A threaded reply: the gate must judge the answer against the message the
         // user tapped Reply on, not against the newest question in the chat.
         const parent = pendingEntry?.row ? await replyParent(pendingEntry.row) : null;
+        // What this session's tools returned this turn: the gate judges the answer against it.
+        const turn = await evidenceForReply({ message: request.params.arguments?.message }).catch(() => "");
         const g = await gateOutbound({
+          ...(turn ? { supporting_data: { turn_evidence: turn } } : {}),
           message, kind: "reply", channel: replyChannel, intent: "chat-reply",
           sender: null, reply_to_text: pendingEntry?.text || null,
           replied_to: parent ? { role: parent.role, text: parent.content || "", at: parent.created_at || null } : null,
@@ -351,6 +356,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (request) => {
         });
         if (g.deliver && g.text) deliveredMessage = g.text;
         gateReview = g.review;
+        if (g.verdict === "rewrite") gateRewrite = String(g.reason || "no reason given");
         if (g.verdict === "rewrite") console.error(`[phone-channel] speak gate rewrote the reply: ${String(g.reason || "").slice(0, 160)}`);
       } catch (e) {
         console.error(`[phone-channel] speak gate skipped: ${e?.message || e}`);
@@ -444,7 +450,7 @@ mcp.setRequestHandler(CallToolRequestSchema, async (request) => {
       }, 1500);
 
       return {
-        content: [{ type: "text", text: "Reply sent to Jori app" }], // control-scan-ok: the software's name
+        content: [{ type: "text", text: gateRewrite ? `Reply sent to Jori app\n${rewriteNotice(gateRewrite, deliveredMessage)}` : "Reply sent to Jori app" }], // control-scan-ok: the software's name
       };
     } catch (err) {
       console.error(`[phone-channel] Error: ${err.message}`);

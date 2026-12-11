@@ -143,6 +143,14 @@ Before source-specific tools (notes_read, imsg_read, gmail, etc.), call `context
 
 ---
 
+## Events and tickets — is it sold out, are tickets left
+
+1. Find the event and its page with `~/Dev/jori/bin/tickets search "<name>" --city "<city>"` or `bin/tickets for-artist "<name>"`. Its "listing status" line is whether the listing is open, never whether tickets are left: an event can be listed as on sale and be sold out.
+2. Read that page in this machine's Chrome (the `chrome-devtools` tools), wait for it to finish loading, and answer from what it says about tickets. A session without those tools hands this check to one that has them.
+3. A blocked or failed page fetch (401, 403, a bot check) says nothing about tickets. Never answer from one, and never ask the user to open the page before Chrome has been tried.
+
+---
+
 ## Auto-memory search (v2 — scoped + linked)
 
 Only the identity core is injected at session start; everything else you pull — liberally, it's cheap.

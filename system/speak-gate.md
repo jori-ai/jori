@@ -39,6 +39,16 @@ It is locked down: `--permission-mode dontAsk` (anything not allowed is refused 
 
 **The travel check no longer drops by itself (live too).** `lib/claim-facts.mjs` pairs any place with any date in a message. A "hard" contradiction used to suppress the message deterministically, and did so 19 times by 2026-11-10, a P1 email and a nightly review among them. The user, grading two of those: "This has nothing to do with where I am"; "when a large charge comes in it doesn't matter where I am." Whether a message actually claims where the user is is a question about meaning, so the flag is now evidence for the model, in the live precheck and in this gate.
 
+## What the sender read (2026-12-11)
+
+A role opened an event's page in the browser, read "Tickets are sold out now", and answered so. The judge, which cannot open that page, found nothing to support it and rewrote the answer into "I haven't confirmed the sold-out status": a true answer replaced by a false one, and the role was never told. What changed:
+
+- **The judge sees what the sender's tools returned this turn** (`lib/turn-evidence.mjs`), in `supporting_data.turn_evidence`. `bin/role-session reply` finds the session by `CLAUDE_CODE_SESSION_ID`; the phone-channel `reply` tool finds it as the session whose pending call is that exact reply. Code reads the session record, so a sender cannot vouch for itself. Only results since the last message to the agent, newest kept first, 4,000 characters each and 14,000 in all; health tool results are left out; any failure means no evidence. The precheck does not get it (its claim check would pair every place and date on a page).
+- **A claim that output states is verified** (`TURN_EVIDENCE_RULE`): it changes only when a source the judge read, at least as recent, contradicts it. The rewrite check counts "not confirmed" as contradicted when the output shows it was. With no such output a claim is judged as before.
+- **The sender is told** when its words changed: both reply routes return `rewritten by speak-gate: <reason>` and the text that went out (`rewriteNotice`).
+
+Test: `tests/turn-evidence.test.mjs`.
+
 ## The rewrite check (2026-11-18)
 
 The nightly audit of a week of live decisions found the judge's rewrites adding claims that nothing showed: a reply "not on record" that the sent-mail log held, a device "still offline" hours after it came back, a unit called new that had been reported twice, a time the judge made up. Rewrites were also climbing as a share of all decisions. What changed:

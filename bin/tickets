@@ -65,6 +65,7 @@ function formatEvent(e) {
     `[${e.source}] ${e.name}`,
     `  ${when} — ${where}`,
     `  ${price}  id:${e.id}`,
+    ...(e.status ? [`  listing status, not availability: ${e.status}`] : []),
   ];
   if (e.url) lines.push(`  ${e.url}`);
   return lines.join("\n");
