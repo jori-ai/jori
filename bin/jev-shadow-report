@@ -23,7 +23,9 @@ for (const f of files) {
     if (!line.trim()) continue;
     let r; try { r = JSON.parse(line); } catch { continue; }
     if (Date.parse(r.ts) < since || (onlySite && r.site !== onlySite)) continue;
-    const s = (by[r.site] ||= { site: r.site, decisions: 0, used_jev: 0, compared: 0, agree: 0, disagree: 0, jev_error: 0, low_conf: 0, excluded: 0, jev_cost: 0, ms: [] });
+    const s = (by[r.site] ||= { site: r.site, decisions: 0, used_jev: 0, compared: 0, agree: 0, disagree: 0, jev_error: 0, low_conf: 0, excluded: 0, dry_run: 0, jev_cost: 0, ms: [] });
+    // A replay, audit or test (decide({dryRun})): nothing acted on it, so it is no decision and no agreement. Its cost still counts.
+    if (r.dry_run) { s.dry_run++; if (r.jev && typeof r.jev.cost === "number") s.jev_cost += r.jev.cost; continue; }
     if (!r.late) s.decisions++;
     if (r.used === "jev" && !r.late) s.used_jev++;
     if (r.reason === "jev-error") s.jev_error++;
@@ -50,3 +52,5 @@ for (const s of out) {
     String(s.compared).padStart(6), String(s.agree_rate ?? "-").padStart(7), String(s.disagree).padStart(5),
     String(s.jev_error).padStart(5), String(s.low_conf).padStart(5), s.jev_cost.toFixed(4).padStart(8), String(s.p50_ms ?? "-").padStart(6));
 }
+const dry = out.reduce((n, s) => n + s.dry_run, 0);
+if (dry) console.log(`${dry} dry-run row(s) (replays, audits, tests) are left out of the counts above`);

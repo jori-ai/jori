@@ -72,6 +72,45 @@ test("disagreement is recorded when Jev acted", async () => {
   assert.ok(d[0].did);
 });
 
+// A replay, audit or test of a decision (hum-settled check --dry-run / --as-of, the
+// weekly hum review's replays, a test run) goes through the same decide(), but
+// nothing acts on it. Its row is logged and tagged dry_run; a disagreement in it
+// must not reach disagreements.jsonl (that file starts a review run), and the
+// scoreboard counts it apart (2026-12-10: the hum-settled-subject site's first
+// four "disagreements" were replays).
+test("a dry run is logged and tagged, but its disagreement is not recorded", async () => {
+  stubJev(0.95);
+  const r = await decide({ site: "t", id: "replay", state: "s", interpret, legacy: async () => false, dryRun: true });
+  assert.equal(r.used, "jev");
+  const [row] = logRows();
+  assert.equal(row.dry_run, true);
+  assert.equal(row.agree, false, "the comparison itself is still logged");
+  assert.equal(rows("disagreements.jsonl").length, 0);
+  // the same disagreement on a real call is recorded, with no dry_run tag
+  await decide({ site: "t", id: "real", state: "s", interpret, legacy: async () => false });
+  const d = rows("disagreements.jsonl");
+  assert.equal(d.length, 1);
+  assert.equal(d[0].id, "real");
+  assert.equal(d[0].dry_run, undefined);
+});
+
+test("the scoreboard counts dry-run rows apart from a site's decisions and agreement", async () => {
+  const { spawnSync } = await import("node:child_process");
+  fs.mkdirSync(process.env.JEV_SHADOW_DIR, { recursive: true });
+  const ts = new Date().toISOString();
+  const mk = (extra) => JSON.stringify({ ts, site: "t", used: "jev", jev: { cost: 0.00001, ms: 100 }, ...extra });
+  fs.writeFileSync(path.join(process.env.JEV_SHADOW_DIR, "2026-12-10.jsonl"), [mk({ agree: true }), mk({ agree: false, dry_run: true })].join("\n") + "\n");
+  const bin = new URL("../bin/jev-shadow-report", import.meta.url).pathname;
+  const r = spawnSync(process.execPath, [bin, "--json", "--days", "1"], { env: { ...process.env }, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  const [site] = JSON.parse(r.stdout);
+  assert.equal(site.decisions, 1);
+  assert.equal(site.compared, 1);
+  assert.equal(site.agree, 1);
+  assert.equal(site.disagree, 0);
+  assert.equal(site.dry_run, 1);
+});
+
 // A "🔀 Jev disagreement" page in the System tab was not actionable, and that
 // channel is only for things the operator can or should act on. A disagreement goes to its log and
 // nowhere else. Run in a child whose HOME holds a stub jori-send-curl

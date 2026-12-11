@@ -228,6 +228,18 @@ test("judge: Jev's pick stands after the site's shadow week; in it the Claude la
   assert.equal(opts.skipJev, "private-record", "a shortlist holding a private record stays off Jev");
 });
 
+test("judge: a dry run (replay, audit) tells the Jev harness; a real check does not", async () => {
+  const d = fixtureDir();
+  const recs = [{ id: "r0", source: "task", kind: "handled", at: iso(DAY), raised: "Rental", settled: "ticked it off" }];
+  const ladder = async () => ({ settled_by: null, change: "none", decided_by: "claude-sonnet" });
+  let opts = null;
+  const decideFn = async (o) => { opts = o; return { value: { settled_by: null }, used: "legacy" }; };
+  await hs.judgeSettled({ text: "Rental", lane: "ideas" }, recs, { dir: d, decideFn, ladder, dryRun: true });
+  assert.equal(opts.dryRun, true, "its row is tagged dry_run and its disagreement is not recorded");
+  await hs.judgeSettled({ text: "Rental", lane: "ideas" }, recs, { dir: d, decideFn, ladder });
+  assert.equal(opts.dryRun, undefined);
+});
+
 test("resolve-first: a settled message is dropped before any record is read", async () => {
   const { resolveFirst, writeCaptureArtifacts, suppressionRow } = await import("../lib/hum-resolve-first.mjs");
   let gathered = false;
