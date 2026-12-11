@@ -148,6 +148,14 @@ async function prepare(queueFile, roleId) {
       if (hint) cardBlock = ["", "----- CARD REPLY -----", hint.trim()];
     }
   } catch { cardBlock = []; }
+  // The trip plan (lib/trip-plan-turn.mjs), the same block the coordinator's
+  // turn gets: near or during a trip, or a trip date the message names.
+  let tripBlock = [];
+  try {
+    const { tripPlanTurn } = await import("../lib/trip-plan-turn.mjs");
+    const t = await Promise.race([tripPlanTurn({ text: String(q.text || ""), tz: q.tz || null }), new Promise((r) => setTimeout(() => r(""), 5000))]);
+    if (t) tripBlock = ["", t.trim(), `(Trip CLI for this session: ${path.join(ROOT, "bin", "trip")} day <date> | find "<words>" | bookings.)`];
+  } catch { tripBlock = []; }
   const task = [
     `ROLE SESSION. You are ${role.name}, ${role.title} on ${ceo}'s team. ${ceo} wrote to you in ${where}.`,
     `Answer as ${role.name}, then deliver it with exactly one call:`,
@@ -158,6 +166,7 @@ async function prepare(queueFile, roleId) {
     ...humBlock,
     ...answerBlock,
     ...cardBlock,
+    ...tripBlock,
     "",
     `----- RECENT CONVERSATION (oldest first; the last line is the new message) -----`,
     history || "(no earlier messages)",

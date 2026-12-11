@@ -65,6 +65,14 @@ const DRAFT_JOB = DRAFTS.draft_apply_job || "";
 const readState = () => { try { return JSON.parse(fs.readFileSync(STATE, "utf8")); } catch { return {}; } };
 const writeState = (patch) => { if (STATE) fs.writeFileSync(STATE, JSON.stringify({ ...readState(), ...patch })); };
 const loadPayload = () => JSON.parse(fs.readFileSync(PAYLOAD, "utf8"));
+/** The email's sender, from the payload (never from the model). "nobody" when unknown: no trips. */
+function senderAddress() {
+  try {
+    const from = String(loadPayload()?.email?.from || "");
+    const m = from.match(/<([^>]+)>/); // lang-regex-ok: RFC 5322 address structure
+    return (m ? m[1] : from).trim().toLowerCase() || "nobody";
+  } catch { return "nobody"; }
+}
 
 async function cli(bin, args, timeout = 60_000) {
   const { stdout } = await exec(path.join(TOOLS_DIR, "bin", bin), args, { timeout, maxBuffer: 8 << 20 });
@@ -119,6 +127,21 @@ export const TOOLS = [
     description: "Travel timeline segments between two dates (YYYY-MM-DD).",
     schema: { type: "object", properties: { from: { type: "string" }, to: { type: "string" } } },
     run: async ({ from, to } = {}) => JSON.parse(await cli("travel", ["list", ...(from ? ["--from", String(from)] : []), ...(to ? ["--to", String(to)] : []), "--json"])),
+  },
+  // The trip plans (bin/trip, the trip companion's database), for the SENDER:
+  // `--for <their address>` shows only the trips they are on, so a trip kept
+  // from someone never reaches them. The address comes from the payload, in code.
+  {
+    name: "trip_day",
+    description: "The trip plan for one day (YYYY-MM-DD) from the trip database: each stop with its local time and notes, the bookings, the night's hotel. THE record of what is planned on a trip; the calendar and the wiki are copies. Only trips the sender is on are visible.",
+    schema: { type: "object", properties: { date: { type: "string" } }, required: ["date"] },
+    run: async ({ date }) => JSON.parse(await cli("trip", ["day", String(date), "--json", "--for", senderAddress()])),
+  },
+  {
+    name: "trip_find",
+    description: "Search the trip plans (stops, notes, bookings) for words: a place, a dish, an activity. Use it before saying something is or isn't planned. Only trips the sender is on are visible.",
+    schema: { type: "object", properties: { query: { type: "string" } }, required: ["query"] },
+    run: async ({ query }) => JSON.parse(await cli("trip", ["find", String(query || ""), "--json", "--for", senderAddress()])),
   },
   {
     name: "calendar_list",

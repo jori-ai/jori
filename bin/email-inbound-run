@@ -39,7 +39,7 @@ const DRY = process.argv.includes("--dry-run");
 const PAYLOAD_ARG = (() => { const i = process.argv.indexOf("--payload"); return i > 0 ? process.argv[i + 1] : null; })();
 const readInput = () => fs.readFileSync(PAYLOAD_ARG || 0, "utf8");
 const LOG = path.join(ROOT, "data/email-inbound-oneshot-log.jsonl");
-const TOOL_NAMES = ["wiki_search", "wiki_read", "wiki_list", "recall", "travel_where", "travel_list", "calendar_list", "escalate_to_ops", "mkt_apply"];
+const TOOL_NAMES = ["wiki_search", "wiki_read", "wiki_list", "recall", "travel_where", "travel_list", "trip_day", "trip_find", "calendar_list", "escalate_to_ops", "mkt_apply"];
 const DRY_TOOL_NAMES = TOOL_NAMES.filter((t) => t !== "escalate_to_ops" && t !== "mkt_apply");
 
 const log = (rec) => { try { fs.appendFileSync(LOG, JSON.stringify({ ts: new Date().toISOString(), ...rec }) + "\n"); } catch {} };
