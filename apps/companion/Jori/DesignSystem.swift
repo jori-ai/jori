@@ -340,9 +340,9 @@ struct JoriCommands: Commands {
 /// holds still under Reduce Motion.
 struct JoriMark: View {
     var size: CGFloat = 132
-    /// Turn the orb like a globe, so its eyes travel round it. Only
+    /// Turn the orb like a globe, so the light inside it travels round. Only
     /// `SpinningOrb` asks for this; everywhere else, and under Reduce Motion,
-    /// the eyes look straight out.
+    /// the orb is still.
     var turning = false
     /// The orb's coral-amber, matching the app icon.
     private static let glow = Color(red: 0xFF / 255, green: 0x8A / 255, blue: 0x5B / 255)
@@ -350,7 +350,14 @@ struct JoriMark: View {
     @State private var breathe = false
 
     var body: some View {
-        orb
+        Image("JoriOrb")
+            .resizable()
+            .scaledToFit()
+            .overlay {
+                if turning && !reduceMotion {
+                    TurningGlobe()
+                }
+            }
             .frame(width: size, height: size)
             .background {
                 // Centred on the orb.
@@ -372,54 +379,34 @@ struct JoriMark: View {
                 }
             }
     }
-
-    /// Still: the art with the eyes painted on (also the launch image).
-    /// Turning: the same glass with the eyes left off, and the eyes drawn on
-    /// its surface each frame, with what shows through the glass and the
-    /// light on it. The glass and its highlights never move.
-    @ViewBuilder private var orb: some View {
-        if turning && !reduceMotion {
-            Image("JoriOrb")
-                .resizable()
-                .scaledToFit()
-                .overlay { TurningGlobe() }
-        } else {
-            Image("JoriFace")
-                .resizable()
-                .scaledToFit()
-        }
-    }
 }
 
-/// What turns on the orb while the glass and its light stay put: the two dot
-/// eyes on its surface, and a band of amber light lying round it like the
-/// wave in the art. The orb turns about its upright axis, the way a globe
-/// does, so the eyes slide to the right, narrow as they near the edge, and go
-/// round the back — where they still show through the glass, dimmer and soft,
-/// travelling the other way — before coming in again from the left. The band
-/// rises and falls as it passes, lit from the upper left like the art, and
-/// its far half shows through the glass as well.
+/// What turns inside the orb while the glass and its light stay put: three
+/// veils of light — amber, coral and lilac — each lying part of the way round
+/// the orb at its own height and depth, like the wave in the art. The orb
+/// turns about its upright axis, the way a globe does, so each veil slides to
+/// the right, narrows as it nears the edge and goes round the back — where it
+/// still shows through the glass, dimmer and soft, travelling the other way —
+/// before coming in again from the left. Each veil rises and falls along its
+/// length and carries a bright crest, lit from the upper left like the art,
+/// so there is always an edge to follow across the glass.
 ///
 /// Over that, three touches of light that do not turn: a crisp glint where
 /// the lamp reflects, a pale rim where the glass curves away, and a warm
 /// patch low on the far side where the light comes out again.
 ///
-/// Laid over the eyeless art (`JoriOrb`), and measured from the art with the
-/// eyes (`JoriFace`). Before it starts to turn it draws the eyes alone,
-/// exactly where the launch image has them; the band and the drawn light fade
-/// in as it gets going. It eases from rest into the turn, so it takes over
-/// from the still launch image without a jump, and is visibly moving within
-/// half a second because the opening screens are often up only briefly.
+/// Laid over the orb art (`JoriOrb`, also the launch image). At first it
+/// draws nothing, so it takes over from the still launch image without a
+/// jump; the veils and the drawn light fade in while it comes up to speed,
+/// and it is plainly turning within half a second because the opening
+/// screens are often up only briefly.
 private struct TurningGlobe: View {
     /// Seconds per full turn once up to speed.
-    private static let period: Double = 5.5
+    private static let period: Double = 4
     /// Seconds to come up to speed from rest.
-    private static let rampUp: Double = 0.5
-    /// Seconds for the band and the drawn light to fade in.
-    private static let lightUp: Double = 0.8
-    /// 0..<1: how much the turn slows while the eyes are in front and hurries
-    /// while they are behind. 0 turns evenly.
-    private static let linger: Double = 0.3
+    private static let rampUp: Double = 0.3
+    /// Seconds for the veils and the drawn light to fade in.
+    private static let lightUp: Double = 0.4
     @State private var started: Date?
 
     var body: some View {
@@ -436,13 +423,11 @@ private struct TurningGlobe: View {
     }
 
     /// Radians turned after `t` seconds: speeds up evenly over `rampUp` (no
-    /// jolt at the start), then keeps going, a little slower each time the
-    /// eyes come round to the front (see `linger`).
+    /// jolt at the start), then keeps an even pace.
     private static func angle(after t: TimeInterval) -> Double {
         let t = max(0, t)
         let speed = 2 * Double.pi / period
-        let even = t < rampUp ? speed * t * t / (2 * rampUp) : speed * (t - rampUp / 2)
-        return even - linger * sin(even)
+        return t < rampUp ? speed * t * t / (2 * rampUp) : speed * (t - rampUp / 2)
     }
 
     /// 0 up to 1 as `value` goes from 0 to 1, starting and ending gently.
@@ -451,75 +436,64 @@ private struct TurningGlobe: View {
         return v * v * (3 - 2 * v)
     }
 
-    // The eyes as they are painted in the art, in units of the orb's radius
-    // from its centre (x to the right, y down), measured from JoriFace@3x.
-
     /// The orb's radius as a share of the image's width.
     private static let orbRadius: Double = 0.449
-    private static let eyeRadius: Double = 0.0186
-    private static let leftEye = (x: -0.326, y: -0.0935)
-    private static let rightEye = (x: 0.338, y: -0.0935)
-    /// The art's warm cream, the coral haze it paints round it, and its amber.
+    /// The art's warm cream, its coral, its amber and the lilac of its top.
     private static let cream = Color(red: 0xFF / 255, green: 0xEC / 255, blue: 0xBA / 255)
-    private static let haze = Color(red: 0xFF / 255, green: 0x6E / 255, blue: 0x5A / 255)
+    private static let coral = Color(red: 0xFF / 255, green: 0x6E / 255, blue: 0x5A / 255)
     private static let amber = Color(red: 0xFF / 255, green: 0xB3 / 255, blue: 0x4D / 255)
+    private static let lilac = Color(red: 0xC4 / 255, green: 0x9B / 255, blue: 0xFF / 255)
 
     // How strongly each thing shows, 0...1.
 
-    /// An eye seen through the glass from behind, against one in front.
-    private static let farEyeOpacity: Double = 0.5
-    /// The band's near half and its far half.
-    private static let nearBandOpacity: Double = 0.26
-    private static let farBandOpacity: Double = 0.15
+    /// A veil seen through the glass from behind.
+    private static let farVeilOpacity: Double = 0.42
+    /// A veil in front, and the bright crest along its top.
+    private static let nearVeilOpacity: Double = 0.42
+    private static let crestOpacity: Double = 0.7
     private static let glintOpacity: Double = 0.9
     private static let rimOpacity: Double = 0.22
     private static let causticOpacity: Double = 0.2
 
-    // The band, in radians on the orb's surface.
-
-    /// The latitude its middle keeps to, below the eyes.
-    private static let bandLat: Double = -0.30
-    /// How far it swings above and below that, twice round the orb.
-    private static let bandSwing: Double = 0.20
-    /// A smaller swing once round, so the two halves of a turn differ.
-    private static let bandDrift: Double = 0.07
-    /// Half its width where it is neither swollen nor pinched.
-    private static let bandHalfWidth: Double = 0.075
-
-    /// A place on the orb's surface, in radians: `lon` 0 faces the viewer and
-    /// grows to the viewer's right, `lat` grows upward.
-    private struct SpherePoint {
+    /// One veil, in radians on a sphere inside the orb: `lon` 0 faces the
+    /// viewer before the orb turns and grows to the viewer's right, `lat`
+    /// grows upward.
+    private struct Veil {
+        /// Where it starts, and how far round the orb it reaches from there.
         var lon: Double
+        var span: Double
+        /// The height of its middle, and how much it climbs (or, if negative,
+        /// drops) from one end to the other.
         var lat: Double
+        var tilt: Double
+        /// How far it swings above and below that line along the way.
+        var swing: Double
+        var phase: Double
+        /// Half its width at its widest; it tapers to a point at both ends.
+        var halfWidth: Double
+        /// How far out from the axis it lies, as a share of the orb's radius.
+        var depth: Double
+        var color: Color
     }
 
-    /// One eye: its outline on the surface, and its middle.
-    private struct Feature {
-        var centre: SpherePoint
-        var outline: [SpherePoint]
-    }
-
-    private static let eyes: [Feature] = [
-        eye(x: leftEye.x, y: leftEye.y),
-        eye(x: rightEye.x, y: rightEye.y),
+    /// Spread round the orb so that at every moment at least one veil is in
+    /// front and one is behind. Each tilts and swings twice along its length,
+    /// so its crest crosses the glass as a slanting wave and never as a
+    /// single level curve.
+    private static let veils: [Veil] = [
+        Veil(lon: -2.9, span: 3.6, lat: -0.08, tilt: 0.50, swing: 0.12, phase: 0.6,
+             halfWidth: 0.20, depth: 0.86, color: amber),
+        Veil(lon: -0.5, span: 3.2, lat: 0.32, tilt: -0.44, swing: 0.10, phase: 2.4,
+             halfWidth: 0.17, depth: 0.70, color: coral),
+        Veil(lon: 1.9, span: 3.0, lat: 0.54, tilt: 0.30, swing: 0.08, phase: 4.2,
+             halfWidth: 0.15, depth: 0.80, color: lilac),
     ]
-
-    /// The place on the front of the orb that the art shows at (x, y).
-    private static func onSphere(x: Double, y: Double) -> SpherePoint {
-        let lat = asin(max(-1, min(1, -y)))
-        let lon = asin(max(-1, min(1, x / cos(lat))))
-        return SpherePoint(lon: lon, lat: lat)
-    }
-
-    private static func eye(x: Double, y: Double) -> Feature {
-        let steps = 20
-        var outline: [SpherePoint] = []
-        for i in 0..<steps {
-            let a = 2 * Double.pi * Double(i) / Double(steps)
-            outline.append(onSphere(x: x + eyeRadius * cos(a), y: y + eyeRadius * sin(a)))
-        }
-        return Feature(centre: onSphere(x: x, y: y), outline: outline)
-    }
+    /// The straight pieces each veil is drawn in.
+    private static let veilPieces = 36
+    /// The crest: its half-width, and how far above the veil's middle it
+    /// runs, both as shares of the veil's half-width at that place.
+    private static let crestWidth: Double = 0.16
+    private static let crestLift: Double = 0.78
 
     /// The orb as it sits in the canvas, turned by `turn` radians.
     private struct Globe {
@@ -528,13 +502,14 @@ private struct TurningGlobe: View {
         var radius: Double
         var turn: Double
 
-        /// Where a surface point shows, seen from straight ahead: it keeps
-        /// its height and moves sideways with the sine of `seen`, its
+        /// Where a point inside the orb shows, seen from straight ahead: it
+        /// keeps its height and moves sideways with the sine of `seen`, its
         /// longitude from the viewer after the turn. That is what narrows
         /// things toward the edge, and it is the same on the far side, where
         /// the sine brings them back the other way.
-        func point(seen: Double, lat: Double) -> CGPoint {
-            CGPoint(x: midX + radius * cos(lat) * sin(seen), y: midY - radius * sin(lat))
+        func point(seen: Double, lat: Double, depth: Double) -> CGPoint {
+            CGPoint(x: midX + radius * depth * cos(lat) * sin(seen),
+                    y: midY - radius * depth * sin(lat))
         }
 
         /// A point `inX`, `inY` radii from the centre (x right, y down).
@@ -543,64 +518,69 @@ private struct TurningGlobe: View {
         }
     }
 
-    /// An eye's outline on the near side of the orb, or on the far side if
-    /// `far`. Points that are on the other side are held at the edge, so an
-    /// eye crossing it is cut off there.
-    private static func outline(of eye: Feature, on globe: Globe, far: Bool) -> Path {
+    /// The part of a veil that is on the near side of the orb, or on the far
+    /// side if `far`, as a strip `width` of the veil's own width and raised
+    /// by `lift` of it. A veil that straddles the edge is cut off there.
+    private static func strip(of veil: Veil, on globe: Globe, far: Bool,
+                              width: Double = 1, lift: Double = 0) -> Path {
         let quarter = Double.pi / 2
+        let piece = veil.span / Double(veilPieces)
+        // The side being drawn, as longitudes from the viewer.
+        let from = far ? quarter : -quarter
+        let to = from + Double.pi
         var path = Path()
-        for (i, point) in eye.outline.enumerated() {
-            let lon = (point.lon + globe.turn).remainder(dividingBy: 2 * Double.pi)
-            let seen: Double
-            if far {
-                seen = abs(lon) < quarter ? (lon < 0 ? -quarter : quarter) : lon
-            } else {
-                seen = max(-quarter, min(quarter, lon))
-            }
-            let place = globe.point(seen: seen, lat: point.lat)
-            if i == 0 {
-                path.move(to: place)
-            } else {
-                path.addLine(to: place)
-            }
+        var upper: [CGPoint] = []
+        var lower: [CGPoint] = []
+
+        /// Adds the veil's two edges at `along` (0 at its start, 1 at its
+        /// end), shown at longitude `seen` from the viewer.
+        func addEdges(along: Double, seen: Double) {
+            let full = veil.halfWidth * pow(max(0, sin(Double.pi * along)), 0.7)
+            let middle = veil.lat + veil.tilt * (along - 0.5)
+                + veil.swing * sin(4 * Double.pi * along + veil.phase)
+                + lift * full
+            let half = full * width
+            upper.append(globe.point(seen: seen, lat: middle + half, depth: veil.depth))
+            lower.append(globe.point(seen: seen, lat: middle - half, depth: veil.depth))
         }
-        path.closeSubpath()
+
+        /// Closes the run of pieces gathered so far into one outline: along
+        /// its upper edge, then back along its lower edge.
+        func closeRun() {
+            if upper.count > 1 {
+                path.addLines(upper + lower.reversed())
+                path.closeSubpath()
+            }
+            upper.removeAll(keepingCapacity: true)
+            lower.removeAll(keepingCapacity: true)
+        }
+
+        for i in 0..<veilPieces {
+            // The middle of this piece, as a longitude from the viewer
+            // between a quarter turn to the left and three quarters round.
+            let turned = veil.lon + piece * (Double(i) + 0.5) + globe.turn
+            let seen = turned - 2 * Double.pi * ((turned + quarter) / (2 * Double.pi)).rounded(.down)
+            if (seen >= quarter) != far {
+                closeRun()
+                continue
+            }
+            if upper.isEmpty {
+                addEdges(along: Double(i) / Double(veilPieces),
+                         seen: max(from, min(to, seen - piece / 2)))
+            }
+            addEdges(along: Double(i + 1) / Double(veilPieces),
+                     seen: max(from, min(to, seen + piece / 2)))
+        }
+        closeRun()
         return path
     }
 
-    /// The near half of the band, or the far half: along its upper edge
-    /// across the orb, then back along its lower edge.
-    private static func band(on globe: Globe, far: Bool) -> Path {
-        let steps = 40
-        let from = far ? Double.pi / 2 : -Double.pi / 2
-        var path = Path()
-        for i in 0...(2 * steps + 1) {
-            let upper = i <= steps
-            let step = upper ? i : 2 * steps + 1 - i
-            let seen = from + Double.pi * Double(step) / Double(steps)
-            // The same place on the surface, before the turn.
-            let lon = seen - globe.turn
-            let middle = bandLat + bandSwing * sin(2 * lon + 0.9) + bandDrift * sin(lon + 2.0)
-            let half = bandHalfWidth * (1 + 0.45 * sin(2 * lon - 0.6))
-            let place = globe.point(seen: seen, lat: upper ? middle + half : middle - half)
-            if i == 0 {
-                path.move(to: place)
-            } else {
-                path.addLine(to: place)
-            }
-        }
-        path.closeSubpath()
-        return path
-    }
-
-    /// Draws one frame: the orb turned by `turn` radians, with the band and
+    /// Draws one frame: the orb turned by `turn` radians, with the veils and
     /// the drawn light at `lit` (0 none, 1 full) of their strength. From the
-    /// back forward: the far half of the band and the eyes that are behind,
-    /// through the glass; the near half of the band; the eyes in front; then
-    /// the light on the glass. Each eye fades out over the last stretch
-    /// before the edge, where the glass's bright rim is, and fades in again
-    /// on the other side of it.
+    /// back forward: the veils that are behind, through the glass; the veils
+    /// in front; their crests; then the light on the glass.
     private static func draw(in context: inout GraphicsContext, size: CGSize, turn: Double, lit: Double) {
+        guard lit > 0 else { return }
         let side = Double(min(size.width, size.height))
         let globe = Globe(midX: Double(size.width) / 2,
                           midY: Double(size.height) / 2,
@@ -613,109 +593,74 @@ private struct TurningGlobe: View {
                                           width: 2 * inner, height: 2 * inner))
         var glass = context
         glass.clip(to: disc)
+        glass.blendMode = .plusLighter
 
-        // The lamp is up and to the left, as in the art: whatever part of the
-        // band is nearest it is cream, the rest falls away to amber and coral.
+        var behind = glass
+        behind.opacity = farVeilOpacity * lit
+        behind.addFilter(.blur(radius: CGFloat(side * 0.026)))
+        behind.drawLayer { layer in
+            for veil in veils {
+                layer.fill(strip(of: veil, on: globe, far: true), with: .color(veil.color))
+            }
+        }
+
+        var front = glass
+        front.opacity = nearVeilOpacity * lit
+        front.addFilter(.blur(radius: CGFloat(side * 0.012)))
+        front.drawLayer { layer in
+            for veil in veils {
+                layer.fill(strip(of: veil, on: globe, far: false), with: .color(veil.color))
+            }
+        }
+
+        // The lamp is up and to the left, as in the art: whatever crest is
+        // nearest it is cream, the rest fall away to amber and coral.
         let lamplight = GraphicsContext.Shading.radialGradient(
             Gradient(stops: [
                 Gradient.Stop(color: cream, location: 0),
-                Gradient.Stop(color: amber.opacity(0.8), location: 0.45),
-                Gradient.Stop(color: haze.opacity(0.25), location: 1),
+                Gradient.Stop(color: amber.opacity(0.9), location: 0.45),
+                Gradient.Stop(color: coral.opacity(0.45), location: 1),
             ]),
             center: globe.place(-0.42, -0.5),
             startRadius: 0,
             endRadius: CGFloat(2 * globe.radius))
-
-        if lit > 0 {
-            let farBand = band(on: globe, far: true)
-            var soft = glass
-            soft.blendMode = .plusLighter
-            soft.opacity = farBandOpacity * lit
-            soft.addFilter(.blur(radius: CGFloat(side * 0.022)))
-            soft.drawLayer { layer in
-                layer.fill(farBand, with: lamplight)
-            }
-
-            for eye in eyes {
-                let opacity = visibility(of: eye, turn: turn, far: true) * farEyeOpacity * lit
-                if opacity <= 0 { continue }
-                var through = glass
-                through.opacity = opacity
-                through.addFilter(.blur(radius: CGFloat(side * 0.007)))
-                through.fill(outline(of: eye, on: globe, far: true), with: .color(cream))
-            }
-
-            let nearBand = band(on: globe, far: false)
-            var near = glass
-            near.blendMode = .plusLighter
-            near.opacity = nearBandOpacity * lit
-            near.addFilter(.blur(radius: CGFloat(side * 0.012)))
-            near.drawLayer { layer in
-                layer.fill(nearBand, with: lamplight)
-            }
+        var crests = glass
+        crests.opacity = crestOpacity * lit
+        for veil in veils {
+            crests.fill(strip(of: veil, on: globe, far: false, width: crestWidth, lift: crestLift),
+                        with: lamplight)
         }
 
-        for eye in eyes {
-            let opacity = visibility(of: eye, turn: turn, far: false)
-            if opacity <= 0 { continue }
-            let shape = outline(of: eye, on: globe, far: false)
+        // Where the light comes out again, low on the side away from the lamp.
+        let caustic = GraphicsContext.Shading.radialGradient(
+            Gradient(colors: [cream.opacity(causticOpacity * lit), amber.opacity(0)]),
+            center: globe.place(0.44, 0.5),
+            startRadius: 0,
+            endRadius: CGFloat(0.55 * globe.radius))
+        glass.fill(disc, with: caustic)
 
-            // The haze: the shape a little fattened, blurred as one layer.
-            var soft = context
-            soft.opacity = 0.6 * opacity
-            soft.addFilter(.blur(radius: CGFloat(side * 0.01)))
-            soft.drawLayer { layer in
-                layer.fill(shape, with: .color(haze))
-                layer.stroke(shape, with: .color(haze), lineWidth: CGFloat(side * 0.008))
-            }
+        // Glass seen edge-on reflects more: a pale rim that gathers at the edge.
+        let rim = GraphicsContext.Shading.radialGradient(
+            Gradient(stops: [
+                Gradient.Stop(color: Color.white.opacity(0), location: 0.80),
+                Gradient.Stop(color: Color.white.opacity(rimOpacity * 0.35 * lit), location: 0.93),
+                Gradient.Stop(color: Color.white.opacity(rimOpacity * lit), location: 1),
+            ]),
+            center: globe.place(0, 0),
+            startRadius: 0,
+            endRadius: CGFloat(globe.radius))
+        glass.fill(disc, with: rim)
 
-            context.fill(shape, with: .color(cream.opacity(opacity)))
-        }
-
-        if lit > 0 {
-            var bright = glass
-            bright.blendMode = .plusLighter
-
-            // Where the light comes out again, low on the side away from the lamp.
-            let caustic = GraphicsContext.Shading.radialGradient(
-                Gradient(colors: [cream.opacity(causticOpacity * lit), amber.opacity(0)]),
-                center: globe.place(0.44, 0.5),
-                startRadius: 0,
-                endRadius: CGFloat(0.55 * globe.radius))
-            bright.fill(disc, with: caustic)
-
-            // Glass seen edge-on reflects more: a pale rim that gathers at the edge.
-            let rim = GraphicsContext.Shading.radialGradient(
-                Gradient(stops: [
-                    Gradient.Stop(color: Color.white.opacity(0), location: 0.80),
-                    Gradient.Stop(color: Color.white.opacity(rimOpacity * 0.35 * lit), location: 0.93),
-                    Gradient.Stop(color: Color.white.opacity(rimOpacity * lit), location: 1),
-                ]),
-                center: globe.place(0, 0),
-                startRadius: 0,
-                endRadius: CGFloat(globe.radius))
-            bright.fill(disc, with: rim)
-
-            // The lamp itself, reflected: a small slanted lozenge in the art's
-            // broad upper-left highlight.
-            let lozenge = Path(ellipseIn: CGRect(x: -0.085 * globe.radius, y: -0.030 * globe.radius,
-                                                 width: 0.17 * globe.radius, height: 0.06 * globe.radius))
-            let lampAt = globe.place(-0.50, -0.60)
-            let glint = lozenge.applying(CGAffineTransform(translationX: lampAt.x, y: lampAt.y).rotated(by: -0.72))
-            var spark = context
-            spark.opacity = glintOpacity * lit
-            spark.addFilter(.blur(radius: CGFloat(side * 0.006)))
-            spark.fill(glint, with: .color(.white))
-        }
-    }
-
-    /// How much of an eye shows on the near side of the orb, or through the
-    /// glass on the far side if `far`: 1 well clear of the edge, easing to 0
-    /// just short of it, and 0 while the eye is on the other side.
-    private static func visibility(of eye: Feature, turn: Double, far: Bool) -> Double {
-        // 1 facing the viewer, 0 on the edge, negative behind.
-        let facing = cos(eye.centre.lon + turn) * cos(eye.centre.lat)
-        return eased(((far ? -facing : facing) - 0.04) / 0.3)
+        // The lamp itself, reflected: a small slanted lozenge in the art's
+        // broad upper-left highlight.
+        let lozenge = Path(ellipseIn: CGRect(x: -0.085 * globe.radius, y: -0.030 * globe.radius,
+                                             width: 0.17 * globe.radius, height: 0.06 * globe.radius))
+        let lampAt = globe.place(-0.50, -0.60)
+        let glint = lozenge.applying(CGAffineTransform(translationX: lampAt.x, y: lampAt.y).rotated(by: -0.72))
+        var spark = context
+        spark.opacity = glintOpacity * lit
+        spark.addFilter(.blur(radius: CGFloat(side * 0.006)))
+        spark.fill(glint, with: .color(.white))
     }
 }
 
@@ -769,11 +714,11 @@ struct SplashView: View {
     }
 }
 
-/// The Jori orb turning slowly in place about its upright axis, like a globe:
-/// the eyes travel across it, round the back — still showing through the
-/// glass — and in again from the other side, while the glass and the light on
-/// it stay put (see `TurningGlobe` for the pace and the light). Under Reduce
-/// Motion it holds still, eyes to the front.
+/// The Jori orb turning in place about its upright axis, like a globe: the
+/// veils of light inside it travel across, round the back — still showing
+/// through the glass — and in again from the other side, while the glass and
+/// the light on it stay put (see `TurningGlobe` for the pace and the light).
+/// Under Reduce Motion it holds still.
 struct SpinningOrb: View {
     var size: CGFloat = 132
 
