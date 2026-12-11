@@ -822,6 +822,40 @@ test("a failed lookup with nothing kept returns no features and writes nothing",
     assert.ok(w.reason.includes("Example Bakery"), w.reason);
   });
 
+  // 2026-12-10: the user named a pharmacy where the dog and the user waited, a pause inside the evening walk.
+  // addSavedAtStops cuts the walk block around that window; the walk left around it is still the routine walk.
+  test("routine walk: a walk cut around a place the user named keeps the routine walk's title, and the place stays", () => {
+    const { addSavedAtStops } = require(path.join(ROOT, "lib/resolve-day.js"))._internal;
+    const block = { id: "s-1-loop", start: "17:26", end: "17:49", start_ts_ms: TN("17:26"), end_ts_ms: TN("17:49"), duration_min: 23,
+      ...at(590, 84.6), place: { name: "Walk around Example Park", source: "excursion", confidence: 0.7 },
+      companions: [], photos: [], excursion: { routed_m: 1180, away_m: 596, kmh: 3.1, mode: "walking", absorbed: [] } };
+    const stops = [homeN("s-1", "16:33", "17:26"), block, homeN("s-4", "17:49", "23:59")];
+    const entry = { ask_id: "lc-at-20261120-1", name: "Example Pharmacy", centroid: at(164.3, 70.5), companions: ["Partner"],
+      stop_window: { start: "2026-11-20T17:27:00-05:00", end: "2026-11-20T17:37:00-05:00" } };
+    const added = addSavedAtStops(stops, [entry], TN("00:00"), TN("23:59:59"), EVENING, null);
+    assert.equal(added.length, 1);
+    assert.equal(added[0].cut_from.id, "s-1-loop");
+    const { stops: out, walks } = applyHomeLoopWalks(stops, EVENING, { cfg: CFG, hmFromMs: hm });
+    assert.deepEqual(out.map(s => s.place.name), ["Home (Example)", "Example Pharmacy", "Dog's walk", "Home (Example)"]);
+    const [, place, walk] = out;
+    assert.equal(place.carved_from_walk, true);
+    assert.equal(place.place.source, "user_confirmed", "the place the user named is untouched");
+    assert.equal(walk.home_loop_walk.was, "Walk around Example Park");
+    assert.equal(walk.start_ts_ms, TN("17:37"), "the walk is what is left after the place");
+    assert.equal(walks.find(x => x.emitted).how, "retitled");
+    dropHomeLoopCompanion(out);
+    assert.deepEqual(out.find(s => s.home_loop_walk).companions, []);
+  });
+
+  test("routine walk: a place cut out of a walk with no walk left around it still blocks the routine walk", () => {
+    const named = { ...orphanN(), place: { name: "Example Pharmacy", source: "user_confirmed", confidence: 1 }, from_saved_at: "lc-at-x", carved_from_walk: true };
+    const stops = [homeN("s-1", "16:33", "17:26"), named, homeN("s-4", "17:49", "23:59")];
+    const before = JSON.stringify(stops);
+    const { stops: out, walks } = applyHomeLoopWalks(stops, EVENING, { cfg: CFG, hmFromMs: hm });
+    assert.equal(JSON.stringify(out), before);
+    assert.ok(walks.find(x => x.emitted === false && x.reason && x.reason.includes("Example Pharmacy")), JSON.stringify(walks));
+  });
+
   test("routine walk: a longer walk built by another pass keeps its own title", () => {
     const long = { id: "s-1-loop", start: "16:50", end: "18:40", start_ts_ms: TN("16:50"), end_ts_ms: TN("18:40"), duration_min: 110,
       ...at(590, 84.6), place: { name: "Walk to Example Town", source: "excursion", confidence: 0.7 }, companions: [], photos: [],
