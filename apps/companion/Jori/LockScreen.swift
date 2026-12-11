@@ -8,6 +8,9 @@ struct LockScreen: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var authFailed = false
     @State private var authenticating = false
+    /// Bumped whenever the app goes to the background, so an unlock that was
+    /// still waiting out `minimumShown` is dropped rather than landing later.
+    @State private var attempt = 0
 
     private var biometryName: String {
         let context = LAContext()
@@ -80,6 +83,7 @@ struct LockScreen: View {
             authenticate()
         }
         .onChange(of: scenePhase) { _, newPhase in
+            if newPhase == .background { attempt += 1 }
             if newPhase == .active && !isUnlocked && !authenticating {
                 authenticate()
             }
@@ -98,12 +102,19 @@ struct LockScreen: View {
             : .deviceOwnerAuthentication
 
         let asked = Date()
+        let thisAttempt = attempt
         context.evaluatePolicy(policy, localizedReason: "Unlock \(Install.displayName)") { success, _ in
             // Face ID often answers in well under a second; stay a moment
             // longer so the turning globe is seen rather than flashed.
             let wait = success ? max(0, Self.minimumShown - Date().timeIntervalSince(asked)) : 0
             DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
                 authenticating = false
+                // Went to the background while waiting: stay locked, and
+                // offer the unlock button in case the app is already back.
+                guard wait == 0 || attempt == thisAttempt else {
+                    authFailed = true
+                    return
+                }
                 if success {
                     isUnlocked = true
                     authFailed = false
