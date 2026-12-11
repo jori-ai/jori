@@ -85,7 +85,7 @@
 	<!-- Siri usage description for the "Summon" App Shortcut (App Intents). -->
 	<key>NSSiriUsageDescription</key>
 	<string>Lets you talk to $(JORI_DISPLAY_NAME) with Siri — "Hey Siri, Summon $(JORI_DISPLAY_NAME)".</string>
-	<!-- iOS launch screen: the Jori face on its navy, centred at 160 pt, the
+	<!-- iOS launch screen: the Jori orb on its navy, centred at 160 pt, the
 	     same place SplashView (DesignSystem.swift) draws it, so the hand-over
 	     from the system launch image has no seam. macOS ignores the key. -->
 	<key>UILaunchScreen</key>
@@ -93,7 +93,7 @@
 		<key>UIColorName</key>
 		<string>JoriBlue</string>
 		<key>UIImageName</key>
-		<string>JoriFace</string>
+		<string>JoriOrb</string>
 		<key>UIImageRespectsSafeAreaInsets</key>
 		<false/>
 	</dict>

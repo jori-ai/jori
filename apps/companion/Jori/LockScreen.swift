@@ -2,6 +2,8 @@ import SwiftUI
 import LocalAuthentication
 
 struct LockScreen: View {
+    /// The least time the lock screen stays up after asking for Face ID.
+    private static let minimumShown: TimeInterval = 1.6
     @Binding var isUnlocked: Bool
     @Environment(\.scenePhase) private var scenePhase
     @State private var authFailed = false
@@ -95,8 +97,12 @@ struct LockScreen: View {
             ? .deviceOwnerAuthenticationWithBiometrics
             : .deviceOwnerAuthentication
 
+        let asked = Date()
         context.evaluatePolicy(policy, localizedReason: "Unlock \(Install.displayName)") { success, _ in
-            DispatchQueue.main.async {
+            // Face ID often answers in well under a second; stay a moment
+            // longer so the turning globe is seen rather than flashed.
+            let wait = success ? max(0, Self.minimumShown - Date().timeIntervalSince(asked)) : 0
+            DispatchQueue.main.asyncAfter(deadline: .now() + wait) {
                 authenticating = false
                 if success {
                     isUnlocked = true
