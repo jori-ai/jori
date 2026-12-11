@@ -1,5 +1,5 @@
 // app-sites.test.mjs — the web apps' own config parsing (each app's
-// lib/config.ts), and the copies the watch and itin sites carry of kernel modules.
+// lib/config.ts), and the copy the watch site carries of kernel modules.
 //
 // The sites are built from their own directory, so nothing personal is compiled
 // in: every value arrives as an env var (bin/app-env prints them). These pin
@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // apps/<name> once the sites have moved, web/<name> before.
 const appDir = (name) => [path.join(ROOT, "apps", name), path.join(ROOT, "web", name)].find((d) => fs.existsSync(path.join(d, "package.json")));
-const SITES = ["cruises", "itin", "watch"];
+const SITES = ["cruises", "watch"];
 
 for (const k of ["NEXT_PUBLIC_SUPABASE_URL", "NEXT_PUBLIC_SUPABASE_ANON_KEY", "ALLOWED_EMAILS", "NEXT_PUBLIC_SITE_TZ",
   "NEXT_PUBLIC_FAVORITE_PORTS", "NEXT_PUBLIC_WATCH_VIEWERS", "NEXT_PUBLIC_DEFAULT_MAX_CABIN_PER_NIGHT"]) delete process.env[k];
@@ -81,11 +81,4 @@ test("the watch site's model is a byte-for-byte copy of lib/watch-recsys.mjs", (
   const kernel = fs.readFileSync(path.join(ROOT, "lib/watch-recsys.mjs"), "utf8");
   const copy = fs.readFileSync(path.join(appDir("watch"), "lib/recsys.mjs"), "utf8");
   assert.equal(copy, kernel, "run `npm run sync-model` in the watch app");
-});
-
-test("the itin site's stay resolver is a byte-for-byte copy of lib/trip-stays.mjs", () => {
-  // Same deal as the watch model: `npm run sync-stays` (also its prebuild) refreshes it.
-  const kernel = fs.readFileSync(path.join(ROOT, "lib/trip-stays.mjs"), "utf8");
-  const copy = fs.readFileSync(path.join(appDir("itin"), "lib/trip-stays.mjs"), "utf8");
-  assert.equal(copy, kernel, "run `npm run sync-stays` in the itin app");
 });

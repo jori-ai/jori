@@ -36,7 +36,7 @@ test("no Supabase config: URL and key are empty, so every site is off", () => {
 test("Supabase project and anon key come from the instance and supabase.json", () => {
   setInstance({ supabase_project: "abcdefghijklmnop" });
   writeLocalConfig("supabase", { anon_key: "public-anon-key" });
-  const env = appEnv("itin");
+  const env = appEnv("watch");
   assert.equal(env.NEXT_PUBLIC_SUPABASE_URL, "https://abcdefghijklmnop.supabase.co");
   assert.equal(env.NEXT_PUBLIC_SUPABASE_ANON_KEY, "public-anon-key");
 });
@@ -45,10 +45,10 @@ test("allowed emails: per-site list, else the shared list, else the owner; lower
   setInstance({});
   writeLocalConfig("apps", {
     allowed_emails: ["Owner@Example.com", "partner@example.com"],
-    sites: { itin: { allowed_emails: "solo@example.com" } },
+    sites: { watch: { allowed_emails: "solo@example.com" } },
   });
   assert.equal(appEnv("cruises").ALLOWED_EMAILS, "owner@example.com,partner@example.com");
-  assert.equal(appEnv("itin").ALLOWED_EMAILS, "solo@example.com");
+  assert.equal(appEnv("watch").ALLOWED_EMAILS, "solo@example.com");
 });
 
 test("cruises: favorite ports in order, and the default cap (number, 'any', or unset)", () => {
@@ -62,7 +62,7 @@ test("cruises: favorite ports in order, and the default cap (number, 'any', or u
   assert.equal(env.NEXT_PUBLIC_DEFAULT_MAX_CABIN_PER_NIGHT, "any");
   rm("apps");
   assert.equal(appEnv("cruises").NEXT_PUBLIC_DEFAULT_MAX_CABIN_PER_NIGHT, "");
-  assert.equal("NEXT_PUBLIC_FAVORITE_PORTS" in appEnv("itin"), false);
+  assert.equal("NEXT_PUBLIC_FAVORITE_PORTS" in appEnv("watch"), false);
 });
 
 test("watch viewers: the owner's stored id, plus a partner only when the watchlist names one", () => {
@@ -88,7 +88,7 @@ test("unknown app throws; formatEnv drops empty values unless asked", () => {
 test("bin/app-env prints dotenv lines and rejects a bad app", () => {
   setInstance({ supabase_project: "abcdefghijklmnop" });
   writeLocalConfig("supabase", { anon_key: "public-anon-key" });
-  const out = execFileSync(path.join(ROOT, "bin/app-env"), ["itin"], { encoding: "utf8" });
+  const out = execFileSync(path.join(ROOT, "bin/app-env"), ["watch"], { encoding: "utf8" });
   assert.match(out, /^NEXT_PUBLIC_SUPABASE_URL=https:\/\/abcdefghijklmnop\.supabase\.co$/m);
   assert.match(out, /^ALLOWED_EMAILS=owner@example\.com$/m);
   assert.equal(execFileSync(path.join(ROOT, "bin/app-env"), ["--list"], { encoding: "utf8" }), APPS.join("\n") + "\n");
