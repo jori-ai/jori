@@ -469,8 +469,10 @@ async function tripPlanIssues(segments, flights) {
   const today = new Date().toISOString().slice(0, 10);
   const out = [];
   for (const d of data.days) {
-    // Only nights the plan puts in a hotel: a travel day (a flight out, the way home) has none.
-    if (d.date < today || !d.city || !d.tz || !d.night?.name) continue;
+    // Only nights the plan puts in a hotel, which it numbers ("Night 1 of 3"). A travel day has
+    // none or an unnumbered one ("On the plane"), and an overnight flight leaves the timeline
+    // pointing at the next stay already, so checking it would flag a mismatch that isn't one.
+    if (d.date < today || !d.city || !d.tz || !d.night?.name || !d.night?.tag) continue;
     let at;
     try { at = localInstantMs(d.date, "23:00", d.tz); } catch { continue; }
     const r = P.resolvePresenceAt(at, segments, flights);
