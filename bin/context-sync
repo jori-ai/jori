@@ -51,29 +51,35 @@ async function run(command, args = []) {
 async function syncNotes() {
   process.stderr.write("Syncing notes... ");
 
+  // One `notes dump` call for every note. Never `notes read` per note: that
+  // was one osascript process (a new window-server client) per note every
+  // 30 min, and the window server leaked Mach ports per client until macOS
+  // killed it and the GUI session ended (2026-12-11).
   // kernel-closure-ok: an optional installation CLI; run() never throws (absent → nothing indexed)
-  const raw = await run(path.join(BIN, "notes"), ["list"]);
-  if (!raw) {
+  const raw = await run(path.join(BIN, "notes"), ["dump", "300"]);
+  let notes = null;
+  try {
+    notes = raw ? JSON.parse(raw) : null;
+  } catch {
+    notes = null;
+  }
+  if (!Array.isArray(notes)) {
+    // Keep the index as it is (no removeStale) rather than empty it.
     console.error("no notes found or error.");
     return;
   }
 
-  const lines = raw.split("\n").filter(Boolean);
   const allIds = [];
   let upserted = 0;
 
-  for (const line of lines) {
-    // Format: "Folder | Title" or just "Title" (when listing a specific folder)
-    const pipeIdx = line.indexOf(" | ");
-    const folder = pipeIdx >= 0 ? line.slice(0, pipeIdx).trim() : "";
-    const title = pipeIdx >= 0 ? line.slice(pipeIdx + 3).trim() : line.trim();
+  for (const n of notes) {
+    const folder = String(n.folder || "").trim();
+    const title = String(n.title || "").trim();
     if (!title) continue;
 
     allIds.push(title);
 
-    // Read note body
-    // kernel-closure-ok: an optional installation CLI; run() never throws (absent → nothing indexed)
-    const body = await run(path.join(BIN, "notes"), ["read", title]);
+    const body = String(n.text || "").trim();
     const summary = body ? `${title}\n${body.slice(0, 200)}` : title;
 
     cm.upsert({
