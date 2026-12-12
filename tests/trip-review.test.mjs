@@ -1,0 +1,56 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { plansFrom, reviewEmail, rowFromBooking, zonedToIso, reviewAfterPush } from "../lib/trip-review.mjs";
+
+const now = Date.parse("2030-04-01T00:00:00Z");
+const leg = (id, number, from, to, dep, arr) => ({ id, kind: "flight", title: number, provider: "Skyline", confirmation: "ABC123", status: "confirmed",
+  starts_local: dep, start_tz: "America/New_York", ends_local: arr, end_tz: "America/New_York",
+  start_place: { code: from }, end_place: { code: to }, travellers: [], details: { number, seats: { ann: "1A" } },
+  source: { via: "email", message_id: "m1", subject: "Your booking ABC123" } });
+const out = leg("f1", "XY 1", "AAA", "BBB", "2030-05-01 09:00", "2030-05-01 12:00");
+const back = leg("f2", "XY 2", "BBB", "AAA", "2030-05-05 18:00", "2030-05-05 21:00");
+const trip = { id: "t1", name: "Seaside", starts: "2030-05-01", ends: "2030-05-05", travellers: [{ id: "ann", name: "Ann" }] };
+
+test("local times become instants in their zone", () => {
+  assert.equal(zonedToIso("2030-05-01 09:00", "America/New_York"), "2030-05-01T13:00:00.000Z");
+  assert.equal(rowFromBooking(out, { id: "f1", trip_id: "t1" }).starts_at, "2030-05-01T13:00:00.000Z");
+});
+
+test("bookings group by the email they came from; a booking the app already had is not news", () => {
+  const plans = plansFrom([out, back, { ...back, id: "f3", source: { message_id: "m2" } }], [
+    { ok: true, id: "f1", trip_id: "t1", action: "created" }, { ok: true, id: "f2", trip_id: "t1", action: "created" },
+    { ok: true, id: "f3", trip_id: "t1", action: "unchanged" }]);
+  assert.equal(plans.length, 1);
+  assert.equal(plans[0].bookings.length, 2);
+});
+
+test("the email names the trip, a new trip, and the issues most serious first", () => {
+  const [plan] = plansFrom([out, back], [{ ok: true, id: "f1", trip_id: "t1", action: "created" }, { ok: true, id: "f2", trip_id: "t1", action: "created" }]);
+  const rows = [rowFromBooking(out, { id: "f1", trip_id: "t1" }), rowFromBooking(back, { id: "f2", trip_id: "t1" })];
+  const mail = reviewEmail(plan, { trips: { t1: trip }, rowsByTrip: { t1: rows }, created: new Set(["t1"]), now });
+  assert.match(mail.subject, /^Booking: Skyline ABC123 → Seaside \(1 issue\)$/);
+  assert.match(mail.text, /Only you can see it/);
+  assert.match(mail.text, /1\. Problem: Nowhere to stay/);
+  assert.match(mail.text, /XY 1 AAA → BBB, Wed 1 May 09:00 \(added\)/);
+});
+
+test("a clean trip says no issues", () => {
+  const stay = { id: "h1", kind: "hotel", title: "Inn", status: "confirmed", starts_at: "2030-05-01T15:00:00-04:00", ends_at: "2030-05-05T11:00:00-04:00",
+    start_tz: "America/New_York", start_place: { city: "BBB" } };
+  const [plan] = plansFrom([out], [{ ok: true, id: "f1", trip_id: "t1", action: "updated" }]);
+  const rows = [rowFromBooking(out, { id: "f1", trip_id: "t1" }), rowFromBooking(back, { id: "f2", trip_id: "t1" }), stay];
+  const mail = reviewEmail(plan, { trips: { t1: trip }, rowsByTrip: { t1: rows }, now });
+  assert.match(mail.text, /No issues\./);
+  assert.match(mail.subject, /\(no issues\)$/);
+});
+
+test("a dry run lays the planned bookings over the app and prints, never sends", async () => {
+  let sent = 0;
+  const logs = [];
+  const mails = await reviewAfterPush({ plan: { send: [out] }, results: [{ ok: true, id: "f1", trip_id: "t1", action: "created" }], trips: [trip], existing: [] },
+    { dryRun: true, now, log: (m) => logs.push(m), sendEmail: () => { sent++; return true; },
+      fetchImpl: async (url) => ({ ok: true, json: async () => (String(url).includes("tc_trips") ? [trip] : []) }) });
+  assert.equal(sent, 0);
+  assert.equal(mails.length, 1);
+  assert.ok(logs[0].startsWith("review (not sent)"));
+});
