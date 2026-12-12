@@ -21,7 +21,7 @@ import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
 const ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..");
-const { settleDay, mineAskAnswers, _internal } = require(path.join(ROOT, "lib/daily-summary-day.js"));
+const { settleDay, mineAskAnswers, settleDrivesByTaps, _internal } = require(path.join(ROOT, "lib/daily-summary-day.js"));
 const { _internal: render } = require(path.join(ROOT, "lib/daily-summary-render.js"));
 
 const iso = (hhmm) => `2026-07-26T${hhmm}:00+02:00`;
@@ -372,4 +372,96 @@ test("a movement answer about a window inside a walk block keeps the walk's titl
   const walk = out.stops.find(s => s.id === "s-5-walk");
   assert.notEqual(walk.user_non_stop, true);
   assert.equal(walk.provenance.title, "Walk in גן הכובשים");
+});
+
+// -----------------------------------------------------------------------------------------------------
+// A leg the pace alone called a drive is an unsure ride when the day's charges show a transit fare and
+// nothing that belongs to a car. A ride home with fixes the whole way at 29 km/h was drawn "Drive"
+// (day-path calls 22 km/h and up "driving", and the motion sensor says automotive on a train too) while
+// the day's only charge was a transit fare. The neutral word loses a detail; "drove" was a false
+// statement. JORI_TAP_MODES=0 turns it off.
+// -----------------------------------------------------------------------------------------------------
+const tapT = (hm) => Date.parse(`2026-12-11T${hm}:00-05:00`);
+const tapLeg = (id, from, to, over = {}) => ({ type: "leg", id, mode: "driving", mode_uncertain: false, median_kmh: 29.3, start_ms: tapT(from), end_ms: tapT(to),
+  mins: (tapT(to) - tapT(from)) / 60000, routed_m: 5500, straight_m: 5100, ...over });
+const tapJourney = (over = {}) => ({ id: "j-1", kind: "drive", mode: "drive", title: "Drive", source: "trace", mode_basis: "spine", pace_kmh: 20,
+  start_ms: tapT("14:36"), end_ms: tapT("15:28"), ...over });
+const tapDay = (legs, journeys = [tapJourney()]) => ({ path: { spine: legs }, routes: [], journeys });
+const SUBWAY_TAP = { merchant: "MTA", mode: "subway", amount: 3, pending: true };
+
+test("a driving leg on a day with a transit fare and no car charge becomes an unsure ride, and its journey a ride", () => {
+  const d = tapDay([tapLeg("l3", "14:37", "14:46"), tapLeg("l4", "14:59", "15:28", { mode: "riding", mode_uncertain: true, median_kmh: 14 })]);
+  d.routes = [{ legs: [{ spine_leg: "l3", mode: "drove" }, { spine_leg: "l9", mode: "drove" }] }];
+  const out = settleDrivesByTaps(d, [SUBWAY_TAP]);
+  assert.deepEqual(out, { legs: ["l3"], journeys: ["j-1"] });
+  const l3 = d.path.spine[0];
+  assert.deepEqual([l3.mode, l3.mode_uncertain, l3.mode_was, l3.mode_by_taps], ["riding", true, "driving", true]);
+  assert.deepEqual([d.journeys[0].kind, d.journeys[0].title, d.journeys[0].mode_basis], ["ride", "Ride", "uncertain"]);
+  assert.equal(d.routes[0].legs[0].mode, "rode");
+  assert.equal(d.routes[0].legs[1].mode, "drove", "a route leg under no changed spine leg is left alone");
+});
+
+test("a ride-hailing fare, parking, fuel or a toll on the day leaves the drive a drive", () => {
+  for (const car of ["rideshare", "parking", "fuel", "toll", "transport"]) {
+    const d = tapDay([tapLeg("l3", "14:37", "14:46")]);
+    assert.deepEqual(settleDrivesByTaps(d, [SUBWAY_TAP, { merchant: "X", mode: car }]), { legs: [], journeys: [] }, car);
+    assert.equal(d.path.spine[0].mode, "driving");
+    assert.equal(d.journeys[0].title, "Drive");
+  }
+});
+
+test("a day with no transit fare, or no charges at all, is left as the pace read it", () => {
+  assert.equal(_internal.dayHasTransitAndNoCar([]), false);
+  assert.equal(_internal.dayHasTransitAndNoCar(undefined), false);
+  assert.equal(_internal.dayHasTransitAndNoCar([{ mode: "micromobility" }]), false);
+  const d = tapDay([tapLeg("l3", "14:37", "14:46")]);
+  assert.deepEqual(settleDrivesByTaps(d, []), { legs: [], journeys: [] });
+  assert.equal(d.path.spine[0].mode, "driving");
+});
+
+test("a leg faster than any ground train is a road and stays a drive", () => {
+  const d = tapDay([tapLeg("l3", "14:37", "14:46", { median_kmh: 95, routed_m: 14000 })]);
+  assert.deepEqual(settleDrivesByTaps(d, [SUBWAY_TAP]), { legs: [], journeys: [] });
+  assert.equal(d.path.spine[0].mode, "driving");
+});
+
+test("a journey that still holds a certain drive stays a drive", () => {
+  const d = tapDay([tapLeg("l3", "14:37", "14:46"), tapLeg("l5", "15:00", "15:20", { median_kmh: 90, routed_m: 30000 })]);
+  const out = settleDrivesByTaps(d, [SUBWAY_TAP]);
+  assert.deepEqual(out.legs, ["l3"]);
+  assert.deepEqual(out.journeys, []);
+  assert.equal(d.journeys[0].title, "Drive");
+});
+
+test("a journey drawn as a drive by pace alone follows the same rule, and a booked one is never touched", () => {
+  const byPace = tapDay([], [tapJourney({ mode_basis: "pace", pace_kmh: 31 })]);
+  assert.deepEqual(settleDrivesByTaps(byPace, [SUBWAY_TAP]).journeys, ["j-1"]);
+  const fast = tapDay([], [tapJourney({ mode_basis: "pace", pace_kmh: 120 })]);
+  assert.deepEqual(settleDrivesByTaps(fast, [SUBWAY_TAP]).journeys, []);
+  const booked = tapDay([], [tapJourney({ source: "booking", kind: "train", title: "Train", mode_basis: undefined })]);
+  assert.deepEqual(settleDrivesByTaps(booked, [SUBWAY_TAP]).journeys, []);
+});
+
+test("running it again changes nothing, and JORI_TAP_MODES=0 turns it off", () => {
+  const d = tapDay([tapLeg("l3", "14:37", "14:46")]);
+  settleDrivesByTaps(d, [SUBWAY_TAP]);
+  assert.deepEqual(settleDrivesByTaps(d, [SUBWAY_TAP]), { legs: [], journeys: [] });
+  process.env.JORI_TAP_MODES = "0";
+  try {
+    const off = tapDay([tapLeg("l3", "14:37", "14:46")]);
+    assert.deepEqual(settleDrivesByTaps(off, [SUBWAY_TAP]), { legs: [], journeys: [] });
+    assert.equal(off.path.spine[0].mode, "driving");
+  } finally { delete process.env.JORI_TAP_MODES; }
+});
+
+test("the travel line says Drove only for a certain drive, so the changed leg reads without it", () => {
+  const stopA = { id: "s-1", start_ts_ms: tapT("14:00"), end_ts_ms: tapT("14:36"), tz: "America/New_York" };
+  const stopB = { id: "s-2", start_ts_ms: tapT("14:46"), end_ts_ms: tapT("15:00"), tz: "America/New_York" };
+  const mk = () => tapDay([tapLeg("l3", "14:37", "14:46")], []);
+  const before = mk();
+  const after = mk();
+  settleDrivesByTaps(after, [SUBWAY_TAP]);
+  const line = (d) => render.travelHtml({ from: "s-1", to: "s-2", duration_min: 10, distance_km: 5.5 }, stopA, stopB, { ...d, stops: [stopA, stopB], date: "2026-12-11", tz: "America/New_York", tzs: ["America/New_York"] });
+  assert.match(line(before), /Drove/);
+  assert.ok(!/Drove/.test(line(after)), line(after));
 });

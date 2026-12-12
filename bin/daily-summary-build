@@ -46,7 +46,7 @@ const { spawnSync } = require("child_process");
 const { buildManifest, buildSkeleton, assemble, photosNotShown, attachNearMissEvents, skeletonBlocks, _internal: { isMainStop } } = require("../lib/daily-summary-render.js");
 const { selectStandouts, chargesOfDay } = require("../lib/daily-summary-transactions.js");
 const { linkStandoutsToStops, placesBesidePhotos } = require("../lib/standout-stop-link.js");
-const { settleDay } = require("../lib/daily-summary-day.js");
+const { settleDay, settleDrivesByTaps } = require("../lib/daily-summary-day.js");
 const { fetchCompletedTasks, localizeTasksToStops } = require("../lib/daily-summary-tasks.js");
 const { dayCommits, routineTags } = require("../lib/daily-summary-commits.js");
 const { request } = require("../lib/supabase-rest.js");
@@ -400,6 +400,15 @@ async function cmdPrep(date, resolvedOverride, confirmedPath, freshHarvest = fal
     catch (e) { process.stderr.write(`[daily-summary-build] bad --confirmed JSON: ${e.message}\n`); }
   }
   const { _messages: chatRows, ...txnData } = await settle(date, resolved, confirmed);
+
+  // A leg the pace alone called a drive, on a day whose charges show a transit fare and no car charge,
+  // is a ride of an unsure kind (lib/daily-summary-day.js): a train above street level reads as a car.
+  {
+    const tapModes = settleDrivesByTaps(resolved, txnData.mobility);
+    if (tapModes.legs.length || tapModes.journeys.length) {
+      process.stderr.write(`[daily-summary-build] drive legs read as unsure rides (transit fare, no car charge): legs ${tapModes.legs.join(",") || "-"}; journeys ${tapModes.journeys.join(",") || "-"}\n`);
+    }
+  }
 
   // settleDay settles stop identities in place but resolve-day's original
   // unknown_stops[] (computed before any chat/txn confirmation) never gets
