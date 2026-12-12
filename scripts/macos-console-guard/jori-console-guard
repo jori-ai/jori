@@ -1,0 +1,76 @@
+#!/bin/bash
+# jori-console-guard — reboot an always-on Mac whose GUI login session ended.
+#
+# Jori's process manager and scheduled agents are LaunchAgents in the
+# auto-login desktop session. When that session ends without a reboot (the
+# window server crashed, or someone logged out), macOS sits at the login
+# window and auto-login does NOT fire again: it only runs at boot. Everything
+# stays down until someone logs in by hand. This guard, a root LaunchDaemon run
+# every minute, reboots once the console has had no user for GRACE minutes, so
+# auto-login brings the session back.
+#
+# Safe by default:
+#   - acts only when auto-login is configured (else a reboot lands on the same
+#     login window);
+#   - waits BOOT_SETTLE seconds after boot for auto-login to finish;
+#   - at most one reboot per MIN_GAP hours, so a broken auto-login cannot loop.
+#
+# Install: sudo scripts/macos-console-guard/install.sh   (docs/installer.md)
+# Log:     /var/log/jori-console-guard.log
+# Test:    JORI_CONSOLE_GUARD_DRY_RUN=1 JORI_CONSOLE_GUARD_STATE=/tmp/cg \
+#          JORI_CONSOLE_GUARD_LOG=/dev/stdout JORI_CONSOLE_GUARD_CONSOLE_USER=root \
+#          JORI_CONSOLE_GUARD_AUTOLOGIN=someone JORI_CONSOLE_GUARD_NOW=<epoch> <this>
+
+set -u
+STATE="${JORI_CONSOLE_GUARD_STATE:-/var/db/jori-console-guard}"
+LOG="${JORI_CONSOLE_GUARD_LOG:-/var/log/jori-console-guard.log}"
+GRACE_MIN="${JORI_CONSOLE_GUARD_GRACE_MIN:-5}"
+MIN_GAP_H="${JORI_CONSOLE_GUARD_MIN_GAP_H:-6}"
+BOOT_SETTLE="${JORI_CONSOLE_GUARD_BOOT_SETTLE:-600}"
+DRY_RUN="${JORI_CONSOLE_GUARD_DRY_RUN:-0}"
+
+log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"; }
+mkdir -p "$STATE" || exit 0
+
+autologin="${JORI_CONSOLE_GUARD_AUTOLOGIN-$(defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null)}"
+if [ -z "$autologin" ]; then
+  rm -f "$STATE/since"
+  exit 0
+fi
+
+console="${JORI_CONSOLE_GUARD_CONSOLE_USER-$(stat -f %Su /dev/console 2>/dev/null)}"
+case "$console" in
+  ""|root|_mbsetupuser|loginwindow) ;;          # nobody logged in
+  *) rm -f "$STATE/since"; exit 0 ;;            # a session is up
+esac
+
+now="${JORI_CONSOLE_GUARD_NOW:-$(date +%s)}"
+boot="${JORI_CONSOLE_GUARD_BOOT:-$(sysctl -n kern.boottime | sed -E 's/.*sec = ([0-9]+).*/\1/')}"
+[ $((now - boot)) -ge "$BOOT_SETTLE" ] || exit 0
+
+if [ ! -f "$STATE/since" ]; then
+  echo "$now" > "$STATE/since"
+  log "no user at the console (console=${console:-none}); rebooting in ${GRACE_MIN}m unless a session starts"
+  exit 0
+fi
+since="$(cat "$STATE/since" 2>/dev/null || echo "$now")"
+[ $((now - since)) -ge $((GRACE_MIN * 60)) ] || exit 0
+
+last="$(cat "$STATE/last-reboot" 2>/dev/null || echo 0)"
+if [ $((now - last)) -lt $((MIN_GAP_H * 3600)) ]; then
+  noted="$(cat "$STATE/held" 2>/dev/null || echo 0)"
+  if [ $((now - noted)) -ge 3600 ]; then
+    echo "$now" > "$STATE/held"
+    log "no user at the console for $(((now - since) / 60))m, but this guard rebooted $(((now - last) / 60))m ago; holding (auto-login may be broken)"
+  fi
+  exit 0
+fi
+
+echo "$now" > "$STATE/last-reboot"
+rm -f "$STATE/since" "$STATE/held"
+log "no user at the console for $(((now - since) / 60))m; rebooting so auto-login ($autologin) restores the session"
+if [ "$DRY_RUN" = 1 ]; then
+  log "DRY RUN: would run /sbin/shutdown -r now"
+  exit 0
+fi
+/sbin/shutdown -r now "jori-console-guard: GUI login session lost"

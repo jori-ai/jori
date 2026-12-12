@@ -91,6 +91,7 @@ Scheduled work is registered in `system/tasks.json` (plus your own `agent/local/
 ### 3. Host settings for an always-on Mac
 
 - **Auto-login** (System Settings → Users & Groups): the LaunchAgent needs a GUI session.
+- **Console guard** (recommended): `sudo scripts/macos-console-guard/install.sh`. Auto-login only runs at boot, so if the GUI session ends without a reboot (a window-server crash, a logout) the host sits at the login window with every LaunchAgent down until someone logs in. The guard, a root LaunchDaemon, reboots after 5 minutes with nobody at the console (at most once per 6 hours, and only when auto-login is on). `--status` shows its state, `--uninstall` removes it.
 - **No sleep**: `sudo pmset -a sleep 0 disksleep 0 displaysleep 180`.
 - **FileVault** off if the host must come back unattended after a power cut (FileVault asks for a password at boot).
 - **A stable hostname**: `sudo scutil --set HostName myhost`; register it in `system/hosts.json` (template: `examples/hosts.example.json`) so `jori whereami` knows the production host.
