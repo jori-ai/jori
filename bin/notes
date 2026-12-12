@@ -345,6 +345,51 @@ case "$CMD" in
     fi
     ;;
 
+  dump)
+    # notes dump [max_chars]
+    # Every note (outside Recently Deleted) as one JSON array of
+    # {folder, title, text}, text = the first max_chars (default 300) of the
+    # plaintext. ONE osascript process and one Apple Event per folder per
+    # property. Bulk readers (context-sync) must use this, never `read` in a
+    # loop: a process per note made ~300 osascript launches every 30 min, each
+    # a new window-server client, and the window server leaked Mach ports per
+    # client until macOS killed it (port space full) and the GUI session ended.
+    MAX="${1:-300}"
+    case "$MAX" in ''|*[!0-9]*) echo "Usage: notes dump [max_chars]" >&2; exit 1 ;; esac
+    osascript -l JavaScript - "$MAX" <<'JXA'
+function run(argv) {
+  const max = parseInt(argv[0], 10);
+  const Notes = Application("Notes");
+  const out = [];
+  for (const f of Notes.folders()) {
+    let fname;
+    try { fname = f.name(); } catch (e) { continue; }
+    if (fname === "Recently Deleted") continue;
+    let names, texts;
+    try {
+      names = f.notes.name();
+      texts = f.notes.plaintext();
+    } catch (e) {
+      // A note the bulk read cannot open (e.g. locked): read this folder note
+      // by note, still inside this one process.
+      names = []; texts = [];
+      for (const n of f.notes()) {
+        let nm;
+        try { nm = n.name(); } catch (e2) { continue; }
+        let t = "";
+        try { t = n.plaintext(); } catch (e3) { t = ""; }
+        names.push(nm); texts.push(t);
+      }
+    }
+    for (let i = 0; i < names.length; i++) {
+      out.push({ folder: fname, title: names[i], text: String(texts[i] || "").slice(0, max) });
+    }
+  }
+  return JSON.stringify(out);
+}
+JXA
+    ;;
+
   help|--help|-h)
     cat <<'HELP'
 notes - CLI for Apple Notes (with table & rich text support)
@@ -362,6 +407,7 @@ Commands:
   mkdir <folder_name>             Create a folder
   move <title> <dest_folder>      Move note to folder
   count [folder]                  Count notes
+  dump [max_chars]                Every note as JSON {folder,title,text} in one call (for bulk readers)
 
 Markdown body supports: **bold**, *italic*, [links](url), headings (#),
 bullet lists (-), checklists (- [x]), and tables:
