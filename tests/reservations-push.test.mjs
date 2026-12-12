@@ -117,3 +117,20 @@ test("a car picked up the day after a trip ends is not that trip's, and is not s
   assert.equal(skipped[0].reason, "no trip holds its dates");
   assert.equal(planPush([{ ...car, depart: "2030-05-03T10:00:00+01:00" }], { trips, zones, cfg, now }).send[0].trip_id, "t1");
 });
+
+test("changedTrips: started trips and trips with created/updated/cancelled bookings, once each", async () => {
+  const { changedTrips } = await import("../lib/reservations-push.mjs");
+  const out = {
+    trips_created: [{ id: "t-new" }, { id: "x", error: "nope" }],
+    results: [
+      { ok: true, action: "created", trip_id: "t-new" },
+      { ok: true, action: "updated", trip_id: "t-two" },
+      { ok: true, action: "unchanged", trip_id: "t-three" },
+      { ok: false, action: "created", trip_id: "t-four" },
+      { ok: true, action: "cancelled", trip_id: "t-two" },
+      { ok: true, action: "created" },
+    ],
+  };
+  assert.deepEqual(changedTrips(out), ["t-new", "t-two"]);
+  assert.deepEqual(changedTrips({}), []);
+});

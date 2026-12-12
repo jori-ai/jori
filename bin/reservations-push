@@ -11,6 +11,10 @@
 // emails instead. Off unless the config has "review": true (a dry run always
 // prints). --sources limits the review to bookings from those email ids.
 //
+// After a live push that started a trip or created, changed or cancelled a booking,
+// the config's `photos_cmd` (if set) runs once per such trip as `<cmd> --trip <id>`,
+// so the trip's days get their photos. Fail-soft; --no-photos skips it.
+//
 // RESERVATIONS_PUSH_DRY_RUN=1 forces --dry-run (the ingest reports what it
 // would do and writes nothing). Off unless agent/local/config/reservations-push.json
 // has "enabled": true. Exit 0 also when the push failed: the caller is fail-soft;
@@ -19,7 +23,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
-import { pushReservations, summarize } from "../lib/reservations-push.mjs";
+import { spawnSync } from "node:child_process";
+import { pushReservations, summarize, changedTrips, DEFAULTS } from "../lib/reservations-push.mjs";
 import { reviewAfterPush } from "../lib/trip-review.mjs";
 
 const require = createRequire(import.meta.url);
@@ -49,5 +54,18 @@ else {
     const src = opt("--sources");
     const mails = await reviewAfterPush(out, { dryRun: DRY, sources: src ? new Set(src.split(",")) : null, log });
     if (flag("--json")) console.log(JSON.stringify({ reviews: mails }, null, 1));
+  }
+  if (!DRY && !flag("--no-photos")) fillPhotos(changedTrips(out));
+}
+
+function fillPhotos(trips) {
+  const { localConfig } = require("../lib/instance.cjs");
+  const cmd = localConfig("reservations-push", DEFAULTS).photos_cmd;
+  if (!cmd || !trips.length) return;
+  for (const id of trips) {
+    const r = spawnSync(cmd, ["--trip", id], { encoding: "utf8", timeout: 300000 });
+    const lines = `${r.stdout || ""}${r.stderr || ""}`.split("\n").filter((l) => l && !/^(===|from |exit )/.test(l)); // lang-regex-ok: our own wrapper's log lines
+    if (r.error || r.status) log(`photos for ${id} failed: ${r.error?.message || `exit ${r.status}`} ${lines.slice(-2).join(" | ")}`.trim());
+    else log(`photos for ${id}: ${lines.length ? lines.join("; ") : "nothing new"}`);
   }
 }
