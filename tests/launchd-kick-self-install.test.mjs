@@ -27,7 +27,7 @@ function read(f) { try { return fs.readFileSync(f, "utf8"); } catch { return "";
 
 test.after(() => fs.rmSync(TMP, { recursive: true, force: true }));
 
-function sandbox({ loaded = false, repoPlist = REPO_PLIST, installed = null, bootstrapFails = false } = {}) {
+function sandbox({ loaded = false, repoPlist = REPO_PLIST, installed = null, bootstrapFails = false, noGui = false } = {}) {
   const home = fs.mkdtempSync(path.join(TMP, "home-"));
   const calls = path.join(home, "calls.log"), mark = path.join(home, "loaded");
   const tools = path.join(home, "Dev/jori");
@@ -42,6 +42,12 @@ function sandbox({ loaded = false, repoPlist = REPO_PLIST, installed = null, boo
 echo "launchctl $*" >> "${calls}"
 case "$1" in
   print|kickstart)
+    # The user's GUI domain itself (no label): present unless the session is gone.
+    if [ "$1" = print ] && [ "$2" = "gui/${UID}" ]; then
+      [ -n "\${STUB_NO_GUI:-}" ] && { echo "Could not find service \"gui/${UID}\" in domain for system" >&2; exit 113; }
+      exit 0
+    fi
+    if [ -n "\${STUB_NO_GUI:-}" ]; then echo "Could not kickstart service \"\${2##*/}\": 125: Domain does not support specified action" >&2; exit 125; fi
     [ -e "${mark}" ] && exit 0
     echo "Could not find service \\"\${2##*/}\\" in domain for user gui: ${UID}" >&2; exit 113 ;;
   bootstrap)
@@ -55,6 +61,7 @@ esac
   // test reads the same in any installation.
   const env = { ...process.env, HOME: home, PATH: `${stub}:${process.env.PATH}`, JORI_HOST_LABEL: "the server" };
   if (bootstrapFails) env.STUB_BOOTSTRAP_FAIL = "1";
+  if (noGui) env.STUB_NO_GUI = "1";
   return {
     dst,
     // The repo plist is a template: what lands in ~/Library/LaunchAgents is it rendered for this HOME.
@@ -151,4 +158,25 @@ test("already loaded: one kickstart and nothing else", () => {
   assert.equal(sb.kick().status, 0);
   assert.equal(sb.calls(), `launchctl kickstart gui/${UID}/${LABEL}\n`);
   assert.match(sb.log(), /\[hum-explore\] kicked launchd agent ai\.claude\.hum-explore\n$/);
+});
+
+test("no GUI login session: nothing to kick or install, and no 'Install it with' page that points at the wrong fix", () => {
+  // The console session ended (macOS closes it when its window server exits): gui/<uid> is gone,
+  // every agent with it, so kickstart can only answer error 125. The watchdog's process-manager
+  // page names the cause and the one action; a per-job "is not loaded ... Install it with" page
+  // would send the reader to install an agent that is already installed.
+  for (const sb of [sandbox({ noGui: true }), sandbox({ noGui: true, installed: "<!-- the operator's copy -->\n" })]) {
+    const r = sb.kick();
+    assert.equal(r.status, 1, r.stderr);
+    assert.deepEqual(sb.pages(), []);
+    assert.doesNotMatch(sb.calls(), /^(launchctl bootstrap|plutil) /m, "never tries to install into a domain that does not exist");
+    assert.match(sb.log(), /ERROR: launchctl kickstart ai\.claude\.hum-explore failed: .*125: Domain does not support specified action\n/);
+    assert.match(sb.log(), new RegExp(`\\[hum-explore\\] no GUI login session \\(launchd domain gui/${UID} does not exist\\): ai\\.claude\\.hum-explore cannot be kicked or installed until someone logs in at the console; not paging, the watchdog's process-manager page covers it\\n$`));
+  }
+});
+
+test("the GUI session is there and the agent is missing: the page still goes out (the no-session branch does not swallow it)", () => {
+  const sb = sandbox({ repoPlist: null });
+  assert.equal(sb.kick().status, 1);
+  assert.deepEqual(sb.pages(), [PAGE]);
 });

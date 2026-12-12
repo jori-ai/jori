@@ -115,6 +115,18 @@ launchd_kick() {
     return 0
   fi
   echo "$(date '+%Y-%m-%d %H:%M:%S') [$job] ERROR: launchctl kickstart $label failed: $out" >> "$logfile"
+  # No GUI login session at all (the console user logged out, or macOS closed the
+  # session): the domain gui/<uid> does not exist, so every agent is gone, not just
+  # this one. Nothing can be kicked or installed until someone logs in, and the
+  # "is not loaded ... Install it with" page below would send the reader to the wrong
+  # fix. The watchdog's process-manager page (watchdog.sh) owns this outage: log, no page.
+  # Test: tests/launchd-kick-self-install.test.mjs ("no GUI login session").
+  # Both signs together (error 125 on the kick, and the domain itself unreadable), so a
+  # transient failure of the `print` alone never swallows a real "not installed" page.
+  if [[ "$out" == *"125:"* ]] && ! launchctl print "gui/$(id -u)" >/dev/null 2>&1; then
+    echo "$(date '+%Y-%m-%d %H:%M:%S') [$job] no GUI login session (launchd domain gui/$(id -u) does not exist): $label cannot be kicked or installed until someone logs in at the console; not paging, the watchdog's process-manager page covers it" >> "$logfile"
+    return 1
+  fi
   # Added in the repo but never installed: install it, kick once more.
   if launchd_ensure_installed "$label" "$job"; then
     if out=$(launchctl kickstart "gui/$(id -u)/$label" 2>&1); then

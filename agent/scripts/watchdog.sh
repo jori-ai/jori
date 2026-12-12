@@ -636,7 +636,17 @@ if ! pgrep -f "process-manager.mjs" > /dev/null 2>&1; then
   launchctl kickstart -k "gui/$UID/ai.claude.session" >> "$LOG" 2>&1 || true
   # Alert only if the LaunchAgent kickstart didn't bring it back by next tick.
   if [ "$ATTEMPT" -ge 2 ] && incident_should_alert "process-manager-down"; then
-    notify "🔴 Process manager is down and didn't restart after launchctl kickstart. Manual intervention needed on ${JORI_HOST_LABEL:-the host}."
+    # Regression guard (process-manager-down page): when the user's GUI login session
+    # has ended (macOS closes it when its window server exits), `gui/<uid>` does not
+    # exist, every LaunchAgent is gone with it and `kickstart` can only fail with error
+    # 125. The only remedy is a login at the console, so the page says exactly that
+    # instead of a generic "manual intervention".
+    # macOS only: a host without launchd (Linux) has no GUI session to be missing.
+    if [ "$(uname -s)" = "Darwin" ] && ! launchctl print "gui/$UID" > /dev/null 2>&1; then
+      notify "🔴 Process manager is down because nobody is logged in at ${JORI_HOST_LABEL:-the host}'s screen: its login session ended, so launchd has nowhere to start anything. Log in at the console (or over Screen Sharing) and everything comes back by itself."
+    else
+      notify "🔴 Process manager is down and didn't restart after launchctl kickstart. Manual intervention needed on ${JORI_HOST_LABEL:-the host}."
+    fi
   fi
   exit 0
 else
