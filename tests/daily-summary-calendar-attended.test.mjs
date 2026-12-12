@@ -455,6 +455,89 @@ test("JORI_RECORD_PARTLY_NOTE=0 restores the plain wording", () => {
   } finally { delete process.env.JORI_RECORD_PARTLY_NOTE; }
 });
 
+// A call moved from its planned morning slot to the afternoon has a record with its own start and no end.
+// "Events not matched" paired the record's start with the calendar's end ("3:32pm to 10:30am", an end
+// before the start). The record's start now stands alone; the plan's end belongs to the plan's start.
+// JORI_RECORD_END_PLAN=0 restores the pairing.
+const movedCall = (over = {}) => partlyRecord({ summary: "Weekly call", happened: { value: "yes" }, where: { mode: "virtual", platform: "zoom", stop_id: null },
+  start: iso("15:32"), end: null, ...over });
+
+test("a record with a start and no end is listed from its start, never to the plan's earlier end", () => {
+  const d = partlyDay(movedCall(), false);
+  const [ev] = eventsNotMatched(d);
+  assert.equal(ev.start, iso("15:32"));
+  assert.ok(!ev.end, `end ${ev.end}`);
+  const page = flatText(render.assemble(render.buildSkeleton(d, {}), { prose: {} }));
+  assert.match(page, /3:32pm Weekly call/);
+  assert.ok(!/3:32pm\s*[–-]\s*10:30am/.test(page), page);
+  assert.ok(!/3:32pm-10:30am/.test(render.buildMarkdown(d, { prose: {} })));
+});
+
+test("a record with its own start and end keeps both, and a plan end after the start is not lost", () => {
+  const [both] = eventsNotMatched(partlyDay(movedCall({ end: iso("16:05") }), false));
+  assert.equal(both.end, iso("16:05"));
+});
+
+test("JORI_RECORD_END_PLAN=0 restores the calendar's end beside the record's start", () => {
+  process.env.JORI_RECORD_END_PLAN = "0";
+  try { assert.equal(eventsNotMatched(partlyDay(movedCall(), false))[0].end, iso("10:30")); }
+  finally { delete process.env.JORI_RECORD_END_PLAN; }
+});
+
+// An outing the record spreads over several stops (a mall, a lunch, the mall again) with no stop of its
+// own is held by none of them. It was drawn in the stop with the biggest slice, covered that stop whole
+// and replaced its header, at that stop's hour. It is now listed under "Events not matched" at its own
+// window and every stop keeps its header. JORI_RECORD_SPREAD=0 restores the placement.
+const outingRecord = (over = {}) => ({ summary: "Day out", calendar: { start: iso("11:00"), end: iso("15:00"), location: null },
+  happened: { value: "yes" }, where: { mode: "in_person", place: "Old Town", stop_id: null, platform: null, elsewhere: false },
+  start: iso("12:30"), end: iso("15:00"), participants: { names: ["Pat"] }, what: { text: "You and Pat spent the afternoon out." }, reason: null, ...over });
+const outingDay = (rec) => ({ date: "2026-11-25", tz: TZ, tzs: [TZ],
+  stops: [stop("s-1", "12:30", "13:20", "Hall One"), stop("s-2", "13:28", "14:22", "Lunch Place"), stop("s-3", "14:25", "14:36", "Hall One"),
+    stop("s-4", "14:50", "15:00", "Station")],
+  travel_legs: [], unmatched_calendar_events: [], calendar_busy: [], meeting_records: { status: "ok", records: [rec] } });
+const headsOf = (html) => [...html.matchAll(/<h[34][^>]*>([\s\S]*?)<\/h[34]>/g)].map(m => m[1].replace(/<[^>]*>/g, "").trim());
+
+test("a record spread over several stops with no stop of its own is listed at its window, not drawn in the biggest stop", () => {
+  const d = outingDay(outingRecord());
+  assert.deepEqual(attendedEvents(d).byStop, {});
+  const [listed] = eventsNotMatched(d);
+  assert.equal(listed.summary, "Day out");
+  assert.equal(listed.start, iso("12:30"));
+  assert.equal(listed.end, iso("15:00"));
+  assert.equal(listed._note, "took place at Old Town");
+  const html = render.assemble(render.buildSkeleton(d, {}), { prose: {} });
+  const heads = headsOf(html);
+  assert.ok(heads.some(h => /Lunch Place/.test(h)), heads.join(" | "));
+  assert.ok(!heads.some(h => /Day out/.test(h)), heads.join(" | "));
+  assert.match(flatText(html), /12:30pm\s*[–-]\s*3:00pm\s+Day out/);
+});
+
+test("a record whose window sits in one stop but whose reading cites the GPS of two stops is listed, not drawn over that stop", () => {
+  // the reading pinned the first stop (stop_id) and cited the second one's GPS as well: the outing is both
+  const rec = outingRecord({ start: iso("12:30"), end: iso("13:20"),
+    where: { mode: "in_person", place: "Old Town", stop_id: "s-1", platform: null, elsewhere: false, by: ["gps:s-1", "gps:s-2", "stmt:1"] } });
+  const d = outingDay(rec);
+  assert.deepEqual(attendedEvents(d).byStop, {});
+  assert.equal(eventsNotMatched(d).length, 1);
+  assert.ok(headsOf(render.assemble(render.buildSkeleton(d, {}), { prose: {} })).some(h => /Hall One/.test(h)));
+  const one = outingDay({ ...rec, where: { ...rec.where, by: ["gps:s-1", "stmt:1"] } });
+  assert.deepEqual(Object.keys(attendedEvents(one).byStop), ["s-1"]);
+});
+
+test("a record that names a stop and keeps to it, or has most of its window in one stop, is still drawn in that stop", () => {
+  const own = outingDay(outingRecord({ start: iso("13:30"), end: iso("14:20"),
+    where: { mode: "in_person", place: "Lunch Place", stop_id: "s-2", platform: null, elsewhere: false, by: ["gps:s-2"] } }));
+  assert.deepEqual(Object.keys(attendedEvents(own).byStop), ["s-2"]);
+  const mostly = outingDay(outingRecord({ start: iso("13:30"), end: iso("14:20") }));
+  assert.deepEqual(Object.keys(attendedEvents(mostly).byStop), ["s-2"]);
+});
+
+test("JORI_RECORD_SPREAD=0 draws the spread record in the stop with the biggest slice", () => {
+  process.env.JORI_RECORD_SPREAD = "0";
+  try { assert.deepEqual(Object.keys(attendedEvents(outingDay(outingRecord())).byStop), ["s-2"]); }
+  finally { delete process.env.JORI_RECORD_SPREAD; }
+});
+
 // A call the call reader left out because the other side never joined is measured evidence: a
 // meeting record that reads the same slot as "partly" (the room open with only the user in it) is not
 // drawn as a meeting block. The day printed the block, "1 meeting" in its caption and the call
