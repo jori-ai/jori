@@ -3,7 +3,13 @@
 // reservations ingest (lib/reservations-push.mjs). flights-scan-run runs it
 // after every write of flights.json; run it by hand to check what it would do.
 //
-//   reservations-push [--dry-run] [--json] [--file <flights.json>]
+//   reservations-push [--dry-run] [--json] [--file <flights.json>] [--sources <id,id>] [--no-review]
+//
+// After the push, every incoming plan the ingest created, changed or cancelled
+// something for is reviewed (lib/trip-review.mjs): the trip it went into is
+// checked and one email per plan goes to the user alone. A dry run prints those
+// emails instead. Off unless the config has "review": true (a dry run always
+// prints). --sources limits the review to bookings from those email ids.
 //
 // RESERVATIONS_PUSH_DRY_RUN=1 forces --dry-run (the ingest reports what it
 // would do and writes nothing). Off unless agent/local/config/reservations-push.json
@@ -14,6 +20,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { pushReservations, summarize } from "../lib/reservations-push.mjs";
+import { reviewAfterPush } from "../lib/trip-review.mjs";
 
 const require = createRequire(import.meta.url);
 const { installRoot } = require("../lib/root.cjs");
@@ -33,5 +40,14 @@ if (out.skipped && !out.plan) log(out.skipped);
 else if (!out.ok && !out.results) log(`FAILED: ${out.error}`);
 else {
   const p = out.plan || { send: [], held: [], skipped: [] };
-  log(`${DRY ? "dry run — " : ""}${summarize(out.results)} (${p.send.length} sent, ${p.held.length} held back, ${p.skipped.length} outside any trip, over or cancelled elsewhere)${out.ok ? "" : ` — errors: ${out.error || (out.results || []).filter((r) => !r.ok).map((r) => `${r.title}: ${r.error}`).join("; ")}`}`);
+  log(`${DRY ? "dry run — " : ""}${summarize(out.results)} (${p.send.length} sent, ${p.held.length} held back, ${p.skipped.length} over or cancelled elsewhere)${out.ok ? "" : ` — errors: ${out.error || (out.results || []).filter((r) => !r.ok).map((r) => `${r.title}: ${r.error}`).join("; ")}`}`);
+  for (const t of out.trips_created || []) log(t.error ? `trip not started (${t.id}): ${t.error}` : `${DRY ? "would start" : "started"} trip ${t.id} "${t.name}" ${t.starts} to ${t.ends}, visible to ${(t.visible_to || []).join(", ")}`);
+  for (const [i, r] of (out.results || []).entries()) {
+    if (r.ok && r.action !== "unchanged") log(`  ${r.action}: ${r.id} → ${r.trip_id || "no trip"}${p.send[i]?.trip_id ? "" : " (trip chosen by the ingest)"}`);
+  }
+  if (!flag("--no-review")) {
+    const src = opt("--sources");
+    const mails = await reviewAfterPush(out, { dryRun: DRY, sources: src ? new Set(src.split(",")) : null, log });
+    if (flag("--json")) console.log(JSON.stringify({ reviews: mails }, null, 1));
+  }
 }

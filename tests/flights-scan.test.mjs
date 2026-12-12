@@ -39,8 +39,10 @@ test("Gmail queries are sender-domain only (no English subject filter) and inclu
   assert.ok(qs.every((q) => !q.includes("subject:")));
   assert.ok(qs.every((q) => q.includes("after:1760000000")));
   // No forward address → no forward query; the sweeps stay.
-  const none = gmailQueries(1760000000, { ...opts, forwardAddress: "" });
+  const none = gmailQueries(1760000000, { ...opts, travel: [], forwardAddress: "" });
   assert.equal(none.length, 3);
+  // Trains, ferries, tours and tables get their own sweep.
+  assert.ok(gmailQueries(1760000000, { ...opts, travel: ["example-rail.com"] }).some((q) => q.includes("example-rail.com")));
   assert.ok(none.every((q) => q.startsWith("from:(")));
   assert.equal(forwardQuery(1760000000, ""), null);
 });

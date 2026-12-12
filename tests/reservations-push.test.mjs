@@ -79,3 +79,41 @@ test("a confirmation another leg disputes is not written into the app", () => {
   assert.equal(f2.confirmation, undefined);
   assert.ok(held.some((h) => /another leg/.test(h.reason)));
 });
+
+test("a train, a tour and a pending ticket map to the ingest's kinds; a cancel-by deadline goes along", () => {
+  const train = mapEntry({ type: "train", status: "pending", confirmation: "T9", operator: "Railco", number: "G101", from_name: "Lisbon Oriente", from_city: "Lisbon",
+    to_name: "Porto Campanha", to_city: "Porto", depart: "2030-05-03T09:00:00+01:00", arrive: "2030-05-03T12:00:00+01:00", seats: ["7A", "7B"], passengers: ["Ann X", "Bob X"],
+    cancel_by: "2030-05-02T09:00:00+01:00" }, { zones, cfg });
+  assert.equal(train.kind, "train");
+  assert.equal(train.status, "pending");
+  assert.equal(train.title, "Railco G101");
+  assert.equal(train.start_tz, "Europe/Lisbon");
+  assert.equal(train.starts_local, "2030-05-03 09:00");
+  assert.deepEqual(train.details.seats, { a: "7A", b: "7B" });
+  assert.equal(train.cancel_by, "2030-05-02T08:00:00.000Z");
+  const tour = mapEntry({ type: "tour", status: "confirmed", confirmation: "K1", name: "Old town walk", provider: "ToursCo", location: "Lisbon",
+    depart: "2030-05-04T10:00:00+01:00", party_size: 2 }, { zones, cfg });
+  assert.equal(tour.kind, "tour");
+  assert.equal(tour.details.party_size, "2");
+});
+
+test("a booking no trip holds goes without a trip_id, flagged as an orphan; two trips holding it leave the choice to the ingest", () => {
+  const far = flight({ depart: "2031-01-01T09:00:00+09:00", arrive: "2031-01-01T21:00:00+00:00" });
+  const { send, orphans } = planPush([far], { trips, zones, cfg, now });
+  assert.equal(send.length, 1);
+  assert.equal(send[0].trip_id, undefined);
+  assert.deepEqual(orphans, [send[0].id]);
+  const two = [...trips, { id: "t2", starts: "2030-05-02", ends: "2030-05-08", travellers: [] }];
+  const r = planPush([flight()], { trips: two, zones, cfg, now });
+  assert.equal(r.send[0].trip_id, undefined);
+  assert.deepEqual(r.orphans, []);
+});
+
+test("a car picked up the day after a trip ends is not that trip's, and is not sent", () => {
+  const car = { type: "car_rental", status: "confirmed", confirmation: "C1", provider: "Carco", pickup_location: "Lisbon airport",
+    depart: "2030-05-12T10:00:00+01:00", return: "2030-05-14T10:00:00+01:00", source_message_id: "m3" };
+  const { send, skipped } = planPush([car], { trips, zones, cfg, now });
+  assert.equal(send.length, 0);
+  assert.equal(skipped[0].reason, "no trip holds its dates");
+  assert.equal(planPush([{ ...car, depart: "2030-05-03T10:00:00+01:00" }], { trips, zones, cfg, now }).send[0].trip_id, "t1");
+});
