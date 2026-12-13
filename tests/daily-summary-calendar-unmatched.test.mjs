@@ -221,3 +221,104 @@ test("a walk at a walking pace keeps its duration", () => {
   const line = text(movementHtml(day(300), flat, cafe));
   assert.match(line, /Walked (at least )?0\.2 miles around Rabbi Tanhum and Amiad, about 4 min\./);
 });
+
+// A stop the event itself named is that event, however little of the event's hours the day left it. A late block
+// (23:45 to 00:30) named the last stop of the day; the day ends at midnight, so the stop held a third of the
+// event, fell under the 40% bar and the event printed a second time under "Events not matched".
+const LATE_PICKUP = { summary: "Car pickup Example Airport", location: "Example Airport Rental Center, Example City", physical: true,
+  location_match: false, start: "2026-10-20T23:45:00+03:00", end: "2026-10-21T00:30:00+03:00", duration_min: 45, event_share: 0.33 };
+const namedBy = (cal, place) => ({ id: "z", calendar_event: cal, place,
+  provenance: { tier: "CONFIRMED", confirmed_name: place.name, display_name: place.name } });
+
+test("a stop named from the event is that event, even when the day's end cut it under the share bar", () => {
+  const day = { date: "2026-10-20", unmatched_calendar_events: [],
+    stops: [namedBy(LATE_PICKUP, { name: LATE_PICKUP.summary, address: LATE_PICKUP.location, source: "calendar_corroborated" })] };
+  assert.deepEqual(eventsNotMatched(day), []);
+});
+
+test("a stop named from the event's address and venue is that event too", () => {
+  const day = { date: "2026-10-20", unmatched_calendar_events: [],
+    stops: [namedBy(LATE_PICKUP, { name: "Some Other Name", address: LATE_PICKUP.location, source: "calendar_corroborated" })] };
+  assert.deepEqual(eventsNotMatched(day), []);
+});
+
+test("a stop the event did not name, or one named by another source, still needs the share", () => {
+  const other = { ...LATE_PICKUP, summary: "Car pickup Example Airport", location: "Elsewhere Plaza" };
+  const notNamed = { name: "Example Airport Rental Center", address: "Another Address", source: "calendar_corroborated" };
+  assert.deepEqual(eventsNotMatched({ date: "2026-10-20", unmatched_calendar_events: [], stops: [namedBy(other, notNamed)] }).map(e => e.summary),
+    ["Car pickup Example Airport"]);
+  const bySource = { name: LATE_PICKUP.summary, address: LATE_PICKUP.location, source: "google_places" };
+  assert.deepEqual(eventsNotMatched({ date: "2026-10-20", unmatched_calendar_events: [], stops: [namedBy(LATE_PICKUP, bySource)] }).map(e => e.summary),
+    ["Car pickup Example Airport"]);
+});
+
+test("JORI_CAL_NAMED_STOP=0 restores the share test", () => {
+  const day = { date: "2026-10-20", unmatched_calendar_events: [],
+    stops: [namedBy(LATE_PICKUP, { name: LATE_PICKUP.summary, address: LATE_PICKUP.location, source: "calendar_corroborated" })] };
+  process.env.JORI_CAL_NAMED_STOP = "0";
+  try { assert.equal(eventsNotMatched(day).length, 1); } finally { delete process.env.JORI_CAL_NAMED_STOP; }
+});
+
+// A booked journey's arrival is the booking's clock. A flight in early left the user at the next stop before
+// the booked arrival while the block said "Arrives <the booked time>"; with the trace placing the user at the
+// stop the journey ends at before that clock, the line says "Scheduled to arrive".
+{
+const { buildJourneys } = require(path.join(ROOT, "lib/journeys.js"));
+const TZ = "Etc/GMT+5";   // UTC-05:00 all year
+const iso = (hm) => `2026-12-05T${hm}:00-05:00`;
+const ms = (hm) => Date.parse(iso(hm));
+const flat1 = (html) => html.replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").replace(/\s+/g, " ");
+
+function stop(id, s, e, name, lat, lon) {
+  return { id, start: s, end: e, start_ts_ms: ms(s), end_ts_ms: ms(e), duration_min: Math.round((ms(e) - ms(s)) / 60000), lat, lon, tz: TZ,
+    place: { name, source: "user_confirmed" }, companions: [],
+    provenance: { title: name, certainty: "known", title_kind: "venue", tier: "CONFIRMED" } };
+}
+const CAL = [{ summary: "Flight 72 - AAA to BBB", start: iso("09:43"), end: iso("12:34"), location: "AAA", id: "evt-flight" }];
+const BOOKING = { type: "flight", status: "confirmed", airline: "Skyline Air", number: "72", from: "AAA", to: "BBB",
+  depart: iso("09:43"), arrive: iso("12:34"), calendar_event_id: "evt-flight" };
+
+// the next stop begins at `landedHm`: before the booked 12:34, or after it
+function day(landedHm) {
+  const stops = [stop("s1", "00:05", "09:20", "Home", 10.0, 20.0), stop("s2", "09:25", "09:48", "Airport", 10.2, 20.1),
+    stop("s3", landedHm, "13:19", "Far Airport", 24.0, 30.0), stop("s4", "13:25", "23:59", "Flat", 24.05, 30.05)];
+  const legs = stops.slice(0, -1).map((a, i) => ({ from: a.id, to: stops[i + 1].id,
+    duration_min: Math.round((stops[i + 1].start_ts_ms - a.end_ts_ms) / 60000), distance_km: 10, mode: null }));
+  const j = buildJourneys({ date: "2026-12-05", dayStartMs: ms("00:00"), dayEndMs: ms("00:00") + 86400000, tz: TZ, stops, legs, spine: [],
+    bookings: [BOOKING], segments: [], calendar: CAL });
+  return { date: "2026-12-05", tz: TZ, tzs: [TZ], stops, travel_legs: legs, calendar_busy: CAL, unmatched_calendar_events: [],
+    map_url: "https://example.test/map.png", path: { spine: [], stats: {} }, journeys: j.journeys };
+}
+
+test("a flight whose next stop began before the booked arrival says scheduled, not arrives", () => {
+  const d = day("12:20");
+  const flight = d.journeys.find(j => j.kind === "flight");
+  assert.ok(flight.actual && flight.actual.arrived_ms === ms("12:20"), "the trace saw the user at the next stop at 12:20");
+  const t = flat1(render.buildSkeleton(d, {}));
+  assert.match(t, /9:43am · Skyline Air 72 · AAA to BBB Scheduled to arrive 12:34pm · 2h 51m/);
+  assert.doesNotMatch(t, /Skyline Air 72 · AAA to BBB Arrives/);
+});
+
+test("a flight whose next stop began after the booked arrival still says arrives", () => {
+  const t = flat1(render.buildSkeleton(day("12:43"), {}));
+  assert.match(t, /Skyline Air 72 · AAA to BBB Arrives 12:34pm · 2h 51m/);
+});
+
+test("a flight the trace did not see arrive still says arrives", () => {
+  const d = day("12:43");
+  d.journeys = d.journeys.map(j => j.kind === "flight" ? { ...j, actual: null } : j);
+  assert.match(flat1(render.buildSkeleton(d, {})), /Skyline Air 72 · AAA to BBB Arrives 12:34pm/);
+});
+
+test("a journey built from the trace alone is never scheduled", () => {
+  const d = day("12:20");
+  d.journeys = d.journeys.map(j => j.kind === "flight" ? { ...j, source: "trace" } : j);
+  assert.match(flat1(render.buildSkeleton(d, {})), /Skyline Air 72 · AAA to BBB Arrives 12:34pm/);
+});
+
+test("JORI_JOURNEY_SCHEDULED=0 restores arrives", () => {
+  process.env.JORI_JOURNEY_SCHEDULED = "0";
+  try { assert.match(flat1(render.buildSkeleton(day("12:20"), {})), /Skyline Air 72 · AAA to BBB Arrives 12:34pm/); }
+  finally { delete process.env.JORI_JOURNEY_SCHEDULED; }
+});
+}
