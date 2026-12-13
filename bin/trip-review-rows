@@ -1,0 +1,18 @@
+#!/usr/bin/env node
+// trip-review-rows — review whole trips the way a booking import does (lib/trip-review.mjs
+// reviewTrips: the same checks, the receipt writer's judgement of each and the speak gate's
+// read of the draft) and give each trip its "review" row in tc_reservation_events, the list
+// the trip app's "Needs attention" shows. Nothing is sent to chat.
+//
+//   trip-review-rows --trip <id>[,<id>…] [--write] [--no-gate] [--json]
+//
+// Without --write it is a dry run: it prints each trip's list and the draft, and writes nothing.
+import { reviewTrips } from "../lib/trip-review.mjs";
+
+const args = process.argv.slice(2);
+const opt = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : null; };
+const ids = String(opt("--trip") || "").split(",").map((s) => s.trim()).filter(Boolean);
+if (!ids.length) { console.error("usage: trip-review-rows --trip <id>[,<id>…] [--write] [--no-gate] [--json]"); process.exit(2); }
+const write = args.includes("--write");
+const res = await reviewTrips(ids, { dryRun: !write, judge: args.includes("--no-gate") ? false : null, log: (m) => console.error(m) });
+if (args.includes("--json")) console.log(JSON.stringify(res, null, 2));

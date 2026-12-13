@@ -174,3 +174,61 @@ test("chat mode: when the gate's judge objects, the writer gets the objection an
   assert.equal(calls[1].draft, "Filed in Seaside. First draft.");
   assert.equal(texts[0], "Filed in Seaside. Redrafted.");
 });
+
+test("review rows: the app's list is what the writer kept; a check judged false is set aside", async () => {
+  const { keptIssues, reviewRows } = await import("../lib/trip-review.mjs");
+  const [plan] = plansFrom([out], [{ ok: true, id: "f1", trip_id: "t1", action: "created" }]);
+  const rows = [rowFromBooking(out, { id: "f1", trip_id: "t1" })];
+  const mail = reviewEmail(plan, { trips: { t1: trip }, rowsByTrip: { t1: rows }, now });
+  assert.ok(mail.findings.length >= 1);
+  const gap = mail.findings.find((f) => f.kind === "night_gap");
+  assert.ok(gap);
+
+  // No writer: the checks as they are, in the app's shape.
+  const [plain] = reviewRows(mail, plan, { now });
+  assert.equal(plain.trip_id, "t1");
+  assert.equal(plain.reservation_id, "f1");
+  assert.equal(plain.type, "review");
+  assert.equal(plain.source, "review");
+  const item = plain.changes[0].to.find((x) => x.kind === "nightGap");
+  assert.equal(plain.changes[0].field, "issues");
+  assert.equal(item.severity, "problem");
+  assert.equal(item.date, gap.date);
+  assert.ok(item.key.startsWith("night_gap:"));
+
+  // The writer judged the gap false (a night at home): it leaves the app's list too.
+  const judged = { ...mail, receiptIssues: [{ id: gap.id, verdict: "false", why: "home" }] };
+  assert.equal(keptIssues(judged).t1.kept.some((x) => x.kind === "nightGap"), false);
+  const [row] = reviewRows(judged, plan, { now });
+  assert.equal(row.changes[0].to.some((x) => x.kind === "nightGap"), false);
+  assert.match(row.summary, /set aside .*\(home\)/);
+});
+
+test("review rows: a clean review writes an empty list, which clears the app's", async () => {
+  const { reviewRows } = await import("../lib/trip-review.mjs");
+  const stay = { id: "h1", kind: "hotel", title: "Inn", status: "confirmed", starts_at: "2030-05-01T15:00:00-04:00", ends_at: "2030-05-05T11:00:00-04:00",
+    start_tz: "America/New_York", start_place: { city: "BBB" } };
+  const [plan] = plansFrom([out], [{ ok: true, id: "f1", trip_id: "t1", action: "updated" }]);
+  const rows = [rowFromBooking(out, { id: "f1", trip_id: "t1" }), rowFromBooking(back, { id: "f2", trip_id: "t1" }), stay];
+  const [row] = reviewRows(reviewEmail(plan, { trips: { t1: trip }, rowsByTrip: { t1: rows }, now }), plan, { now });
+  assert.deepEqual(row.changes, [{ field: "issues", to: [] }]);
+  assert.equal(row.summary, "Reviewed: no issues");
+});
+
+test("a live review writes the row; a dry run only logs it", async () => {
+  const posts = [];
+  const fetchImpl = async (url, opts = {}) => {
+    if (opts.method === "POST") { posts.push({ url: String(url), body: JSON.parse(opts.body) }); return { ok: true, text: async () => "" }; }
+    return { ok: true, json: async () => (String(url).includes("tc_trips") ? [trip] : []) };
+  };
+  const input = () => ({ plan: { send: [out] }, results: [{ ok: true, id: "f1", trip_id: "t1", action: "created" }], trips: [trip], existing: [] });
+  const logs = [];
+  await reviewAfterPush(input(), { dryRun: true, now, fetchImpl, log: (m) => logs.push(m), config: { review: true, review_via: "email" }, sendEmail: () => true });
+  assert.equal(posts.length, 0);
+  assert.ok(logs.some((l) => l.startsWith("review row (not written): t1")));
+  await reviewAfterPush(input(), { now, fetchImpl, log: () => {}, config: { review: true, review_via: "email" }, sendEmail: () => true });
+  assert.equal(posts.length, 1);
+  assert.ok(posts[0].url.endsWith("/rest/v1/tc_reservation_events"));
+  assert.equal(posts[0].body[0].type, "review");
+  assert.equal(posts[0].body[0].trip_id, "t1");
+});
