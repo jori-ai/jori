@@ -162,13 +162,55 @@ UNTRACKED=$(git status --porcelain | grep -c '^??' | tr -d ' ')
 # ---------------------------------------------------------------------------
 
 STASHED=0
+ITA=()
+# A new file registered with `git add -N` (intent to add: how a pending
+# approval card keeps its new files known to the commit gates) shows as " A" and
+# makes `git stash` fail with "Entry '<path>' not uptodate. Cannot merge", which
+# blocked the whole sync for as long as the card was unsigned. Only the
+# registration is set aside here (the file stays on disk) and it is put back by
+# restore_ita once the stash is popped.
+set_ita_aside() {
+  ITA=()
+  local rec
+  while IFS= read -r -d '' rec; do
+    case "$rec" in " A "*) ITA+=("${rec:3}") ;; esac
+  done < <(git status --porcelain -z)
+  if [ "${#ITA[@]}" -gt 0 ]; then
+    git reset --quiet -- "${ITA[@]}"
+  fi
+  return 0
+}
+restore_ita() {
+  [ "${#ITA[@]}" -gt 0 ] || return 0
+  local p
+  for p in "${ITA[@]}"; do
+    if [ -e "$p" ] && ! git ls-files --error-unmatch -- "$p" >/dev/null 2>&1; then
+      # -f: the overlay repo's own files sit under paths the kernel repo ignores
+      # (agent/local, data), and a plain add -N would silently skip them.
+      git add -N -f -- "$p" >/dev/null 2>&1
+    fi
+  done
+  ITA=()
+  return 0
+}
+
 stash_drift() {
   [ "$DIRTY" -eq 0 ] && return 0
+  set_ita_aside
+  # Nothing but intent-to-add entries leaves nothing to stash: git then exits 0
+  # without creating one, and the pop later would restore an older, unrelated
+  # stash. STASHED is set only when the stash list really moved.
+  local before after
+  before=$(git rev-parse -q --verify refs/stash 2>/dev/null || true)
   if git stash push --quiet -m "jori-sync $TS drift ($DIRTY files)"; then
-    STASHED=1
-    say "stashed $DIRTY drifted file(s)"
+    after=$(git rev-parse -q --verify refs/stash 2>/dev/null || true)
+    if [ "$after" != "$before" ]; then
+      STASHED=1
+      say "stashed $DIRTY drifted file(s)"
+    fi
     return 0
   fi
+  restore_ita
   loud "BLOCKED: could not stash $DIRTY uncommitted change(s)"
   return 1
 }
@@ -176,6 +218,11 @@ stash_drift() {
 # Put the drift back. Files that conflict with what just arrived are reset to
 # the incoming version; the stash is KEPT so nothing the agents wrote is lost.
 restore_drift() {
+  restore_drift_stash; local rc=$?
+  restore_ita
+  return $rc
+}
+restore_drift_stash() {
   [ "$STASHED" -eq 1 ] || return 0
   if git stash pop --quiet 2>/dev/null; then
     STASHED=0

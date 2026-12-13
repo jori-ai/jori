@@ -186,5 +186,51 @@ out=$(run_sync 2>&1)
 check "a deliberate value is kept"    '[ "$(g "$TMP/mini" config --get core.hooksPath)" = ".elsewhere" ]'
 check "and named"                     'echo "$out" | grep -q "core.hooksPath is .\.elsewhere."'
 
+# Regression guard: "Failing job: Jori sync ... Entry '<file>' not uptodate.
+# Cannot merge." A new file registered with `git add -N` (a pending approval
+# card's new file) made `git stash` fail, so the sync was blocked until the
+# card was signed.
+echo "11. a file registered with git add -N does not block the sync, and stays registered"
+fresh
+printf 'new\n' > "$TMP/mini/${KT}data/pending-new.md"
+g "$TMP/mini" add -N "${KT}data/pending-new.md"
+printf 'v1\nagent edit\n' > "$TMP/mini/${KT}data/playbook.md"
+laptop_pushes data/other.md b
+out=$(run_sync 2>&1); rc=$?
+check "exit 0"                        '[ "$rc" -eq 0 ]'
+check "pulled"                        'echo "$out" | grep -q pulled'
+check "incoming arrived"              '[ "$(cat "$TMP/mini/${KT}data/other.md")" = b ]'
+check "drift survives"                'grep -q "agent edit" "$TMP/mini/${KT}data/playbook.md"'
+check "new file untouched on disk"    '[ "$(cat "$TMP/mini/${KT}data/pending-new.md")" = new ]'
+check "still registered (git add -N)" 'g "$TMP/mini" status --porcelain | grep -q "^ A .*data/pending-new.md"'
+check "no stash left"                 '[ -z "$(g "$TMP/mini" stash list)" ]'
+
+echo "12. only a git add -N entry (nothing else to stash) never pops an older stash"
+fresh
+printf 'old stash edit\n' > "$TMP/mini/${KT}data/other.md"
+g "$TMP/mini" stash push -q -m "unrelated older stash"
+printf 'new\n' > "$TMP/mini/${KT}data/pending-new.md"
+g "$TMP/mini" add -N "${KT}data/pending-new.md"
+laptop_pushes data/playbook.md v2
+out=$(run_sync 2>&1); rc=$?
+check "exit 0"                        '[ "$rc" -eq 0 ]'
+check "pulled"                        'echo "$out" | grep -q pulled'
+check "older stash still there"       '[ "$(g "$TMP/mini" stash list | wc -l | tr -d " ")" -eq 1 ]'
+check "older stash not applied"       '[ "$(cat "$TMP/mini/${KT}data/other.md")" = a ]'
+check "still registered (git add -N)" 'g "$TMP/mini" status --porcelain | grep -q "^ A .*data/pending-new.md"'
+
+echo "13. a git add -N entry under a gitignored path (the overlay repo's files) stays registered"
+fresh
+laptop_pushes .gitignore "ignored/"
+g "$TMP/mini" pull -q --ff-only
+mkdir -p "$TMP/mini/${KT}ignored"
+printf 'new\n' > "$TMP/mini/${KT}ignored/pending-new.md"
+g "$TMP/mini" add -N -f "${KT}ignored/pending-new.md"
+laptop_pushes data/other.md b
+out=$(run_sync 2>&1); rc=$?
+check "exit 0"                        '[ "$rc" -eq 0 ]'
+check "pulled"                        'echo "$out" | grep -q pulled'
+check "still registered (git add -N)" 'g "$TMP/mini" status --porcelain | grep -q "^ A .*ignored/pending-new.md"'
+
 echo; echo "$PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]
