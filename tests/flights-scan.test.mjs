@@ -507,3 +507,14 @@ test("flight-search CLI: --source duffel never spends a SerpApi search; --json o
   assert.deepEqual(rows.map((x) => [x.source, x.offer_id, x.price_per_person]), [["duffel", "off_1", 450], ["duffel", "off_2", 550.25]]);
   assert.ok(r.stderr.includes("  duffel: 2 offers"), r.stderr);
 });
+
+test("mergeEntries: a re-read with the same times adds the price and policy without touching the calendar", () => {
+  const cur = { source_message_id: "m1", type: "car_rental", confirmation: "C9", status: "confirmed", provider: "Rentco",
+    pickup_location: "Airport", depart: "2030-05-02T15:45:00+01:00", return: "2030-05-09T10:00:00+01:00", calendar_event_id_pickup: "ev1" };
+  const rec = { ...cur, calendar_event_id_pickup: undefined, cost_amount: 120, currency: "USD", paid: "paid", cancellation: "Free until 48h before." };
+  const { entries, touched } = mergeEntries([cur], [rec], "2030-04-01");
+  assert.equal(touched.size, 0);
+  assert.equal(entries[0].cost_amount, 120);
+  assert.equal(entries[0].cancellation, "Free until 48h before.");
+  assert.equal(entries[0].calendar_event_id_pickup, "ev1");
+});
