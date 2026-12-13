@@ -192,3 +192,8 @@ test("the held list leaves the improvements channel out, in the query, and keeps
     delete process.env.JORI_HELD_IMPROVEMENTS;
   }
 });
+
+test("a booking receipt (trip-review) is corrected by the gate but never held", async () => {
+  const { NEVER_HELD_INTENTS } = await import("../lib/speak-gate-live.mjs");
+  assert.ok(NEVER_HELD_INTENTS.has("trip-review"));
+});

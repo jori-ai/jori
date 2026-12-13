@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { plansFrom, reviewEmail, rowFromBooking, zonedToIso, reviewAfterPush, needsAttention } from "../lib/trip-review.mjs";
+import { plansFrom, reviewEmail, rowFromBooking, zonedToIso, reviewAfterPush, needsAttention, chatText, tripChangeLine } from "../lib/trip-review.mjs";
 
 const now = Date.parse("2030-04-01T00:00:00Z");
 const leg = (id, number, from, to, dep, arr) => ({ id, kind: "flight", title: number, provider: "Skyline", confirmation: "ABC123", status: "confirmed",
@@ -91,13 +91,35 @@ const reviewRun = (rows, extra = {}) => {
   return run.then((mails) => ({ mails, counts, logs }));
 };
 
-test("chat mode: a review with no issues sends nothing at all", async () => {
+test("chat mode: a clean review still sends a receipt that says no issues", async () => {
   const rows = [rowFromBooking(out, { id: "f1", trip_id: "t1" }), rowFromBooking(back, { id: "f2", trip_id: "t1" }), stayRow];
-  const { mails, counts, logs } = await reviewRun(rows);
+  const texts = [];
+  const { mails, counts } = await reviewRun(rows, { sendChat: (m) => { texts.push(chatText(m)); return true; } });
   assert.equal(mails.length, 1);
-  assert.equal(mails[0].quiet, true);
-  assert.deepEqual(counts, { email: 0, chat: 0 });
-  assert.match(logs[0], /^review quiet/);
+  assert.equal(mails[0].sent, true);
+  assert.deepEqual(counts, { email: 0, chat: 0 }); // the override counted instead
+  assert.match(texts[0], /^Booking received, read and filed\. No issues\./);
+  assert.match(texts[0], /XY 1 AAA → BBB, Wed 1 May 09:00 \(added\)/);
+});
+
+test("the receipt says how the trip's dates moved, and a locked trip's flag", () => {
+  const [plan] = plansFrom([out], [{ ok: true, id: "f1", trip_id: "t1", action: "created" }]);
+  const rows = [rowFromBooking(out, { id: "f1", trip_id: "t1" })];
+  const mail = reviewEmail(plan, { trips: { t1: trip }, rowsByTrip: { t1: rows }, now, changes: [
+    { trip_id: "t1", change: "stretched", booking: "f1", from: ["2030-05-02", "2030-05-05"], to: ["2030-05-01", "2030-05-05"] },
+    { trip_id: "t1", change: "stretched", booking: "other", from: ["2030-05-01", "2030-05-05"], to: ["2030-05-01", "2030-05-09"] },
+    { trip_id: "t1", change: "flagged", booking: "f1", note: "XY 1 falls outside Seaside, which is locked." }] });
+  assert.match(mail.text, /Seaside now runs 1 May to 5 May \(was 2 May to 5 May\), to hold this booking\./);
+  assert.doesNotMatch(mail.text, /9 May/); // another booking's change is not this receipt's
+  assert.match(mail.text, /Not moved: XY 1 falls outside Seaside/);
+  assert.equal(tripChangeLine({ trip_id: "t1", change: "shrunk", from: ["2030-05-01", "2030-05-09"], to: ["2030-05-01", "2030-05-05"] }, { t1: trip }),
+    "Seaside now runs 1 May to 5 May (was 1 May to 9 May).");
+});
+
+test("the receipt's first line: filed with no issues, worth a look, or no trip", () => {
+  assert.match(chatText({ trips: ["t1"], issues: 0, subject: "s", text: "t" }), /^Booking received, read and filed\. No issues\./);
+  assert.match(chatText({ trips: ["t1"], issues: 2, subject: "s", text: "t" }), /Worth a look:/);
+  assert.match(chatText({ trips: [], issues: 0, subject: "s", text: "t" }), /no trip holds its dates/);
 });
 
 test("chat mode: a problem goes to chat, never to email", async () => {
