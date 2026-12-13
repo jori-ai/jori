@@ -109,11 +109,43 @@ test("a booking no trip holds goes without a trip_id, flagged as an orphan; two 
   assert.deepEqual(r.orphans, []);
 });
 
-test("a car picked up the day after a trip ends is not that trip's, and is not sent", () => {
+test("a car picked up two days after a trip ends is not that trip's, and is not sent", () => {
   const car = { type: "car_rental", status: "confirmed", confirmation: "C1", provider: "Carco", pickup_location: "Lisbon airport",
-    depart: "2030-05-12T10:00:00+01:00", return: "2030-05-14T10:00:00+01:00", source_message_id: "m3" };
+    depart: "2030-05-12T14:00:00+01:00", return: "2030-05-14T10:00:00+01:00", source_message_id: "m3" };
   const { send, skipped } = planPush([car], { trips, zones, cfg, now });
   assert.equal(send.length, 0);
   assert.equal(skipped[0].reason, "no trip holds its dates");
   assert.equal(planPush([{ ...car, depart: "2030-05-03T10:00:00+01:00" }], { trips, zones, cfg, now }).send[0].trip_id, "t1");
+});
+
+test("a car carries its price, policy, agency, supplier ref and desk details", () => {
+  const car = { type: "car_rental", status: "confirmed", confirmation: "900100", provider: "Rentco", booked_via: "CarSite.com",
+    references: "Supplier ref X12", vehicle: "Compact Car or similar", vehicle_class: "Compact", mileage: "Unlimited",
+    pickup_location: "Airport Rental Center, 1 Main St", dropoff_location: "Airport Rental Center, 1 Main St",
+    depart: "2030-05-02T15:45:00+01:00", return: "2030-05-09T10:00:00+01:00", phone: "+1 555 0100",
+    hours: "Daily 5 AM - 11 PM", instructions: "Shuttle from arrivals", cost_amount: 239.87, currency: "usd", paid: "paid",
+    cost_note: "Prepaid", cancellation: "Free until 48 hours before pickup; then 3 days' rental.", notes: "Print the voucher.", source_message_id: "m9" };
+  const r = mapEntry(car, { cfg });
+  assert.equal(r.booked_via, "CarSite.com");
+  assert.deepEqual(r.cost, { amount: 239.87, currency: "USD", usd: 239.87, paid: "paid", note: "Prepaid" });
+  assert.equal(r.cancellation, "Free until 48 hours before pickup; then 3 days' rental.");
+  assert.equal(r.notes, "Print the voucher.");
+  assert.deepEqual(r.details, { company: "Rentco", car: "Compact Car or similar", class: "Compact", mileage: "Unlimited",
+    contact: "+1 555 0100", pickup_desk: "Daily 5 AM - 11 PM. Shuttle from arrivals", references: "Supplier ref X12" });
+});
+
+test("a car within a day of a trip's last day joins it; two days out it does not", () => {
+  const t = [{ id: "t1", starts: "2030-05-01", ends: "2030-05-10", travellers: [] }];
+  const car = (d) => ({ type: "car_rental", status: "confirmed", confirmation: "C1", provider: "Rentco", pickup_location: "Airport",
+    depart: `${d}T23:30:00+01:00`, return: "2030-05-20T10:00:00+01:00", source_message_id: "m1" });
+  assert.equal(planPush([car("2030-05-11")], { trips: t, cfg, now }).send[0]?.trip_id, "t1");
+  assert.equal(planPush([car("2030-05-12")], { trips: t, cfg, now }).send.length, 0);
+});
+
+test("carPlace splits a pickup line into the place's name and its address", async () => {
+  const { carPlace } = await import("../lib/reservations-push.mjs");
+  assert.deepEqual(carPlace("1 Main St, Town, ST 00000 (Town Airport)"), { name: "Town Airport", address: "1 Main St, Town, ST 00000" });
+  assert.deepEqual(carPlace("Town Airport, 1 Main St, Town"), { name: "Town Airport", address: "1 Main St, Town" });
+  assert.deepEqual(carPlace("Town Airport"), { name: "Town Airport" });
+  assert.equal(carPlace(""), undefined);
 });
