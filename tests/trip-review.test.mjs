@@ -160,3 +160,17 @@ test("receipt facts drop card, passport and account numbers; the writer must nam
   assert.match(validateReceipt({ message: "Filed your flights in Seaside. All good.", issues: [] }, facts), /not accounted for: 1/);
   assert.equal(validateReceipt({ message: "Filed your flights in Seaside. All good.", issues: [{ id: 1, verdict: "false" }] }, facts), null);
 });
+
+test("chat mode: when the gate's judge objects, the writer gets the objection and that redraft is sent", async () => {
+  const rows = [rowFromBooking(out, { id: "f1", trip_id: "t1" }), rowFromBooking(back, { id: "f2", trip_id: "t1" })];
+  const calls = [];
+  const texts = [];
+  await reviewRun(rows, {
+    writeReceipt: async (f, o = {}) => { calls.push(o); return { text: o.objection ? "Filed in Seaside. Redrafted." : "Filed in Seaside. First draft.", issues: [{ id: 1, verdict: "raised" }], rung: "test" }; },
+    judge: async (m) => (m.message.includes("First") ? { verdict: "drop", reason: "The user settled this already." } : { verdict: "send" }),
+    sendChat: (m) => { texts.push(chatText(m)); return true; } });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].objection, "The user settled this already.");
+  assert.equal(calls[1].draft, "Filed in Seaside. First draft.");
+  assert.equal(texts[0], "Filed in Seaside. Redrafted.");
+});
