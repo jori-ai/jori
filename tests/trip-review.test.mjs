@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { plansFrom, reviewEmail, rowFromBooking, zonedToIso, reviewAfterPush } from "../lib/trip-review.mjs";
+import { plansFrom, reviewEmail, rowFromBooking, zonedToIso, reviewAfterPush, needsAttention } from "../lib/trip-review.mjs";
 
 const now = Date.parse("2030-04-01T00:00:00Z");
 const leg = (id, number, from, to, dep, arr) => ({ id, kind: "flight", title: number, provider: "Skyline", confirmation: "ABC123", status: "confirmed",
@@ -77,4 +77,39 @@ test("home: a trip between two home cities gets no 'nowhere to stay' (the Dec Ne
   assert.match(without.text, /Nowhere to stay/);
   const withHome = reviewEmail(plan, { trips: { t2: t }, rowsByTrip: { t2: rows }, now, isHome });
   assert.doesNotMatch(withHome.text, /Nowhere to stay/);
+});
+
+const stayRow = { id: "h1", trip_id: "t1", kind: "hotel", title: "Inn", status: "confirmed", starts_at: "2030-05-01T15:00:00-04:00", ends_at: "2030-05-05T11:00:00-04:00",
+  start_tz: "America/New_York", start_place: { city: "BBB" } };
+const reviewRun = (rows, extra = {}) => {
+  const counts = { email: 0, chat: 0 };
+  const logs = [];
+  const run = reviewAfterPush({ plan: { send: [out, back] }, results: [{ ok: true, id: "f1", trip_id: "t1", action: "created" }, { ok: true, id: "f2", trip_id: "t1", action: "created" }], trips: [trip], existing: [] },
+    { now, log: (m) => logs.push(m), config: { review: true, review_via: "chat" },
+      sendEmail: () => { counts.email++; return true; }, sendChat: () => { counts.chat++; return true; },
+      fetchImpl: async (url) => ({ ok: true, json: async () => (String(url).includes("tc_trips") ? [trip] : rows) }), ...extra });
+  return run.then((mails) => ({ mails, counts, logs }));
+};
+
+test("chat mode: a review with no issues sends nothing at all", async () => {
+  const rows = [rowFromBooking(out, { id: "f1", trip_id: "t1" }), rowFromBooking(back, { id: "f2", trip_id: "t1" }), stayRow];
+  const { mails, counts, logs } = await reviewRun(rows);
+  assert.equal(mails.length, 1);
+  assert.equal(mails[0].quiet, true);
+  assert.deepEqual(counts, { email: 0, chat: 0 });
+  assert.match(logs[0], /^review quiet/);
+});
+
+test("chat mode: a problem goes to chat, never to email", async () => {
+  const rows = [rowFromBooking(out, { id: "f1", trip_id: "t1" }), rowFromBooking(back, { id: "f2", trip_id: "t1" })];
+  const { mails, counts } = await reviewRun(rows);
+  assert.equal(mails[0].sent, true);
+  assert.deepEqual(counts, { email: 0, chat: 1 });
+  assert.ok(needsAttention(mails[0]));
+});
+
+test("email mode (the default) still emails every review", async () => {
+  const rows = [rowFromBooking(out, { id: "f1", trip_id: "t1" }), rowFromBooking(back, { id: "f2", trip_id: "t1" }), stayRow];
+  const { counts } = await reviewRun(rows, { config: { review: true } });
+  assert.deepEqual(counts, { email: 1, chat: 0 });
 });
