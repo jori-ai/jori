@@ -94,6 +94,19 @@ const RECORD = {
     class: { type: "string" }, coach: { type: "string" },
     party_size: { type: "integer", description: "Tours, tickets, restaurant tables: how many people" },
     cancel_by: { type: "string", description: "Free-cancellation deadline, ISO 8601 with the local offset, when the email states one" },
+    booked_via: { type: "string", description: "Where it was booked when not direct: the agency, portal or site (Rentalcars.com, Booking.com, Expedia, Chase Travel). Omit for a direct booking" },
+    references: { type: "string", description: "Other reference numbers printed besides the main confirmation, labelled: 'Supplier ref L1234', 'Ticket 016-...'" },
+    cost_amount: { type: "number", description: "The total price of THIS booking as printed (for a round trip on one booking, on the first record only)" },
+    currency: { type: "string", description: "ISO code of cost_amount: USD, EUR, CNY..." },
+    paid: { type: "string", enum: ["paid", "due", "deposit", "points"], description: "paid = already charged / prepaid; due = pay at the counter, hotel or venue; deposit = part paid" },
+    cost_note: { type: "string", description: "Short price breakdown or what is due where: '$54.87 car + $14.76 fees + $4.88 tax, due at pickup'. Never card numbers (last 4 digits are fine)" },
+    cancellation: { type: "string", description: "The cancellation policy in one or two sentences, as the email states it" },
+    phone: { type: "string", description: "Phone of the hotel, rental desk, venue or operator for this booking" },
+    hours: { type: "string", description: "Opening hours of the rental desk, reception or venue when printed: 'Daily 5:00 AM - 11:30 PM'" },
+    instructions: { type: "string", description: "Pick-up, check-in, meeting-point or return instructions, shortened to the useful part" },
+    mileage: { type: "string", description: "Car rentals: mileage allowance ('Unlimited')" },
+    vehicle_class: { type: "string", description: "Car rentals: the class printed (Compact, Economy, SUV)" },
+    notes: { type: "string", description: "Anything else worth knowing before the day, one or two short sentences (what you need to bring, a voucher to print, tolls)" },
   },
 };
 const SCHEMA = { type: "object", additionalProperties: false, required: ["records"], properties: { records: { type: "array", items: RECORD } } };
@@ -103,6 +116,7 @@ const SYSTEM = `You extract travel bookings from confirmation emails, in ANY lan
 - tour / event / restaurant: name (venue or experience), provider (booking site or operator), depart = start time with local offset, return = end time when given, location (city), address, party_size.
 - status: pending for a request the provider has not confirmed yet (a ticket "reservation submitted" / "processing" / on request), waitlisted for a waitlist, confirmed once it is confirmed or ticketed.
 - cancel_by: the free-cancellation deadline, only when the email states one.
+- Read the WHOLE booking, not just its dates: fill booked_via, references, cost_amount / currency / paid / cost_note, cancellation, phone, hours, instructions, mileage, vehicle_class and notes whenever the email prints them. A booking made through an agency (Rentalcars.com, Booking.com, Expedia, a card portal): provider is the company that serves it (Thrifty, the hotel), booked_via is the agency, confirmation is the agency's booking number, and the supplier's own reference goes in references.
 - Keep IATA codes, flight numbers, confirmation codes and prices exactly; translate city/airline/location names into English (Lisboa → Lisbon, Wien → Vienna).
 - Flight depart/arrive: the clock time printed for THAT airport (departure time at the origin, arrival time at the destination), exactly as printed, never converted to UTC or to another zone. Not a check-in, boarding or report time. Code works out the real UTC offset from the airport code and date, so the clock time and the IATA code are what must be right; still append the offset you read.
 - Stay and car-rental times carry that place's LOCAL offset. Never normalize to UTC.
