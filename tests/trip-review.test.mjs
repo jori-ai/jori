@@ -54,3 +54,27 @@ test("a dry run lays the planned bookings over the app and prints, never sends",
   assert.equal(mails.length, 1);
   assert.ok(logs[0].startsWith("review (not sent)"));
 });
+
+test("home: a trip between two home cities gets no 'nowhere to stay' (the Dec New York case)", async () => {
+  const { homeCheck } = await import("../lib/trip-review.mjs");
+  const P = { HOME_METROS: new Set(["north", "south"]),
+    metroFromAirport: (c) => ({ NNN: "north", SSS: "south" })[c] || null,
+    normalizeMetro: (s) => (s ? ({ "north city": "north", "south town": "south" })[String(s).toLowerCase()] || String(s).toLowerCase() : null) };
+  const isHome = homeCheck(P);
+  assert.equal(isHome({ code: "SSS" }), true);
+  assert.equal(isHome({ city: "North City" }), true);
+  assert.equal(isHome({ city: "Elsewhere" }), false);
+  assert.equal(homeCheck({ HOME_METROS: new Set() }), null);
+
+  const go = leg("g1", "XY 7", "SSS", "NNN", "2030-05-01 09:00", "2030-05-01 12:00");
+  const home = leg("g2", "XY 8", "NNN", "SSS", "2030-05-08 20:00", "2030-05-08 23:00");
+  const car = { id: "c1", kind: "car", title: "Rentco car", status: "confirmed", starts_local: "2030-05-09 15:45", start_tz: "America/New_York",
+    ends_local: "2030-05-19 03:30", end_tz: "America/New_York", start_place: { code: "SSS" }, travellers: [], source: { via: "email", message_id: "m9" } };
+  const t = { id: "t2", name: "North (May)", starts: "2030-05-01", ends: "2030-05-19", travellers: [{ id: "ann", name: "Ann" }] };
+  const rows = [rowFromBooking(go, { id: "g1", trip_id: "t2" }), rowFromBooking(home, { id: "g2", trip_id: "t2" }), rowFromBooking(car, { id: "c1", trip_id: "t2" })];
+  const [plan] = plansFrom([car], [{ ok: true, id: "c1", trip_id: "t2", action: "created" }]);
+  const without = reviewEmail(plan, { trips: { t2: t }, rowsByTrip: { t2: rows }, now });
+  assert.match(without.text, /Nowhere to stay/);
+  const withHome = reviewEmail(plan, { trips: { t2: t }, rowsByTrip: { t2: rows }, now, isHome });
+  assert.doesNotMatch(withHome.text, /Nowhere to stay/);
+});

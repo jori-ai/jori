@@ -148,6 +148,8 @@ test("carPlace splits a pickup line into the place's name and its address", asyn
   assert.deepEqual(carPlace("Town Airport, 1 Main St, Town"), { name: "Town Airport", address: "1 Main St, Town" });
   assert.deepEqual(carPlace("Town Airport"), { name: "Town Airport" });
   assert.equal(carPlace(""), undefined);
+});
+
 test("changedTrips: started trips and trips with created/updated/cancelled bookings, once each", async () => {
   const { changedTrips } = await import("../lib/reservations-push.mjs");
   const out = {

@@ -133,3 +133,21 @@ test("date helpers", () => {
   assert.equal(new Date(startOfDay(Date.parse("2027-03-28T09:01:00+01:00"), "Europe/London")).toISOString(), "2027-03-28T00:00:00.000Z");
   assert.equal(new Date(startOfDay(Date.parse("2027-03-24T22:00:00-04:00"), "America/New_York")).toISOString(), "2027-03-24T04:00:00.000Z");
 });
+
+test("home: nights at home need no bed; a trip between two homes has no 'nowhere to stay'", () => {
+  // Fly from one home city to another home city and back: no hotel anywhere.
+  const out = { ...flight("H1", "2027-03-25T14:00:00Z", "2027-03-25T17:00:00Z", { from: "AAA", to: "BBB", seats: null }), end_tz: "America/New_York" };
+  out.end_place = { code: "BBB", city: "Home Two" };
+  const back = { ...flight("H2", "2027-03-30T01:00:00Z", "2027-03-30T04:00:00Z", { from: "BBB", to: "AAA", seats: null }), end_tz: "America/New_York" };
+  back.end_place = { code: "AAA", city: "Home One" };
+  const homes = new Set(["AAA", "BBB"]);
+  const isHome = (p) => homes.has(p.code);
+  const gaps = (rs, o = {}) => checkReservations(rs, { starts: "2027-03-25", ends: "2027-04-05", travellers: people, now, ...o }).filter((i) => i.kind === "night_gap");
+  assert.ok(gaps([out, back]).length, "without a home every night is a gap");
+  assert.equal(gaps([out, back], { isHome }).length, 0);
+  // Only the far end is home: the nights there are fine, the nights back at a non-home place are not.
+  const onlyB = (p) => p.code === "BBB";
+  const g = gaps([out, back], { isHome: onlyB });
+  assert.equal(g.length, 1);
+  assert.equal(g[0].date, "2027-03-30"); // the night of the 29th is spent flying home
+});

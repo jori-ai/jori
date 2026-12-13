@@ -349,3 +349,16 @@ test("a removal that copies an item shown twice takes both copies out", () => {
   const text = htmlToText(r.body);
   assert.ok(!text.includes("Daily Letter Commentary") && text.includes("Rates rose sharply"));
 });
+
+test("a second pass that says drop holds the message, even after a first-pass send", () => {
+  const first = { verdict: "send", reason: "looks fine", checks: { true: "ok" }, unchecked: ["lodging rows"] };
+  const second = { verdict: "drop", reason: "the premise is false: the user is at home", checks: { true: "no lodging needed at home" }, unchecked: [] };
+  const m = mergeSecond(first, second, ["lodging rows"]);
+  assert.equal(m.verdict, "drop");
+  assert.equal(m.message, undefined);
+  assert.ok(m.reason.includes("Second review: the premise is false"));
+  const r = mergeSecond({ ...first, verdict: "rewrite", message: "a → b" }, { ...second, verdict: "resolve", research_plan: "ask" }, ["x"]);
+  assert.equal(r.verdict, "resolve");
+  assert.equal(r.research_plan, "ask");
+  assert.equal(r.message, undefined);
+});
