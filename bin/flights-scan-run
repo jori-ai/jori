@@ -351,7 +351,8 @@ async function main() {
     // unless agent/local/config/reservations-push.json enables it). Fail-soft:
     // its one log line goes to our log, a failure or timeout changes nothing here.
     // RESERVATIONS_PUSH_DRY_RUN=1 (inherited) keeps it a dry run.
-    const rp = spawnSync(process.execPath, [BIN("reservations-push")], { encoding: "utf8", timeout: 60000 });
+    // 300 s: the receipt is written by a model and judged by the speak gate before it is sent.
+    const rp = spawnSync(process.execPath, [BIN("reservations-push")], { encoding: "utf8", timeout: 300000 });
     if (rp.error || rp.status !== 0) log(`reservations-push failed (${rp.error?.code || `exit ${rp.status}`}) — continuing`);
     for (const line of String(rp.stderr || "").trim().split("\n").filter(Boolean)) log(`  ${line.replace(/^\S+ \[reservations-push\] /, "reservations: ")}`); // lang-regex-ok: our own log prefix
 
