@@ -3,7 +3,8 @@
 // reservations ingest (lib/reservations-push.mjs). flights-scan-run runs it
 // after every write of flights.json; run it by hand to check what it would do.
 //
-//   reservations-push [--dry-run] [--json] [--file <flights.json>] [--sources <id,id>] [--no-review]
+//   reservations-push [--dry-run [--gate]] [--json] [--file <flights.json>] [--sources <id,id>] [--no-review]
+//   (--gate: in a dry run, also ask the speak gate's judge about each chat receipt; nothing is sent)
 //
 // After the push, every incoming plan the ingest created, changed or cancelled
 // something for is reviewed (lib/trip-review.mjs): the trip it went into is
@@ -52,7 +53,8 @@ else {
   }
   if (!flag("--no-review")) {
     const src = opt("--sources");
-    const mails = await reviewAfterPush(out, { dryRun: DRY, sources: src ? new Set(src.split(",")) : null, log });
+    const judge = DRY && process.argv.includes("--gate") ? (await import("../lib/speak-gate-live.mjs")).judgeDry : null;
+    const mails = await reviewAfterPush(out, { dryRun: DRY, sources: src ? new Set(src.split(",")) : null, log, judge });
     if (flag("--json")) console.log(JSON.stringify({ reviews: mails }, null, 1));
   }
   if (!DRY && !flag("--no-photos")) fillPhotos(changedTrips(out));

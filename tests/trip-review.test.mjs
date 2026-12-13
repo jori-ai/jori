@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { plansFrom, reviewEmail, rowFromBooking, zonedToIso, reviewAfterPush, needsAttention, chatText, tripChangeLine } from "../lib/trip-review.mjs";
+import { plansFrom, reviewEmail, rowFromBooking, zonedToIso, reviewAfterPush, needsAttention, chatText, chatPlain, tripChangeLine } from "../lib/trip-review.mjs";
 
 const now = Date.parse("2030-04-01T00:00:00Z");
 const leg = (id, number, from, to, dep, arr) => ({ id, kind: "flight", title: number, provider: "Skyline", confirmation: "ABC123", status: "confirmed",
@@ -85,7 +85,7 @@ const reviewRun = (rows, extra = {}) => {
   const counts = { email: 0, chat: 0 };
   const logs = [];
   const run = reviewAfterPush({ plan: { send: [out, back] }, results: [{ ok: true, id: "f1", trip_id: "t1", action: "created" }, { ok: true, id: "f2", trip_id: "t1", action: "created" }], trips: [trip], existing: [] },
-    { now, log: (m) => logs.push(m), config: { review: true, review_via: "chat" },
+    { now, log: (m) => logs.push(m), config: { review: true, review_via: "chat" }, writeReceipt: async () => ({ text: null, errors: ["no model in tests"] }),
       sendEmail: () => { counts.email++; return true; }, sendChat: () => { counts.chat++; return true; },
       fetchImpl: async (url) => ({ ok: true, json: async () => (String(url).includes("tc_trips") ? [trip] : rows) }), ...extra });
   return run.then((mails) => ({ mails, counts, logs }));
@@ -116,10 +116,10 @@ test("the receipt says how the trip's dates moved, and a locked trip's flag", ()
     "Seaside now runs 1 May to 5 May (was 1 May to 9 May).");
 });
 
-test("the receipt's first line: filed with no issues, worth a look, or no trip", () => {
-  assert.match(chatText({ trips: ["t1"], issues: 0, subject: "s", text: "t" }), /^Booking received, read and filed\. No issues\./);
-  assert.match(chatText({ trips: ["t1"], issues: 2, subject: "s", text: "t" }), /Worth a look:/);
-  assert.match(chatText({ trips: [], issues: 0, subject: "s", text: "t" }), /no trip holds its dates/);
+test("the plain receipt's first line: filed with no issues, worth a look, or no trip", () => {
+  assert.match(chatPlain({ trips: ["t1"], issues: 0, subject: "s", text: "t" }), /^Booking received, read and filed\. No issues\./);
+  assert.match(chatPlain({ trips: ["t1"], issues: 2, subject: "s", text: "t" }), /Worth a look:/);
+  assert.match(chatPlain({ trips: [], issues: 0, subject: "s", text: "t" }), /no trip holds its dates/);
 });
 
 test("chat mode: a problem goes to chat, never to email", async () => {
@@ -134,4 +134,29 @@ test("email mode (the default) still emails every review", async () => {
   const rows = [rowFromBooking(out, { id: "f1", trip_id: "t1" }), rowFromBooking(back, { id: "f2", trip_id: "t1" }), stayRow];
   const { counts } = await reviewRun(rows, { config: { review: true } });
   assert.deepEqual(counts, { email: 1, chat: 0 });
+});
+
+test("chat mode: the travel role writes the receipt from the facts, and the gate gets them", async () => {
+  const rows = [rowFromBooking(out, { id: "f1", trip_id: "t1" }), rowFromBooking(back, { id: "f2", trip_id: "t1" })];
+  let facts = null;
+  const texts = [];
+  const { mails } = await reviewRun(rows, {
+    writeReceipt: async (f) => { facts = f; return { text: "Got your Skyline ABC123 flights, filed in Seaside. You have no hotel yet.", issues: [{ id: 1, verdict: "raised" }], rung: "test" }; },
+    sendChat: (m) => { texts.push(chatText(m)); return true; } });
+  assert.equal(texts[0], "Got your Skyline ABC123 flights, filed in Seaside. You have no hotel yet.");
+  assert.equal(facts.trips[0].name, "Seaside");
+  assert.equal(facts.bookings[0].confirmation, "ABC123");
+  assert.equal(facts.bookings[0].what_the_app_did, "added");
+  assert.ok(facts.app_checks.some((c) => c.severity === "Problem"));
+  assert.ok(mails[0].facts);
+});
+
+test("receipt facts drop card, passport and account numbers; the writer must name the trip and cover every problem", async () => {
+  const { clean, validateReceipt, mustCover } = await import("../lib/trip-receipt.mjs");
+  assert.deepEqual(clean({ details: { card_last4: "1234", passport_number: "X1", seat: "1A" }, notes: "" }), { details: { seat: "1A" } });
+  const facts = { trips: [{ name: "Seaside" }], app_checks: [{ id: 1, severity: "Problem" }, { id: 2, severity: "Note" }] };
+  assert.deepEqual(mustCover(facts), [1]);
+  assert.match(validateReceipt({ message: "Filed your flights. All good here.", issues: [{ id: 1 }] }, facts), /does not name the trip/);
+  assert.match(validateReceipt({ message: "Filed your flights in Seaside. All good.", issues: [] }, facts), /not accounted for: 1/);
+  assert.equal(validateReceipt({ message: "Filed your flights in Seaside. All good.", issues: [{ id: 1, verdict: "false" }] }, facts), null);
 });
