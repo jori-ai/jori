@@ -179,3 +179,39 @@ test("a dwell with a question open about it is unlabeled, not a hedged street ad
   assert.equal(named.tier, "CONFIRMED", "the user's word outranks the open question");
   assert.equal(named.display_name, "Corner Market");
 });
+
+// A calendar entry's title is a plan's label, so a name the agent vetted replaces it; every other settled source
+// (the user's own answer, home, a known place) keeps the resolver's name.
+const calendarStop = {
+  id: "s7", start: "23:41", end: "23:59",
+  start_ts_ms: Date.parse("2026-06-27T03:41:00Z"), end_ts_ms: Date.parse("2026-06-27T03:59:00Z"),
+  pattern: "dwell", sample_count: 4,
+  place: { name: "Rental pickup, Brand A", source: "calendar_corroborated", address: "Example Airport Rental Center" },
+  alternatives: [],
+};
+
+test("a vetted name replaces a calendar entry's title", () => {
+  const p = computeProvenance(calendarStop, { confirmedName: "Rental car pickup, Example Airport" });
+  assert.equal(p.tier, "CONFIRMED");
+  assert.equal(p.display_name, "Rental car pickup, Example Airport");
+  assert.equal(p.confirmed_name, "Rental car pickup, Example Airport");
+});
+
+test("a calendar-named stop with no vetted name keeps the entry's title", () => {
+  const p = computeProvenance(calendarStop, {});
+  assert.equal(p.tier, "CONFIRMED");
+  assert.equal(p.display_name, "Rental pickup, Brand A");
+  assert.equal(p.certainty, "known");
+});
+
+test("a vetted name does not replace the user's own answer or a named place", () => {
+  const answered = { ...calendarStop, place: { name: "Brand B Counter", source: "user_confirmed" } };
+  assert.equal(computeProvenance(answered, { confirmedName: "Rental car pickup" }).display_name, "Brand B Counter");
+  assert.equal(computeProvenance(home, { confirmedName: "Somewhere else" }).display_name, "Home (Eastside)");
+});
+
+test("JORI_VETTED_OVER_CALENDAR=0 restores the calendar's title", () => {
+  process.env.JORI_VETTED_OVER_CALENDAR = "0";
+  try { assert.equal(computeProvenance(calendarStop, { confirmedName: "Rental car pickup" }).display_name, "Rental pickup, Brand A"); }
+  finally { delete process.env.JORI_VETTED_OVER_CALENDAR; }
+});
