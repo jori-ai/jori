@@ -316,11 +316,43 @@ function findDocs(dir, maxDepth = 3, depth = 0) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory() && !entry.name.startsWith(".")) {
       results.push(...findDocs(full, maxDepth, depth + 1));
-    } else if (entry.isFile() && DOC_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
+    } else if (
+      entry.isFile() &&
+      !entry.name.startsWith("~$") && // Office lock/owner files, not documents
+      DOC_EXTENSIONS.has(path.extname(entry.name).toLowerCase())
+    ) {
       results.push(full);
     }
   }
   return results;
+}
+
+// Read a .docx in-process: it is a zip whose body text is word/document.xml.
+// Do NOT shell out to `textutil` here. textutil links AppKit, so every run
+// opens a WindowServer connection, and WindowServer keeps about one Mach port
+// per connection after the process exits. One textutil per .docx on every
+// 30-min run (~250 docs) grew WindowServer's port count without bound; the
+// same pattern (one osascript per note) exhausted it on 2026-12-11 and took
+// the whole GUI session down. Measured: a docs-only run with textutil added
+// 250 WindowServer ports.
+const XML_ENTITIES = { lt: "<", gt: ">", quot: '"', apos: "'", amp: "&" };
+function docxText(filePath) {
+  const XLSX = require("xlsx");
+  const zip = XLSX.CFB.read(readFileSync(filePath), { type: "buffer" });
+  const part = XLSX.CFB.find(zip, "/word/document.xml");
+  if (!part || !part.content) throw new Error("no word/document.xml in docx");
+  return Buffer.from(part.content)
+    .toString("utf8")
+    .replace(/<w:tab\/>/g, "\t")
+    .replace(/<w:br\/>|<w:cr\/>|<\/w:p>/g, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/&(#x[0-9a-f]+|#\d+|lt|gt|quot|apos|amp);/gi, (m, e) =>
+      e[0] === "#"
+        ? String.fromCodePoint(e[1] === "x" || e[1] === "X" ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10))
+        : XML_ENTITIES[e.toLowerCase()],
+    )
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
 async function extractText(filePath) {
@@ -328,8 +360,7 @@ async function extractText(filePath) {
   try {
     switch (ext) {
       case ".docx": {
-        const { stdout } = await exec("textutil", ["-convert", "txt", "-stdout", filePath], { timeout: 15000 });
-        return stdout.trim();
+        return docxText(filePath);
       }
       case ".pdf": {
         const { stdout } = await exec("pdftotext", ["-l", "3", "-q", filePath, "-"], { timeout: 15000 });
