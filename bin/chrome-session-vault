@@ -225,6 +225,12 @@ async function sweepOne(ch, key) {
         loginLog.record({ site: `chrome:${ch.profile}`, port: ch.port, status: "cookie_jar_wiped", source: "chrome-session-vault",
           detail: `live ${live.length} vs vault ${r.vault} (saved ${vault.saved_at}); Chrome started ${ch.started}; restored ${res.restored}/${res.tried} for ${res.sites.length} sites` });
         for (const s of res.sites) loginLog.record({ site: s, port: ch.port, status: "session_restored", source: "chrome-session-vault", detail: `restored from the vault saved ${vault.saved_at}` });
+        // The wipe row above counts as a failure until a success row follows it for the
+        // same site (lib/login-log.cjs summarize). Without one the profile would read as
+        // failing for good: the sign-in watch pages a wipe this sweep already repaired and
+        // reported, and a later real failure of the same kind is muted as already alerted.
+        // A restore that put nothing back stays failing.
+        if (res.restored > 0) loginLog.record({ site: `chrome:${ch.profile}`, port: ch.port, status: "session_restored", source: "chrome-session-vault", detail: `restored ${res.restored}/${res.tried} cookies` });
       }
       page(`🔐 Chrome :${ch.port} (${ch.profile}) lost its saved sign-ins (${live.length} cookies left of ${r.vault}; Chrome started ${ch.started}). ${DRY ? "Would restore" : `Restored ${r.restored ?? 0} cookies for ${(r.sites || []).length} sites`} from the session vault (saved ${vault.saved_at}).`);
     } else {

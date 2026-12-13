@@ -44,6 +44,20 @@ test("record marks observations as not attempts and summarize tracks failing", (
   assert.equal(s["linkedin.com"].failing, true);
 });
 
+// The session vault logs a wiped cookie jar for the profile (chrome:<profile>) and
+// restores it. The wipe row is a failure until a success row follows it, so the
+// vault writes one after a restore that put cookies back (bin/chrome-session-vault);
+// without it the profile stayed "failing" for good and the sign-in watch paged it.
+test("a wiped profile reads failing until a restore row follows it", () => {
+  L.record({ site: "chrome:p1", status: "cookie_jar_wiped", source: "chrome-session-vault", detail: "live 0 vs vault 3000; restored 3000/3000 for 500 sites" });
+  let s = Object.fromEntries(L.summarize(L.read()).map((x) => [x.site, x]));
+  assert.equal(s["chrome:p1"].failing, true);
+  L.record({ site: "chrome:p1", status: "session_restored", source: "chrome-session-vault", detail: "restored 3000/3000 cookies" });
+  s = Object.fromEntries(L.summarize(L.read()).map((x) => [x.site, x]));
+  assert.equal(s["chrome:p1"].failing, false);
+  assert.equal(s["chrome:p1"].failures, 1, "the wipe stays in the history");
+});
+
 test("old rows without a cause are classified on read", () => {
   fs.appendFileSync(process.env.JORI_LOGIN_LOG, JSON.stringify({ ts: new Date().toISOString(), site: "x.com", port: "9222", status: "captcha", detail: "" }) + "\n");
   const r = L.read().find((x) => x.site === "x.com");
