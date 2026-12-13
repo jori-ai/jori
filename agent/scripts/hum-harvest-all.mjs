@@ -358,6 +358,10 @@ async function main() {
     // held hostage by it.
     const timeout = ["art", "music", "screen", "dining", "crossref"].includes(t.name) ? 150000
       : t.name === "nearby" ? 75000
+      // email_followups hit the 15 s default 5 times on 12-08 and 12-11 and the
+      // lane was lost on those ticks; its cache_ttl_min (60) means the slow run
+      // is paid at most hourly.
+      : t.name === "email_followups" ? 45000
       : 15000;
     return runHarvester(t.name, resolveHarvesterPath(t), envelope, timeout, { preview });
   }));
