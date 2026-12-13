@@ -151,3 +151,19 @@ test("home: nights at home need no bed; a trip between two homes has no 'nowhere
   assert.equal(g.length, 1);
   assert.equal(g[0].date, "2027-03-30"); // the night of the 29th is spent flying home
 });
+
+test("one booking read twice is one booking: no two-places-to-stay, no clash with itself", () => {
+  const ok = londonOK();
+  const twice = [...ok, { ...ok[1], id: "Pimlico flat again", confirmation: "P1" }].map((r) => (r.kind === "hotel" ? { ...r, confirmation: "P1" } : r));
+  assert.deepEqual(check(twice).filter((i) => i.kind === "overlap"), []);
+  const dup = [...ok, { ...ok[0], id: "BA 208 copy" }];
+  assert.deepEqual(check(dup).filter((i) => i.kind === "clash" || i.kind === "tight_connection"), []);
+});
+
+test("a cancelled stay never counts, neither as a bed nor as a second one", () => {
+  const ok = londonOK();
+  const extra = { ...stay("Old flat", "2027-03-25T15:00:00+00:00", "2027-03-31T11:00:00+01:00", "London"), status: "cancelled" };
+  assert.deepEqual(check([...ok, extra]).filter((i) => i.kind === "overlap"), []);
+  const onlyCancelled = [ok[0], { ...ok[1], status: "cancelled" }, ok[2]];
+  assert.ok(check(onlyCancelled).some((i) => i.kind === "night_gap"));
+});
