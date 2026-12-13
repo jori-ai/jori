@@ -150,6 +150,7 @@ const HOLD = 3;
 const CHEAPER = 4;
 const MAX_SAMPLE_AGE_H = 6;     // older than this, the reading says nothing about now
 const MIN_RATE_SPAN_H = 20;     // a younger window is too short to rate (one nightly batch x the whole week): run
+const MAX_EDGE_GAP_H = 12;      // the sample feed thins out overnight: a base this far before the 24h edge still rates the day
 const CATCHUP_H = 12;           // a released job's ledger rows up to this long after its release are its catch-up run
 const MAX_CATCHUP_SHARE = 0.5;  // never discount more than half the growth: the scaling also shrinks unledgered usage
 const PACE_LOOKBACK_H = 24;     // pace = growth over the last day of the window
@@ -292,7 +293,16 @@ function reading(cfg) {
   let from = 0;
   for (let i = 1; i < s.length; i++) if (s[i].u < s[i - 1].u - RESET_DROP) from = i;
   const win = s.slice(from).filter((x) => x.resetsAt === last.resetsAt);
-  const base = win.find((x) => x.t >= last.t - PACE_LOOKBACK_H * 3600e3) || win[0];
+  const edgeT = last.t - PACE_LOOKBACK_H * 3600e3;
+  let base = win.find((x) => x.t >= edgeT) || win[0];
+  // The feed thins out overnight: when the first sample after the 24h edge leaves
+  // under MIN_RATE_SPAN_H to rate, the newest sample before the edge (same window,
+  // within MAX_EDGE_GAP_H of it) rates the day, instead of reading a hole in the
+  // samples as a young window and waving every held job through.
+  if ((last.t - base.t) / 3600e3 < MIN_RATE_SPAN_H) {
+    const before = win.filter((x) => x.t < edgeT && x.t >= edgeT - MAX_EDGE_GAP_H * 3600e3).pop();
+    if (before) base = before;
+  }
   const spanH = (last.t - base.t) / 3600e3;
   const util = last.u;
   const resets_at = new Date(resetMs).toISOString();

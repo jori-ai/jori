@@ -757,3 +757,40 @@ it("step-down: a job fork-models.json puts on Sonnet is priced from Sonnet, so i
   assert.match(r.json.reason, /no cheaper model below sonnet/);
   assert.equal(run(fx, ["status", "--json"]).json.jobs["improvement-plan"].plan, "hold");
 });
+
+// The sample feed thins out overnight. When the first sample after the 24h edge
+// left under 20h to rate, the brake read a hole in the samples as a young window,
+// failed open and waved every held job through (2026-12-13T08:52Z, week at 71%).
+it("overnight sample hole: rates the day from the newest sample before the 24h edge instead of failing open", () => {
+  // Edge = 2026-11-01T07:50Z. Nothing between 06:30 and 13:00 (the hole), so the first
+  // sample after the edge is 18.8h before the newest, under the 20h a day needs.
+  const fx = fixture({ points: [["2026-11-01T06:30:00Z", 0.40], ["2026-11-01T13:00:00Z", 0.46], ["2026-11-02T07:50:00Z", 0.62]] });
+  const r = run(fx, ["check", "improvement-plan", "--json"]);
+  assert.equal(r.rc, 3, r.out);
+  assert.equal(r.json.decision, "hold");
+  assert.ok(r.json.pace_per_day > 0.19 && r.json.pace_per_day < 0.23, `pace ${r.json.pace_per_day}`);
+  assert.ok(r.json.projected >= 0.95, `projected ${r.json.projected}`);
+});
+
+it("overnight sample hole: a sample more than 12h before the edge does not rate the day", () => {
+  const fx = fixture({ points: [["2026-10-31T18:00:00Z", 0.30], ["2026-11-01T13:00:00Z", 0.46], ["2026-11-02T07:50:00Z", 0.62]] });
+  const r = run(fx, ["check", "improvement-plan", "--json"]);
+  assert.equal(r.rc, 0, r.out);
+  assert.match(r.json.reason, /only 18\.8h of this window to rate/);
+});
+
+it("overnight sample hole: a sample from before the window's own reset never rates the day", () => {
+  // 0.90 -> 0.02 is a reset: the 06:30 sample belongs to the old window.
+  const fx = fixture({ points: [["2026-11-01T06:30:00Z", 0.90], ["2026-11-01T13:00:00Z", 0.02], ["2026-11-02T07:50:00Z", 0.30]] });
+  const r = run(fx, ["check", "improvement-plan", "--json"]);
+  assert.equal(r.rc, 0, r.out);
+  assert.match(r.json.reason, /only 18\.8h of this window to rate/);
+});
+
+it("overnight sample hole: with a full day of samples after the edge, an older sample is not used", () => {
+  const fx = fixture({ points: [["2026-11-01T07:00:00Z", 0.30], ...HOT] });
+  const r = run(fx, ["check", "improvement-plan", "--json"]);
+  assert.equal(r.rc, 3, r.out);
+  // The first sample after the edge (0.45 at 08:00) still sets the pace: ~0.21/day, not the ~0.35/day an 07:00 base would give.
+  assert.ok(r.json.pace_per_day > 0.2 && r.json.pace_per_day < 0.22, `pace ${r.json.pace_per_day}`);
+});
