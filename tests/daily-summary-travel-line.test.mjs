@@ -382,3 +382,76 @@ test("JORI_WALK_GAP_STEPS=0 restores the plain line", () => {
 });
 
 }
+
+// the drive into a stop held at wake is as long as the drive, not as long as the night: a late drive home
+// ends at the house at 00:41, the user sleeps there, and the house stop is drawn from the wake
+// (holdStartsAtWake); buildTravelLegs measured the leg to that held start ("Drove 7h 43m").
+{
+const resolve = require("../lib/resolve-day.js");
+const { buildTravelLegs } = resolve;
+const { holdStartsAtWake } = resolve._internal;
+
+const U = (hms) => Date.parse(`2026-12-01T${hms}Z`);
+const hm = (ms) => new Date(ms).toISOString().slice(11, 16);
+// a venue name the resolver guessed (a stop the user answered for is never held: sleepExempt)
+const SOURCE = "osm_overpass";
+
+function airport() {
+  return { id: "s-a", start: "00:00", end: "00:14", start_ts_ms: U("00:00:00"), end_ts_ms: U("00:14:00"),
+    place: { name: "The airport", source: SOURCE }, lat: 26.07, lon: -80.14 };
+}
+function house() {
+  return { id: "s-b", start: "00:41", end: "10:01", start_ts_ms: U("00:41:00"), end_ts_ms: U("10:01:00"),
+    place: { name: "The house", source: SOURCE }, lat: 25.88, lon: -80.18 };
+}
+// the night: asleep 02:35 to 07:56, the house the user slept at is still where they woke
+const asleep = { from_ms: U("02:35:00"), to_ms: U("07:56:00") };
+
+test("the drive home that ends before the night is the leg, not the hours to the morning", () => {
+  const a = airport();
+  const b = house();
+  const held = holdStartsAtWake([a, b], [], asleep);
+  assert.equal(held.length, 1);
+  assert.equal(b.start_held_at_wake, true);
+  assert.equal(b.start_before_wake_hold_ms, U("00:41:00"));
+  const [leg] = buildTravelLegs([a, b]);
+  assert.equal(leg.duration_min, 27);
+  assert.equal(leg.from, "s-a");
+  assert.equal(leg.to, "s-b");
+  // the stop itself is still drawn from the wake
+  assert.equal(hm(b.start_ts_ms), "07:56");
+});
+
+test("a held start whose earlier start lies before the last stop ended keeps the old measure", () => {
+  const a = airport();
+  const b = house();
+  b.start_ts_ms = U("00:10:00");
+  b.start = "00:10";
+  holdStartsAtWake([a, b], [], asleep);
+  assert.equal(b.start_before_wake_hold_ms, U("00:10:00"));
+  const [leg] = buildTravelLegs([a, b]);
+  assert.equal(leg.duration_min, 462);
+});
+
+test("a stop never held at wake is measured to its own start", () => {
+  const a = airport();
+  const b = house();
+  const [leg] = buildTravelLegs([a, b]);
+  assert.equal(leg.duration_min, 27);
+  b.start_ts_ms = U("08:30:00");
+  assert.equal(buildTravelLegs([a, b])[0].duration_min, 496);
+});
+
+test("the switch measures to the held start again", () => {
+  const a = airport();
+  const b = house();
+  holdStartsAtWake([a, b], [], asleep);
+  process.env.JORI_TRAVEL_LEG_HELD_ARRIVAL = "0";
+  try {
+    assert.equal(buildTravelLegs([a, b])[0].duration_min, 462);
+  } finally {
+    delete process.env.JORI_TRAVEL_LEG_HELD_ARRIVAL;
+  }
+});
+
+}
