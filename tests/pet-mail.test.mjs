@@ -93,7 +93,7 @@ test("no flight with the code yet → held, nothing created", () => {
   assert.match(p.held[0].reason, /no flight with this code/);
 });
 
-test("never joins the pet on a skipped trip (china-style), nor on a row the user marked not joining", () => {
+test("never joins the pet on a skipped trip, nor on a row the user marked not joining", () => {
   let p = planPetPush(sig("confirmed"), { existing: [row({ trip_id: "far26" })], cfg, now });
   assert.equal(p.send.length, 0);
   assert.match(p.skipped[0].reason, /not travelling on far26/);
