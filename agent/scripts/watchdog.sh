@@ -209,6 +209,11 @@ _incident_label() {
     gh-auth)                echo "gh (GitHub CLI) auth" ;;
     disk-low)               echo "${JORI_HOST_TITLE:-Host} free disk space" ;;
     disk-critical)          echo "${JORI_HOST_TITLE:-Host} free disk space (critical)" ;;
+    ws-ports-fast)          echo "window server Mach-port growth" ;;
+    ws-ports-high)          echo "window server Mach-port count" ;;
+    ws-ports-critical)      echo "window server Mach-port count (critical)" ;;
+    console-guard-gave-up)  echo "login session (console guard gave up rebooting)" ;;
+    console-guard-silent)   echo "console guard status" ;;
     *)  # The instance's own incident keys (_ext/watchdog-checks.sh), else the key.
         if declare -F _ext_incident_label >/dev/null && _ext_incident_label "$1"; then :; else echo "$1"; fi ;;
   esac
@@ -276,6 +281,13 @@ incident_clear() {
         # stale-code-watch flags only what it cannot fix itself (see "Stale code,
         # the rest"), so report the flag gone, never "auto-healed".
         stale-code-flag) how="stale-code-watch no longer flags any daemon or uncommitted code file (this check sees the flag gone, not what cleared it)" ;;
+        # The window-server port checks read the console guard's status and heal
+        # nothing themselves: report what the reading shows.
+        ws-ports-fast)   how="the window server's Mach-port count is no longer growing ${WATCHDOG_WS_PORTS_FAST_PER_H:-300}/h or more" ;;
+        ws-ports-high)   how="the window server holds under 150k Mach ports again" ;;
+        ws-ports-critical) how="the window server holds under 250k Mach ports again" ;;
+        console-guard-gave-up) how="a user is logged in at the console again" ;;
+        console-guard-silent)  how="the console guard is writing its status again" ;;
       esac
       notify "✅ Recovered: $(_incident_label "$key") is back to normal — $how, stable for 3 checks."
     elif [ -f "$INCIDENT_DIR/${key}.alerted" ]; then
@@ -2890,6 +2902,93 @@ if [ "$WATCH_ACTIVE" -gt 0 ] && [ -f "$WATCH_STATE" ]; then
     fi
   else
     incident_clear "watch-engine-stale" 2>/dev/null || true
+  fi
+fi
+
+# --- Window server Mach ports (console guard) ---
+# The window server keeps about one Mach port for every short-lived GUI client
+# (osascript, textutil, a headless Chrome...) even after the client exits. At
+# its port limit (305,834 on 2026-12-11) the kernel kills it, the login
+# session ends, and every LaunchAgent with it. The root console guard
+# (scripts/macos-console-guard) samples the count every 10 min into
+# ports-status and reboots on its own near the limit, but it cannot page. This
+# section pages from that file and from the guard's gave-up marker:
+#   ws-ports-fast          growth >= WATCHDOG_WS_PORTS_FAST_PER_H (300)/h over
+#                          the guard's 6h window: some job is starting a GUI
+#                          tool per item again                       -> ⚠️
+#   ws-ports-high          guard level high (>= 150k; it reboots 3-5am) -> ⚠️
+#   ws-ports-critical      guard level critical (>= 250k; it reboots now) -> 🔴
+#   console-guard-gave-up  the session is gone and two guard reboots brought
+#                          no session back: auto-login is broken      -> 🔴
+#   console-guard-silent   installed, but no status for an hour       -> ⚠️
+# Reads only; never acts. No guard installed (no plist): nothing to check.
+# An unknown or unparsed status is not counted and clears nothing.
+CG_PLIST="${WATCHDOG_CONSOLE_GUARD_PLIST:-/Library/LaunchDaemons/ai.jori.console-guard.plist}"
+CG_STATE="${WATCHDOG_CONSOLE_GUARD_STATE:-/var/db/jori-console-guard}"
+CG_FAST="${WATCHDOG_WS_PORTS_FAST_PER_H:-300}"
+[[ "$CG_FAST" =~ ^[0-9]+$ ]] || CG_FAST=300
+if [ -f "$CG_PLIST" ]; then
+  CG_NOW="${WATCHDOG_NOW:-$(date +%s)}"
+  CG_LINE="$(head -1 "$CG_STATE/ports-status" 2>/dev/null)"
+  CG_RE='^at=([0-9]+) level=([a-z]+) ports=([0-9]+|-) rate_per_h=(-?[0-9]+|-) pid=([0-9]+|-) top=(.*)$'
+  CG_AT="" CG_LEVEL="" CG_PORTS="" CG_RATE="" CG_TOP=""
+  if [[ "$CG_LINE" =~ $CG_RE ]]; then
+    CG_AT="${BASH_REMATCH[1]}" CG_LEVEL="${BASH_REMATCH[2]}" CG_PORTS="${BASH_REMATCH[3]}"
+    CG_RATE="${BASH_REMATCH[4]}" CG_TOP="${BASH_REMATCH[6]}"
+  fi
+  CG_HOST="${JORI_HOST_TITLE:-Host}"
+
+  if [ -z "$CG_AT" ] || [ $((CG_NOW - CG_AT)) -gt 3600 ]; then
+    ATTEMPT=$(incident_seen "console-guard-silent")
+    ISSUES="$ISSUES console-guard(silent)"
+    if [ "$ATTEMPT" -ge 2 ] && incident_should_alert "console-guard-silent"; then
+      notify "⚠️ ${CG_HOST} console guard has not written its status for over an hour (it should every 10 min), so the window-server port watch and the reboot after a lost login session may be off. Check: sudo launchctl print system/ai.jori.console-guard; tail /var/log/jori-console-guard.log"
+    fi
+  else
+    incident_clear "console-guard-silent"
+    case "$CG_LEVEL" in
+      critical)
+        # Like disk: a critical reading leaves ws-ports-high alone (still true).
+        ATTEMPT=$(incident_seen "ws-ports-critical")
+        ISSUES="$ISSUES ws-ports(critical)"
+        if [ "$ATTEMPT" -ge 2 ] && incident_should_alert "ws-ports-critical"; then
+          notify "🔴 ${CG_HOST} window server holds ${CG_PORTS} Mach ports, near the ~305k limit where macOS kills it and the login session ends. The console guard reboots now (at most once per 6h). Top holders: ${CG_TOP}"
+        fi
+        ;;
+      high)
+        incident_clear "ws-ports-critical"
+        ATTEMPT=$(incident_seen "ws-ports-high")
+        ISSUES="$ISSUES ws-ports(high)"
+        if [ "$ATTEMPT" -ge 2 ] && incident_should_alert "ws-ports-high"; then
+          notify "⚠️ ${CG_HOST} window server holds ${CG_PORTS} Mach ports (warning line 150k; macOS kills it near 305k, ending the login session). The console guard reboots between 3 and 5am to clear them. Top holders: ${CG_TOP}"
+        fi
+        ;;
+      ok|fast)
+        incident_clear "ws-ports-critical"
+        incident_clear "ws-ports-high"
+        ;;
+    esac
+    if [ "$CG_LEVEL" != unknown ]; then
+      if [ "$CG_RATE" != - ] && [ "$CG_RATE" -ge "$CG_FAST" ]; then
+        ATTEMPT=$(incident_seen "ws-ports-fast")
+        ISSUES="$ISSUES ws-ports(fast)"
+        if [ "$ATTEMPT" -ge 2 ] && incident_should_alert "ws-ports-fast"; then
+          notify "⚠️ ${CG_HOST} window server Mach ports growing fast: ${CG_PORTS} held, +${CG_RATE}/h over 6h. At ~305k macOS kills it and the login session ends. Usually a job starting a GUI tool (osascript, textutil, headless Chrome) per item. New clients: log show --last 1h --predicate 'process == \"WindowServer\" AND eventMessage CONTAINS \"New conn\"'"
+        fi
+      else
+        incident_clear "ws-ports-fast"
+      fi
+    fi
+  fi
+
+  if [ -f "$CG_STATE/gave-up" ]; then
+    ATTEMPT=$(incident_seen "console-guard-gave-up")
+    ISSUES="$ISSUES console-guard(gave-up)"
+    if [ "$ATTEMPT" -ge 2 ] && incident_should_alert "console-guard-gave-up"; then
+      notify "🔴 ${CG_HOST} login session is down and the console guard has stopped rebooting: two reboots brought no session back, so auto-login is broken. Everything that runs in the session (process manager, scheduled agents) stays down until someone logs in at the console or over Screen Sharing."
+    fi
+  else
+    incident_clear "console-guard-gave-up"
   fi
 fi
 

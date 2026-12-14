@@ -17,6 +17,8 @@ case "${1:-}" in
     if [ -f "$PLIST" ]; then echo "installed: $PLIST"; else echo "not installed"; fi
     echo "auto-login user: $(defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null || echo '(none: the guard stays idle)')"
     echo "console user: $(stat -f %Su /dev/console)"
+    echo "window server ports: $(cat /var/db/jori-console-guard/ports-status 2>/dev/null || echo "(no reading yet)")"
+    [ -f /var/db/jori-console-guard/gave-up ] && echo "GAVE UP rebooting: auto-login brought no session back twice"
     tail -5 /var/log/jori-console-guard.log 2>/dev/null || true
     exit 0 ;;
 esac
