@@ -1,0 +1,8 @@
+{
+ "id": "od-form-accepted",
+ "from": "Service Animal Forms Portal (SAFP) <svan@opendoorsnfp.com>",
+ "subject": "SAFP DOT Service Animal Form Accepted",
+ "date": "2026-06-17T13:58:21Z",
+ "body": " Untitled Document\n\n| |\n\n| |\n| |\n\n| DOT Service Animal Form Accepted | |\n\n| |\n| Hello PASSENGER NAME, |\n\n| |\n| *Service Animal ID Number: 0000000000-PET* PLEASE READ ALL OF THE FOLLOWING INFORMATION TO AVOID ANY DISRUPTION IN YOUR TRAVEL. Thank you for submitting your Department of Transportation (DOT) Service Animal Air Transportation form. *What's Next?* Now that you have an accepted DOT form on file, you will *only* need to complete a Travel Notification for your airline reservations in the future. Once you have submitted the Travel Notification, you will receive confirmation that it was submitted and another confirmation email once the airline has added your service animal to the reservation. |\n\n| |\n| Thank You |",
+ "expect": null
+}

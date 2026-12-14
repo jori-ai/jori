@@ -1,0 +1,14 @@
+{
+ "id": "od-in-progress-2026",
+ "from": "SAFP No Reply <noreply@opendoorsnfp.com>",
+ "subject": "Travel Notification Submitted - In Progress",
+ "date": "2026-11-17T17:24:40Z",
+ "body": " Untitled Document\n\n| |\n\n| |\n| |\n\n| Travel Notification Submitted - In Progress | |\n\n| |\n| Hello PASSENGER NAME, |\n\n| |\n| Please note - This email inbox is not monitored. Your Travel Notification QWERTY has been submitted. Once the airline has processed your Travel Notification, you will receive an email update. You can check the status of your Travel Notification by visiting the SAFP website and clicking the [View/Print Travel History](https://traveller-app.opendoorsnfp.com) button. Please Note: Open Doors Organization is not able to expedite this process or assist with any travel arrangements. You *must* contact your airline directly with any travel-related questions. |\n\n| |\n| Remember - you must submit a Travel Notification for every reservation code you have. To submit another Travel Notification, click the button below.. |\n\n| |\n| [Click Here](https://traveller-app.opendoorsnfp.com/search/service-animal-id?operation=travel_request_form&animalId=0000000000-Pet) |\n\n| |\n| Safe Travels! |\n\n| |\n| Thank You |",
+ "expect": {
+  "status": "requested",
+  "codes": [
+   "QWERTY"
+  ],
+  "carrier": null
+ }
+}

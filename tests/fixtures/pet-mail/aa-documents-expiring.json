@@ -1,0 +1,8 @@
+{
+ "id": "aa-documents-expiring",
+ "from": "American Airlines <no-reply@info.email.aa.com>",
+ "subject": "Your service animal documents status",
+ "date": "2026-06-14T22:41:54Z",
+ "body": " American Airlines\n\n| |\n| # Service animal documents expiring |\n\n| |\n| PASSENGER NAME |\n\n| |\n| | Service Animal ID: 12345678 |\n\n| |\n| One or more of the documents for your Service Animal ID is expiring soon. If you plan to travel again with your service animal, please submit current copies of the required forms. |\n| [ Submit updated forms → ](sac@aa.com?subject=Expired%20SVANDocs:%20SACCase#000000000000:%20TravelDate#07-01-2026:%20RecordLocator#LKJHGF) |",
+ "expect": null
+}

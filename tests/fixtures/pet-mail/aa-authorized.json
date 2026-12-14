@@ -1,0 +1,14 @@
+{
+ "id": "aa-authorized",
+ "from": "American Airlines <no-reply@info.email.aa.com>",
+ "subject": "Your service animal authorized for travel",
+ "date": "2026-06-30T21:13:10Z",
+ "body": " American Airlines\n\n| |\n| # Service animal authorized for travel |\n\n| |\n| Confirmation code: LKJHGF |\n\n| |\n| PASSENGER NAME |\n\n| |\n| | Service Animal ID: 12345678 |\n\n| |\n| You’re authorized to travel with your service animal on American Airlines. |\n| Keep in mind: |\n\n| * If your trip includes a flight on another airline, you must also contact the airline to authorize travel with your service animal. * If you are traveling outside the U.S. or to Hawaii, additional customs laws or destination-specific documents requirements may apply. * On the day of travel, bring a copy of your Department of Transportation (DOT) form and sanitation form if applicable. |\n| If you have questions, call us at 800-237-7976, 7 days a week from 6:00 am to 8:30pm CT. |\n| Thanks for choosing American Airlines. |\n| Please do not reply to this email address as it is not monitored. This email was sent to [ user@example.com.](#) |",
+ "expect": {
+  "status": "confirmed",
+  "codes": [
+   "LKJHGF"
+  ],
+  "carrier": null
+ }
+}
