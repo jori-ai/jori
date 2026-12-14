@@ -188,6 +188,66 @@ test("invoices: combined payments — an exact match wins, the invoice number de
   assert.equal(r.matches[0].invoice_number, "4");
 });
 
+// 2026-12-13: settling oldest-first let October's invoice take December's exact
+// $12,000 although the Nov 2 $37,000 (the user's invoice + another payee's) was free,
+// so November looked unpaid and the weekly review told the user to chase the
+// client. The claims of all the invoices are now chosen together (rule 2c).
+test("invoices: an old invoice does not take a late exact payment a newer invoice needs; the combined payment settles the old one", () => {
+  const I = (number, invoice_date, amount = 12000) => ({ number, invoice_date, amount, voided: false, in_scope: true });
+  const P = (id, date, amount, name = "CLIENT ACH") => ({ transaction_id: id, date, amount, name });
+  const invoices = [I("163", "2026-08-22"), I("164", "2026-09-22"), I("165", "2026-10-22"), I("166", "2026-11-22")];
+  const payments = [
+    P("aug17", "2026-08-17", 3674.15), P("aug24", "2026-08-24", 25000), P("aug31", "2026-08-31", 8325.85),
+    P("sep15", "2026-09-15", 20000), P("oct02", "2026-10-02", 12000, "CLIENT ACH PMT INFO:164"),
+    P("nov02", "2026-11-02", 37000), P("dec01", "2026-12-01", 12000),
+  ];
+  const r = reconcileInvoices({ invoices, payments, today: "2026-12-13", combinedPayments: true });
+  const by = Object.fromEntries(r.rows.map((x) => [x.number, x]));
+  for (const n of ["163", "164", "165", "166"]) assert.equal(by[n].status, "paid", n);
+  const via = (n) => r.matches.filter((m) => m.invoice_number === n).map((m) => m.plaid_transaction_id).sort();
+  assert.deepEqual(via("163"), ["aug17", "aug31"]);        // the two-part payment, not another payee's $25,000 on Aug 24
+  assert.deepEqual(via("164"), ["oct02"]);                 // the exact payment, not another payee's $20,000 on Sep 15
+  assert.deepEqual(via("165"), ["nov02"]);                 // the combined payment, 11 days after the invoice
+  assert.deepEqual(via("166"), ["dec01"]);                 // December's $12,000 pays November's invoice
+  assert.equal(by["165"].days_to_pay, 11);
+  assert.equal(by["166"].days_to_pay, 9);
+  assert.deepEqual(r.unmatched.map((u) => [u.transaction_id, u.amount]), [["aug24", 25000], ["sep15", 20000], ["nov02", 25000]]);
+  assert.equal(r.ambiguities.length, 0);
+  assert.ok(r.proof.ok);
+  assert.equal(r.proof.outstanding, 0);
+  assert.equal(r.search.capped, false);
+
+  // Without the combined-payment setting the old behaviour stands: October takes
+  // the $12,000 and November is open (nothing else could settle it).
+  const off = reconcileInvoices({ invoices, payments, today: "2026-12-13" });
+  assert.equal(off.rows.find((x) => x.number === "166").status, "late");
+
+  // With only the payments that exist on Dec 1 minus the $12,000, November is
+  // honestly open: no invented match.
+  const early = reconcileInvoices({ invoices, payments: payments.filter((p) => p.transaction_id !== "dec01"), today: "2026-12-13", combinedPayments: true });
+  assert.equal(early.rows.find((x) => x.number === "165").status, "paid");
+  assert.equal(early.rows.find((x) => x.number === "166").status, "late");
+
+  // A recorded answer still comes first, and the rest follows around it.
+  const rec = reconcileInvoices({ invoices, payments, today: "2026-12-13", combinedPayments: true, recorded: [{ invoice_number: "165", plaid_transaction_id: "nov02", amount: 12000, paid_on: "2026-11-02" }] });
+  assert.equal(rec.matches.find((m) => m.invoice_number === "165").basis, "recorded");
+  assert.equal(rec.rows.find((x) => x.number === "166").status, "paid");
+});
+
+test("invoices: fewest assumptions — when every invoice can be settled by exact payments, no combined payment is assumed; a search cap keeps a valid answer", () => {
+  const I = (number, invoice_date, amount = 12000) => ({ number, invoice_date, amount, voided: false, in_scope: true });
+  const P = (id, date, amount, name = "CLIENT ACH") => ({ transaction_id: id, date, amount, name });
+  const invoices = [I("1", "2026-09-22"), I("2", "2026-10-22")];
+  const payments = [P("a", "2026-10-02", 12000), P("b", "2026-11-02", 12000), P("big", "2026-10-05", 30000)];
+  const r = reconcileInvoices({ invoices, payments, today: "2026-11-10", combinedPayments: true });
+  assert.ok(r.matches.every((m) => m.basis.startsWith("rule:exact")), JSON.stringify(r.matches.map((m) => m.basis)));
+  assert.deepEqual(r.unmatched.map((u) => u.transaction_id), ["big"]);
+  // A cap far below what the search needs still returns a complete, balanced answer.
+  const capped = reconcileInvoices({ invoices, payments, today: "2026-11-10", combinedPayments: true, searchLimit: 1 });
+  assert.ok(capped.proof.ok);
+  assert.equal(capped.rows.length, 2);
+});
+
 test("invoices: flags name the configured label, else the run's, else a plain one", () => {
   const run = { run_at: "2026-07-10T00:00:00Z", report: { proof: { ok: true, invoiced: 5000, paid: 0, outstanding: 5000 }, rows: [{ number: "3", invoice_date: "2026-06-22", amount: 5000, open_amount: 5000, due_date: "2026-07-06", status: "late" }], ambiguities: [] } };
   assert.match(invoiceSection(run, "2026-07-10").flags[0].text, /^Client invoice 3/);
