@@ -1416,7 +1416,8 @@
     {
       "name": "city-events",
       "schedule": "40 7 * * *",
-      "schedule_human": "Daily at 7:40 AM",
+      "schedule_human": "Daily at 7:40 AM (launchd agent ai.claude.city-events, agent/launch-agents/ai.claude.city-events.plist; NOT cron)",
+      "scheduler": "launchd",
       "trigger_script": "agent/scripts/trigger-city-events.sh",
       "webhook_url": null,
       "webhook_task": null,
