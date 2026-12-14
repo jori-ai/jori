@@ -1,25 +1,48 @@
 #!/bin/bash
-# jori-console-guard — reboot an always-on Mac whose GUI login session ended.
+# jori-console-guard — keep an always-on Mac's GUI login session alive.
 #
 # Jori's process manager and scheduled agents are LaunchAgents in the
 # auto-login desktop session. When that session ends without a reboot (the
 # window server crashed, or someone logged out), macOS sits at the login
 # window and auto-login does NOT fire again: it only runs at boot. Everything
 # stays down until someone logs in by hand. This guard, a root LaunchDaemon run
-# every minute, reboots once the console has had no user for GRACE minutes, so
-# auto-login brings the session back.
+# every minute, does two things:
+#
+# 1. Console watch: reboots once the console has had no user for GRACE
+#    minutes, so auto-login brings the session back.
+# 2. Port watch: every PORT_EVERY seconds, records how many Mach ports the
+#    window server holds. The window server keeps about one port for every
+#    short-lived GUI client (osascript, textutil, a headless Chrome...) even
+#    after the client exits, and the kernel kills it at its port limit
+#    (305,834 ports on 2026-12-11, read from the crash code's low 24 bits),
+#    which ends the session. The guard writes a status line the user-level
+#    watchdog pages on (fast growth, high count), and reboots before the limit:
+#    at PORT_HIGH during the quiet hours, at PORT_CRIT at once, either only
+#    after PORT_CONFIRM consecutive readings over the line.
 #
 # Safe by default:
-#   - acts only when auto-login is configured (else a reboot lands on the same
-#     login window);
+#   - reboots only when auto-login is configured (else a reboot lands on the
+#     same login window);
 #   - waits BOOT_SETTLE seconds after boot for auto-login to finish;
-#   - at most one reboot per MIN_GAP hours, so a broken auto-login cannot loop.
+#   - at most one reboot per MIN_GAP hours;
+#   - after MAX_LOST console reboots with no session seen since, it stops
+#     rebooting (auto-login is broken; the watchdog pages) until a session is
+#     back;
+#   - an unreadable port count is never a reason to reboot.
+#
+# Files in STATE (root-owned, world-readable; the watchdog only reads them):
+#   ports-status   one line: at= level= ports= rate_per_h= pid= top=
+#                  level is ok | fast | high | critical | unknown
+#   ports.history  "epoch pid ports" per sample, last PORT_KEEP lines
+#   gave-up        present while the console watch has stopped rebooting
 #
 # Install: sudo scripts/macos-console-guard/install.sh   (docs/installer.md)
 # Log:     /var/log/jori-console-guard.log
 # Test:    JORI_CONSOLE_GUARD_DRY_RUN=1 JORI_CONSOLE_GUARD_STATE=/tmp/cg \
 #          JORI_CONSOLE_GUARD_LOG=/dev/stdout JORI_CONSOLE_GUARD_CONSOLE_USER=root \
-#          JORI_CONSOLE_GUARD_AUTOLOGIN=someone JORI_CONSOLE_GUARD_NOW=<epoch> <this>
+#          JORI_CONSOLE_GUARD_AUTOLOGIN=someone JORI_CONSOLE_GUARD_NOW=<epoch> \
+#          JORI_CONSOLE_GUARD_WS_PID=none <this>
+#          (WS_PID/WS_PORTS/TOP/HOUR override the readings; tests/console-guard.test.mjs)
 
 set -u
 STATE="${JORI_CONSOLE_GUARD_STATE:-/var/db/jori-console-guard}"
@@ -27,12 +50,164 @@ LOG="${JORI_CONSOLE_GUARD_LOG:-/var/log/jori-console-guard.log}"
 GRACE_MIN="${JORI_CONSOLE_GUARD_GRACE_MIN:-5}"
 MIN_GAP_H="${JORI_CONSOLE_GUARD_MIN_GAP_H:-6}"
 BOOT_SETTLE="${JORI_CONSOLE_GUARD_BOOT_SETTLE:-600}"
+MAX_LOST="${JORI_CONSOLE_GUARD_MAX_LOST:-2}"
 DRY_RUN="${JORI_CONSOLE_GUARD_DRY_RUN:-0}"
+PORT_EVERY="${JORI_CONSOLE_GUARD_PORT_EVERY:-600}"
+PORT_HIGH="${JORI_CONSOLE_GUARD_PORT_HIGH:-150000}"
+PORT_CRIT="${JORI_CONSOLE_GUARD_PORT_CRIT:-250000}"
+PORT_FAST_PER_H="${JORI_CONSOLE_GUARD_PORT_FAST_PER_H:-300}"
+PORT_RATE_WINDOW_H="${JORI_CONSOLE_GUARD_PORT_RATE_WINDOW_H:-6}"
+PORT_CONFIRM="${JORI_CONSOLE_GUARD_PORT_CONFIRM:-3}"
+PORT_KEEP="${JORI_CONSOLE_GUARD_PORT_KEEP:-1100}"
+PORT_RATE_SETTLE="${JORI_CONSOLE_GUARD_PORT_RATE_SETTLE:-3600}"  # no rate baseline this soon after boot
+QUIET_FROM="${JORI_CONSOLE_GUARD_QUIET_FROM:-3}"   # local hour, inclusive
+QUIET_TO="${JORI_CONSOLE_GUARD_QUIET_TO:-5}"       # local hour, exclusive
 
 log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"; }
+umask 022
 mkdir -p "$STATE" || exit 0
-
+now="${JORI_CONSOLE_GUARD_NOW:-$(date +%s)}"
+boot="${JORI_CONSOLE_GUARD_BOOT:-$(sysctl -n kern.boottime | sed -E 's/.*sec = ([0-9]+).*/\1/')}"
 autologin="${JORI_CONSOLE_GUARD_AUTOLOGIN-$(defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null)}"
+
+# Log at most once an hour per key (a held reboot is re-checked every minute).
+log_hourly() {
+  local key="$1"; shift
+  local noted
+  noted="$(cat "$STATE/noted-$key" 2>/dev/null || echo 0)"
+  [[ "$noted" =~ ^[0-9]+$ ]] || noted=0
+  if [ $((now - noted)) -ge 3600 ]; then
+    echo "$now" > "$STATE/noted-$key"
+    log "$@"
+  fi
+}
+
+# reboot_now <reason> [counter-file]: one reboot per MIN_GAP hours, whatever
+# asked for it. The counter file, if given, is incremented before shutdown runs.
+reboot_now() {
+  local last
+  last="$(cat "$STATE/last-reboot" 2>/dev/null || echo 0)"
+  [[ "$last" =~ ^[0-9]+$ ]] || last=0
+  if [ $((now - last)) -lt $((MIN_GAP_H * 3600)) ]; then
+    log_hourly held "$1, but this guard rebooted $(((now - last) / 60))m ago; holding (auto-login may be broken)"
+    return 1
+  fi
+  echo "$now" > "$STATE/last-reboot"
+  if [ -n "${2:-}" ]; then
+    local c; c="$(cat "$2" 2>/dev/null || echo 0)"; [[ "$c" =~ ^[0-9]+$ ]] || c=0
+    echo $((c + 1)) > "$2"
+  fi
+  rm -f "$STATE/since" "$STATE/noted-held" "$STATE/port-over"
+  log "$1; rebooting"
+  if [ "$DRY_RUN" = 1 ]; then
+    log "DRY RUN: would run /sbin/shutdown -r now"
+    return 0
+  fi
+  /sbin/shutdown -r now "jori-console-guard: $1"
+}
+
+# A port count as top prints it ("12288", "12288+", "150K", "1.2M") -> integer,
+# or nothing when it does not parse. Nothing is never acted on.
+parse_count() {
+  local raw="${1//[[:space:]]/}"
+  raw="${raw%[+-]}"
+  if [[ "$raw" =~ ^([0-9]+)$ ]]; then echo "${BASH_REMATCH[1]}"
+  elif [[ "$raw" =~ ^([0-9]+)(\.([0-9]))?([KM])$ ]]; then
+    local whole="${BASH_REMATCH[1]}" tenth="${BASH_REMATCH[3]:-0}" mult=1000
+    [ "${BASH_REMATCH[4]}" = M ] && mult=1000000
+    echo $(( whole * mult + tenth * mult / 10 ))
+  fi
+}
+
+write_status() {   # <level> <ports> <rate> <pid> <top>
+  printf 'at=%s level=%s ports=%s rate_per_h=%s pid=%s top=%s\n' "$now" "$1" "$2" "$3" "$4" "$5" \
+    > "$STATE/ports-status.tmp" && mv -f "$STATE/ports-status.tmp" "$STATE/ports-status"
+}
+
+port_watch() {
+  local last
+  last="$(cat "$STATE/port-last-sample" 2>/dev/null || echo 0)"
+  [[ "$last" =~ ^[0-9]+$ ]] || last=0
+  [ $((now - last)) -ge "$PORT_EVERY" ] || return 0
+  echo "$now" > "$STATE/port-last-sample"
+
+  local pid="${JORI_CONSOLE_GUARD_WS_PID-$(pgrep -x WindowServer 2>/dev/null | head -1)}"
+  if [ -z "$pid" ] || [ "$pid" = none ]; then
+    write_status unknown - - - "no WindowServer process"
+    return 0
+  fi
+  local raw="${JORI_CONSOLE_GUARD_WS_PORTS-$(top -l 1 -pid "$pid" -stats ports 2>/dev/null | tail -1)}"
+  local ports
+  ports="$(parse_count "$raw")"
+  if [ -z "$ports" ]; then
+    write_status unknown - - "$pid" "unparsed port reading: ${raw:0:40}"
+    log_hourly unparsed "port watch: could not read WindowServer's port count (got '${raw:0:40}'); no action"
+    return 0
+  fi
+
+  echo "$now $pid $ports" >> "$STATE/ports.history"
+  if [ "$(wc -l < "$STATE/ports.history")" -gt "$PORT_KEEP" ]; then
+    tail -n "$PORT_KEEP" "$STATE/ports.history" > "$STATE/ports.history.tmp" \
+      && mv -f "$STATE/ports.history.tmp" "$STATE/ports.history"
+  fi
+
+  # Growth over the window, from the oldest sample of this same WindowServer
+  # (a new pid is a restarted server: its count starts over). Needs at least
+  # three quarters of the window, so a short burst (a screen-sharing session
+  # adds several hundred at once) is never read as a fast leak, and no
+  # baseline from the first PORT_RATE_SETTLE after boot, while the login
+  # session and its apps are still connecting (that ramp is not a leak).
+  local window=$((PORT_RATE_WINDOW_H * 3600)) rate=- t0 p0 pid0
+  while read -r t0 pid0 p0; do
+    [ "$pid0" = "$pid" ] || continue
+    [ "$t0" -ge $((boot + PORT_RATE_SETTLE)) ] || continue
+    [ $((now - t0)) -le "$window" ] || continue
+    if [ $((now - t0)) -ge $((window * 3 / 4)) ]; then
+      rate=$(( (ports - p0) * 3600 / (now - t0) ))
+    fi
+    break
+  done < "$STATE/ports.history"
+
+  local level=ok
+  if [ "$ports" -ge "$PORT_CRIT" ]; then level=critical
+  elif [ "$ports" -ge "$PORT_HIGH" ]; then level=high
+  elif [ "$rate" != - ] && [ "$rate" -ge "$PORT_FAST_PER_H" ]; then level=fast
+  fi
+
+  local over=0
+  if [ "$level" = high ] || [ "$level" = critical ]; then
+    over="$(cat "$STATE/port-over" 2>/dev/null || echo 0)"
+    [[ "$over" =~ ^[0-9]+$ ]] || over=0
+    over=$((over + 1))
+    echo "$over" > "$STATE/port-over"
+  else
+    rm -f "$STATE/port-over"
+  fi
+
+  # Who holds the most ports right now, when there is something to explain.
+  local top=-
+  if [ "$level" != ok ]; then
+    top="$(printf '%s\n' "${JORI_CONSOLE_GUARD_TOP-$(top -l 1 -o ports -n 6 -stats pid,command,ports 2>/dev/null | tail -6)}" \
+      | awk 'NF>=3 && $1 ~ /^[0-9]+$/ {n=$NF; $1=""; $NF=""; gsub(/^ +| +$/, ""); printf "%s%s %s", (c++ ? ", " : ""), $0, n}')"
+    [ -n "$top" ] || top=-
+    log_hourly "port-$level" "port watch: WindowServer holds $ports Mach ports (level $level, ${rate}/h over ${PORT_RATE_WINDOW_H}h; top: $top)"
+  fi
+  write_status "$level" "$ports" "$rate" "$pid" "$top"
+
+  [ -n "$autologin" ] || return 0
+  [ "$over" -ge "$PORT_CONFIRM" ] || return 0
+  local hour="${JORI_CONSOLE_GUARD_HOUR:-$(date +%H)}"
+  hour=$((10#$hour))
+  if [ "$level" = critical ]; then
+    reboot_now "WindowServer holds $ports Mach ports (critical line $PORT_CRIT; the kernel kills it near 305k)"
+  elif [ "$level" = high ] && [ "$hour" -ge "$QUIET_FROM" ] && [ "$hour" -lt "$QUIET_TO" ]; then
+    reboot_now "WindowServer holds $ports Mach ports (over $PORT_HIGH; quiet-hours reboot to clear them)"
+  fi
+}
+
+port_watch
+
+# ── Console watch ──
 if [ -z "$autologin" ]; then
   rm -f "$STATE/since"
   exit 0
@@ -40,12 +215,10 @@ fi
 
 console="${JORI_CONSOLE_GUARD_CONSOLE_USER-$(stat -f %Su /dev/console 2>/dev/null)}"
 case "$console" in
-  ""|root|_mbsetupuser|loginwindow) ;;          # nobody logged in
-  *) rm -f "$STATE/since"; exit 0 ;;            # a session is up
+  ""|root|_mbsetupuser|loginwindow) ;;                          # nobody logged in
+  *) rm -f "$STATE/since" "$STATE/lost" "$STATE/gave-up"; exit 0 ;;   # a session is up
 esac
 
-now="${JORI_CONSOLE_GUARD_NOW:-$(date +%s)}"
-boot="${JORI_CONSOLE_GUARD_BOOT:-$(sysctl -n kern.boottime | sed -E 's/.*sec = ([0-9]+).*/\1/')}"
 [ $((now - boot)) -ge "$BOOT_SETTLE" ] || exit 0
 
 if [ ! -f "$STATE/since" ]; then
@@ -56,21 +229,15 @@ fi
 since="$(cat "$STATE/since" 2>/dev/null || echo "$now")"
 [ $((now - since)) -ge $((GRACE_MIN * 60)) ] || exit 0
 
-last="$(cat "$STATE/last-reboot" 2>/dev/null || echo 0)"
-if [ $((now - last)) -lt $((MIN_GAP_H * 3600)) ]; then
-  noted="$(cat "$STATE/held" 2>/dev/null || echo 0)"
-  if [ $((now - noted)) -ge 3600 ]; then
-    echo "$now" > "$STATE/held"
-    log "no user at the console for $(((now - since) / 60))m, but this guard rebooted $(((now - last) / 60))m ago; holding (auto-login may be broken)"
-  fi
+# Reboots that brought no session back: after MAX_LOST of them auto-login is
+# broken and another reboot changes nothing. Stop until a session is seen.
+lost="$(cat "$STATE/lost" 2>/dev/null || echo 0)"
+[[ "$lost" =~ ^[0-9]+$ ]] || lost=0
+if [ "$lost" -ge "$MAX_LOST" ]; then
+  [ -f "$STATE/gave-up" ] || echo "$now" > "$STATE/gave-up"
+  log_hourly gave-up "no user at the console for $(((now - since) / 60))m after $lost reboots that brought no session back; not rebooting again until someone logs in (auto-login is broken)"
   exit 0
 fi
 
-echo "$now" > "$STATE/last-reboot"
-rm -f "$STATE/since" "$STATE/held"
-log "no user at the console for $(((now - since) / 60))m; rebooting so auto-login ($autologin) restores the session"
-if [ "$DRY_RUN" = 1 ]; then
-  log "DRY RUN: would run /sbin/shutdown -r now"
-  exit 0
-fi
-/sbin/shutdown -r now "jori-console-guard: GUI login session lost"
+reboot_now "no user at the console for $(((now - since) / 60))m; auto-login ($autologin) should restore the session" "$STATE/lost"
+exit 0

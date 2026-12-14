@@ -59,7 +59,7 @@ The process manager only fills variables that are not already in its environment
 
 ## Watchdog
 
-`agent/scripts/watchdog.sh` runs every 2 minutes from cron and follows heal-then-alert: probe, self-heal, re-probe, and alert only when the heal demonstrably failed, with per-incident cool-downs (`./bin/jori watchdog` lists open incidents). Disk thresholds: `WATCHDOG_DISK_WARN_GIB` / `WATCHDOG_DISK_CRIT_GIB`. Your own checks go in `agent/scripts/_ext/watchdog-checks.sh` (contract in that dir's `.gitkeep`).
+`agent/scripts/watchdog.sh` runs every 2 minutes from cron and follows heal-then-alert: probe, self-heal, re-probe, and alert only when the heal demonstrably failed, with per-incident cool-downs (`./bin/jori watchdog` lists open incidents). Disk thresholds: `WATCHDOG_DISK_WARN_GIB` / `WATCHDOG_DISK_CRIT_GIB`. With the console guard installed (`docs/installer.md`) it also pages on the window server's Mach ports, read from the guard's `/var/db/jori-console-guard/ports-status`: growth of `WATCHDOG_WS_PORTS_FAST_PER_H` (300) an hour or more over 6 hours, a count over 150k (high) or 250k (critical), a guard that stopped rebooting because auto-login is broken, or a guard with no status for an hour. Your own checks go in `agent/scripts/_ext/watchdog-checks.sh` (contract in that dir's `.gitkeep`).
 
 ## What to monitor
 
