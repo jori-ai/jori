@@ -2921,13 +2921,17 @@ fi
 #   console-guard-gave-up  the session is gone and two guard reboots brought
 #                          no session back: auto-login is broken      -> 🔴
 #   console-guard-silent   installed, but no status for an hour       -> ⚠️
-# Reads only; never acts. No guard installed (no plist): nothing to check.
+# Reads only; never acts. No guard installed (no plist): nothing to check. An
+# installed guard from before the port watch (its root copy never mentions
+# ports-status; the repo copy is newer until someone reruns the sudo install):
+# nothing to read yet, so no "silent" page either.
 # An unknown or unparsed status is not counted and clears nothing.
 CG_PLIST="${WATCHDOG_CONSOLE_GUARD_PLIST:-/Library/LaunchDaemons/ai.jori.console-guard.plist}"
+CG_BIN="${WATCHDOG_CONSOLE_GUARD_BIN:-/usr/local/libexec/jori-console-guard}"
 CG_STATE="${WATCHDOG_CONSOLE_GUARD_STATE:-/var/db/jori-console-guard}"
 CG_FAST="${WATCHDOG_WS_PORTS_FAST_PER_H:-300}"
 [[ "$CG_FAST" =~ ^[0-9]+$ ]] || CG_FAST=300
-if [ -f "$CG_PLIST" ]; then
+if [ -f "$CG_PLIST" ] && grep -q ports-status "$CG_BIN" 2>/dev/null; then
   CG_NOW="${WATCHDOG_NOW:-$(date +%s)}"
   CG_LINE="$(head -1 "$CG_STATE/ports-status" 2>/dev/null)"
   CG_RE='^at=([0-9]+) level=([a-z]+) ports=([0-9]+|-) rate_per_h=(-?[0-9]+|-) pid=([0-9]+|-) top=(.*)$'

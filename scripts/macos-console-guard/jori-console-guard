@@ -59,6 +59,7 @@ PORT_FAST_PER_H="${JORI_CONSOLE_GUARD_PORT_FAST_PER_H:-300}"
 PORT_RATE_WINDOW_H="${JORI_CONSOLE_GUARD_PORT_RATE_WINDOW_H:-6}"
 PORT_CONFIRM="${JORI_CONSOLE_GUARD_PORT_CONFIRM:-3}"
 PORT_KEEP="${JORI_CONSOLE_GUARD_PORT_KEEP:-1100}"
+PORT_RATE_SETTLE="${JORI_CONSOLE_GUARD_PORT_RATE_SETTLE:-3600}"  # no rate baseline this soon after boot
 QUIET_FROM="${JORI_CONSOLE_GUARD_QUIET_FROM:-3}"   # local hour, inclusive
 QUIET_TO="${JORI_CONSOLE_GUARD_QUIET_TO:-5}"       # local hour, exclusive
 
@@ -66,6 +67,7 @@ log() { echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >> "$LOG"; }
 umask 022
 mkdir -p "$STATE" || exit 0
 now="${JORI_CONSOLE_GUARD_NOW:-$(date +%s)}"
+boot="${JORI_CONSOLE_GUARD_BOOT:-$(sysctl -n kern.boottime | sed -E 's/.*sec = ([0-9]+).*/\1/')}"
 autologin="${JORI_CONSOLE_GUARD_AUTOLOGIN-$(defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser 2>/dev/null)}"
 
 # Log at most once an hour per key (a held reboot is re-checked every minute).
@@ -152,10 +154,13 @@ port_watch() {
   # Growth over the window, from the oldest sample of this same WindowServer
   # (a new pid is a restarted server: its count starts over). Needs at least
   # three quarters of the window, so a short burst (a screen-sharing session
-  # adds several hundred at once) is never read as a fast leak.
+  # adds several hundred at once) is never read as a fast leak, and no
+  # baseline from the first PORT_RATE_SETTLE after boot, while the login
+  # session and its apps are still connecting (that ramp is not a leak).
   local window=$((PORT_RATE_WINDOW_H * 3600)) rate=- t0 p0 pid0
   while read -r t0 pid0 p0; do
     [ "$pid0" = "$pid" ] || continue
+    [ "$t0" -ge $((boot + PORT_RATE_SETTLE)) ] || continue
     [ $((now - t0)) -le "$window" ] || continue
     if [ $((now - t0)) -ge $((window * 3 / 4)) ]; then
       rate=$(( (ports - p0) * 3600 / (now - t0) ))
@@ -214,7 +219,6 @@ case "$console" in
   *) rm -f "$STATE/since" "$STATE/lost" "$STATE/gave-up"; exit 0 ;;   # a session is up
 esac
 
-boot="${JORI_CONSOLE_GUARD_BOOT:-$(sysctl -n kern.boottime | sed -E 's/.*sec = ([0-9]+).*/\1/')}"
 [ $((now - boot)) -ge "$BOOT_SETTLE" ] || exit 0
 
 if [ ! -f "$STATE/since" ]; then

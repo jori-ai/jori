@@ -45,7 +45,7 @@ function sectionSrc() {
 
 const NOW = 1_800_000_000;
 
-function ticker({ installed = true } = {}) {
+function ticker({ installed = true, guardVersion = "port-watch" } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "wd-cg-"));
   const bin = path.join(root, "bin");
   const home = path.join(root, "home");
@@ -55,6 +55,8 @@ function ticker({ installed = true } = {}) {
   fs.mkdirSync(path.join(home, "Dev/jori/data"), { recursive: true });
   const plist = path.join(root, "guard.plist");
   if (installed) fs.writeFileSync(plist, "<plist/>");
+  const guardBin = path.join(root, "jori-console-guard");
+  fs.writeFileSync(guardBin, guardVersion === "port-watch" ? "#!/bin/bash\n# writes ports-status\n" : "#!/bin/bash\n# console watch only\n");
   const send = path.join(bin, "send");
   fs.writeFileSync(send, '#!/bin/bash\nline=""; for a; do line="$line$a"$\'\\x1f\'; done; printf "%s\\n" "$line" >> "$STUB_LOG_DIR/sent"\n');
   fs.chmodSync(send, 0o755);
@@ -86,6 +88,7 @@ function ticker({ installed = true } = {}) {
         PATH: `${bin}:/usr/bin:/bin`, HOME: home, STUB_LOG_DIR: root,
         JORI_HOST_TITLE: "Server",
         WATCHDOG_CONSOLE_GUARD_PLIST: plist, WATCHDOG_CONSOLE_GUARD_STATE: state,
+        WATCHDOG_CONSOLE_GUARD_BIN: guardBin,
         WATCHDOG_NOW: String(NOW), ...env,
       },
     });
@@ -218,5 +221,12 @@ test("the guard giving up pages 🔴, and a session coming back recovers it", ()
     assert.deepEqual(t.tick().pages, [
       "✅ Recovered: login session (console guard gave up rebooting) is back to normal — a user is logged in at the console again, stable for 3 checks.",
     ]);
+  } finally { t.cleanup(); }
+});
+
+test("an installed guard from before the port watch: no 'silent' page while it awaits the sudo reinstall", () => {
+  const t = ticker({ guardVersion: "old" });
+  try {
+    for (let i = 0; i < 4; i++) assert.deepEqual(t.tick(), { issues: "", pages: [], args: [] });
   } finally { t.cleanup(); }
 });

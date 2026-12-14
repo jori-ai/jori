@@ -251,3 +251,15 @@ test("the history is capped", () => {
   assert.equal(h.file("ports.history").trim().split("\n").length, 40);
   h.done();
 });
+
+test("the login ramp after boot is not read as fast growth", () => {
+  const h = harness();
+  // From boot: 1,000 ports climbing to 9,000 over the first hour, then flat.
+  for (let i = 1; i <= 42; i++) {
+    const t = BOOT + i * 600;
+    h.run({ now: t, console: "someone", wsPid: WS, wsPorts: i <= 6 ? 1000 + i * 1333 : 9000 });
+  }
+  assert.equal(h.status().level, "ok");
+  assert.ok(h.status().rate === "-" || Number(h.status().rate) < 300, `rate ${h.status().rate}`);
+  h.done();
+});
