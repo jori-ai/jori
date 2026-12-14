@@ -1,0 +1,14 @@
+{
+ "id": "od-submitted-2024-org",
+ "from": "SAFP No Reply <noreply@opendoorsnfp.org>",
+ "subject": "Travel Notification Form Submission Successful",
+ "date": "2024-08-05T18:02:05Z",
+ "body": " Untitled Document\n\n| |\n\n| |\n| |\n\n| Travel Notification Successfully Submitted | |\n\n| |\n| Hello PASSENGER NAME, |\n\n| |\n| Please note - This email inbox is not monitored. Your Travel Notification ZXCVBN has been submitted successfully. Once the airline has processed your Travel Notification, you will receive an email confirming the airline has processed it. |\n\n| |\n| Thank You |",
+ "expect": {
+  "status": "requested",
+  "codes": [
+   "ZXCVBN"
+  ],
+  "carrier": null
+ }
+}

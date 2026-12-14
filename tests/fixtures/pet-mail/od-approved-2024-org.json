@@ -1,0 +1,14 @@
+{
+ "id": "od-approved-2024-org",
+ "from": "SAFP No Reply <noreply@opendoorsnfp.org>",
+ "subject": "Travel Notification is Approved",
+ "date": "2024-08-06T04:51:35Z",
+ "body": " Untitled Document\n\n| |\n\n| |\n| |\n\n| Your Notification of Travel with Your Service Animal Is Approved | |\n\n| |\n| Hello PASSENGER NAME, |\n\n| |\n| Please Note - This email inbox is not monitored. Your request to travel with your service animal PETNAME on Reservation ZXCVBN on JetBlue has been accepted. This approval is for the reservation as a whole so changes to the flight numbers or dates do not require a new approval. If this is a roundtrip reservation, the approval will apply to both flights. Remember that your dog must behave appropriately and that you may be asked during your travel to define the task or work your dog is trained to perform to assist with your disability. Please Note - Open Doors Organization is unable to assist in any way with your air travel plans. If you have any questions, please call your carrier directly at Alaska Air 1-800-503-0101 Allegiant 1-702-505-8888 JetBlue 1-855-232-5463 Sun Country 1-651-905-2737 Safe travels! |\n\n| |\n| Open Doors Organization |",
+ "expect": {
+  "status": "confirmed",
+  "codes": [
+   "ZXCVBN"
+  ],
+  "carrier": "JetBlue"
+ }
+}

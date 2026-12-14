@@ -1,0 +1,14 @@
+{
+ "id": "od-request-approved-2024",
+ "from": "SAFP No Reply <noreply@opendoorsnfp.org>",
+ "subject": "Request to Travel With Your Service Animal is Approved",
+ "date": "2024-02-11T02:46:07Z",
+ "body": " Untitled Document\n\n| |\n\n| |\n| |\n\n| Your Request to Travel with a Service Animal Is Approved | |\n\n| |\n| Hello PASSENGER NAME, |\n\n| |\n| Please Note - This email inbox is not monitored. Your request to travel with your service animal PETNAME on Reservation PLMOKN on JetBlue has been accepted. This approval is for the reservation as a whole so changes to the flight numbers or dates do not require a new approval. If this is a roundtrip reservation, the approval will apply to both flights. Remember that your dog must behave appropriately and that you may be asked during your travel to define the task or work your dog is trained to perform to assist with your disability. Please Note - Open Doors Organization cannot assist in any way with your air travel plans. |\n\n| |\n| Open Doors Organization |",
+ "expect": {
+  "status": "confirmed",
+  "codes": [
+   "PLMOKN"
+  ],
+  "carrier": "JetBlue"
+ }
+}
