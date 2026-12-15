@@ -165,7 +165,30 @@ test("a failure before work hands quota back to the existing retry path", async 
   await new Promise(setImmediate);
   assert.deepEqual(events.map(e=>e.type),["rate_limit_event","result"]);
   assert.equal(events[1].num_turns,1);
+  assert.equal(events[1].fallbackFailed, true);
   s.stop();
+});
+
+test("a quota refusal on listener startup never runs an empty task or holds the next turn", async () => {
+  const events = [];
+  let init = true, calls = 0;
+  const session = new QuotaFallback({cwd:dir, isChatInit:()=>init, isChatReply:()=>false},
+    {}, [], e=>events.push(e), async () => { calls++; return ok; });
+  try {
+    assert.equal(session.send("boot",false),false);
+    session.consume(limit);
+    session.consume(result);
+    await new Promise(setImmediate);
+    assert.equal(calls,0);
+    assert.deepEqual(events.map(e=>e.type),["result"]);
+    assert.equal(events[0].provider,"listener");
+    assert.ok(router.active());
+    init = false;
+    assert.equal(session.send("wake",true),true);
+    await new Promise(setImmediate);
+    assert.equal(calls,1);
+    assert.equal(events.at(-1).provider,"chatgpt");
+  } finally { session.stop(); }
 });
 
 test("one final answer goes through the original phone handler exactly once", async () => {

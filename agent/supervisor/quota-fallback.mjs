@@ -37,7 +37,8 @@ export class QuotaFallback {
   send(content, ready) {
     this.pending = null;
     if (typeof content === "string" && content.startsWith("/compact")) return false;
-    const turn = this.pending = { content, buffered: [], worked: false, chat: !!this.opts.isChatReply?.() };
+    const turn = this.pending = { content, buffered: [], worked: false,
+      chat: !!this.opts.isChatReply?.(), init: !!this.opts.isChatInit?.() };
     const active = router.active();
     if (!active || (!ready && this.opts.isChatReply)) return false;
     turn.info = active;
@@ -91,6 +92,15 @@ export class QuotaFallback {
     const { opts, env } = this;
     const signal = this.controller.signal;
     const session_id = opts.sessionId;
+    // Chat's init only starts the primary phone MCP listener. Claude has
+    // already done that before rejecting its first inference. There is no
+    // user work to retry, and a silent answer must not hold the chat queue.
+    if (t.init) {
+      await Promise.resolve();
+      if (!signal.aborted) this.publish({ type: "result", session_id, subtype: "success",
+        provider: "listener", result: "", num_turns: 1, total_cost_usd: 0, duration_ms: original?.duration_ms || 0 });
+      return;
+    }
     let acted = false;
     console.error("[subscription] Claude quota refused, trying ChatGPT for", opts.agentEnvId);
     try {
@@ -121,7 +131,7 @@ export class QuotaFallback {
       // The original refusal stays authoritative. Mark partial work explicitly
       // so neither dispatcher re-executes an action that may already have landed.
       this.publish({ type: "rate_limit_event", rate_limit_info: t.info });
-      this.publish({ ...original, type: "result", session_id, is_error: true, num_turns: partial ? 2 : 1, result: "" });
+      this.publish({ ...original, type: "result", session_id, fallbackFailed: true, is_error: true, num_turns: partial ? 2 : 1, result: "" });
     }
   }
 }

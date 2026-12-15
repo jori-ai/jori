@@ -61,6 +61,7 @@ import { makeStatelessExecutor } from "../core/stateless-executor.mjs";
 import * as forkQueue from "../core/fork-queue.mjs";
 import { ReplyDraftTracker } from "../../lib/reply-stream.mjs";
 import { installRoot, installTools } from "../../lib/root.cjs";
+import subscription from "../../lib/subscription-router.cjs";
 import { port as registryPort } from "../../lib/ports.cjs";
 import { underTestRunner } from "../../lib/load-env.js";
 const { instanceValue } = createRequire(import.meta.url)("../../lib/instance.cjs");
@@ -447,6 +448,7 @@ class ChatSupervisor {
       // Which agent-env lockdown entry applies (lib/agent-env.cjs).
       agentEnvId: this.args.agent || "chat",
       isChatReply: () => this.currentTurn?.source === "jori",
+      isChatInit: () => this.currentTurn?.source === "init",
       // No idle compaction for the long-running chat session (Claude Code
       // 2.1.299+ would otherwise compact it after ~54 idle minutes). Chat has its
       // own context guard; this is per supervisor session, so the user's own
@@ -1042,6 +1044,7 @@ class ChatSupervisor {
       if (this.dispatcher?.isHeld()) return;                   // usage-limit hold — nothing runs
       if (this.dispatcher?.inFlight) return;                  // mid-turn — wait
       if ((this.dispatcher?.queue?.length || 0) > 0) return;  // work queued — wait
+      if (subscription.active()) return; // Do not queue Claude maintenance ahead of fallback work.
       const ctx = this.contextTokens;
       const turns = this.state.data?.totalTurns || 0;
       const floor = this.floorSessionId === this.state.sessionId ? this.sessionFloorTokens : 0;
@@ -1282,6 +1285,7 @@ class ChatSupervisor {
     const until = rateLimitHoldUntil(info, now);
     this.quotaInfo = info;
     this.quotaOutage = true;
+    this.fallbackFailed = !!ev.fallbackFailed;
     this._holdForQuota(until);
     const item = this.dispatcher?.inFlight;
     const noWork = !!item && (ev.num_turns || 0) <= 1 && !t.toolUsed;
@@ -1316,7 +1320,7 @@ class ChatSupervisor {
     try {
       if (this.quotaOutage) {
         this.state.data.quotaOutage = {
-          holdUntil: this.quotaHoldUntil, info: this.quotaInfo,
+          holdUntil: this.quotaHoldUntil, info: this.quotaInfo, fallbackFailed: !!this.fallbackFailed,
           noticeSent: this.quotaNoticeSent, droppedNoticeSent: this.quotaDroppedNoticeSent,
           savedAt: new Date().toISOString(),
         };
@@ -1348,6 +1352,10 @@ class ChatSupervisor {
     this.quotaNoticeSent = !!saved.noticeSent;
     this.quotaDroppedNoticeSent = !!saved.droppedNoticeSent;
     // Never longer than any hold rateLimitHoldUntil can set, whatever the file says.
+    // A pre-fallback hold can strand the listener bootstrap on restart.
+    // Preserve the backoff when both providers already failed a real turn.
+    this.fallbackFailed = !!saved.fallbackFailed;
+    if (!this.fallbackFailed && subscription.active()) return;
     if (holdUntil > Date.now()) this._holdForQuota(Math.min(holdUntil, Date.now() + QUOTA_RESTORE_MAX_HOLD_MS));
     console.error(`[chat-supervisor] quota outage restored from session.json (hold until ${new Date(holdUntil).toISOString()}, notice ${this.quotaNoticeSent ? "already sent" : "not sent"}, set-aside notice ${this.quotaDroppedNoticeSent ? "already sent" : "not sent"})`);
     this.eventLog.append({ kind: "quota_restored", holdUntil: new Date(holdUntil).toISOString(), noticeSent: this.quotaNoticeSent, droppedNoticeSent: this.quotaDroppedNoticeSent });

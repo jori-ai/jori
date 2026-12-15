@@ -66,6 +66,7 @@ import {
   MIN_COMPACTABLE_TOKENS,
 } from "./context-guard.mjs";
 import { installRoot, installTools } from "../../lib/root.cjs";
+import subscription from "../../lib/subscription-router.cjs";
 import { BriefInjector, briefReady, refreshDetached } from "../../lib/memory-brief.mjs";
 
 const HOME = process.env.HOME;
@@ -1792,6 +1793,7 @@ class Supervisor {
       // Quota hold: nothing can run, and a /compact queued now would become
       // the post-hold probe — a turn that proves nothing about the limit.
       if (this.dispatcher?.isHeld()) return;
+      if (subscription.active()) return; // Do not queue Claude maintenance ahead of fallback work.
       const ctx = this.contextTokens;
       // Idle past the prompt-cache TTL: the next dispatch would re-write this
       // whole conversation cold, so start it fresh instead (context-guard.mjs
