@@ -91,6 +91,9 @@ PLAYBOOK_BODY=$(awk '
 ' "$JOB_MD")
 
 log "start (sonnet $EFFORT)"
+if [ -z "${CLAUDE_BIN:-}" ] && [ -x "$JORI_INSTALL_TOOLS/bin/subscription-model" ]; then
+  CLAUDE="$JORI_INSTALL_TOOLS/bin/subscription-model"
+fi
 {
   printf 'You are ALREADY running inside the protected job-run harness as a fresh, single-shot session for the weekly finance review. Do NOT call job-run or dispatch FINANCE REVIEW. Execute the playbook below from Step 0 to the end yourself, in this turn. NEVER run a Bash call in the background (no run_in_background, no trailing &): this session has no later turn, so a backgrounded call is silently lost.\n\n'
   printf '%s\n' "$PLAYBOOK_BODY"

@@ -13,6 +13,7 @@
 //                      (relative to the install, or absolute; a missing one is
 //                      skipped), e.g. a file another tracker renders the user's
 //                      verdicts on the places they visited into
+import subscriptionRouter from "../../../lib/subscription-router.cjs";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -39,7 +40,7 @@ function tasteFilesText() {
   }).filter(Boolean).join("\n\n");
 }
 const { MODELS } = createRequire(import.meta.url)("../../../lib/models.cjs");
-const CLAUDE = path.join(os.homedir(), ".local/bin/claude");
+const CLAUDE = subscriptionRouter.modelBinary();
 
 if (!(context?.tastes?.art || CFG.taste) || !CFG.default_city) {
   stampRun("art", false);

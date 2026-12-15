@@ -115,7 +115,7 @@ export function isQuotaRefusal(info) {
  * no-op with a flat total, which must never read as a refusal. Only ever asked about the first turn after a hold.
  */
 export function isSilentRefusal(ev, prevCost = null) {
-  if (!ev || (ev.num_turns || 0) > 1) return false;
+  if (!ev || ev.provider === "chatgpt" || (ev.num_turns || 0) > 1) return false;
   if (ev.terminal_reason === "api_error" || ev.terminal_reason === "blocking_limit") return true;
   if ((ev.num_turns || 0) !== 1) return false;
   const cost = Number(ev.total_cost_usd);
@@ -225,6 +225,7 @@ export class Dispatcher extends EventEmitter {
     });
 
     session.on("result", (ev) => {
+      if (ev.provider === "chatgpt") this.forgetSent(); // An ephemeral thread adds no playbook to Claude memory.
       const done = this.inFlight;
       // Resume-failure guard: `claude -p --resume <id>` for a session claude
       // never persisted emits a turns=0 result ("No conversation found with
@@ -271,7 +272,7 @@ export class Dispatcher extends EventEmitter {
       const probe = this._probing && !!done && done.source !== "context-guard";
       if (probe) this._probing = false;
       const prevCost = this._lastCost;
-      if (Number.isFinite(Number(ev?.total_cost_usd))) this._lastCost = Number(ev.total_cost_usd);
+      if (ev.provider !== "chatgpt" && Number.isFinite(Number(ev?.total_cost_usd))) this._lastCost = Number(ev.total_cost_usd);
       const refused = done && ((refusal && refusal.itemId === done.id) || (probe && isSilentRefusal(ev, prevCost)));
       if (probe && !refused) this._lastRefusalInfo = null;
       if (refused) {
@@ -444,15 +445,15 @@ export class Dispatcher extends EventEmitter {
     try {
       // Prepend the live-state preamble at send time only (item.content stays
       // clean). Fail-soft: a throwing/empty preamble sends the bare content.
-      let content = next.content;
+      let content = next.content, prefix = "";
       if (typeof content === "string" && content.startsWith("/compact")) this.forgetSent();
       const repeat = this._repeatOf(next);
       if (repeat) content = repeat.pointer;
       try {
         const pre = this.preamble(next);
-        if (pre) content = pre + content;
+        if (pre) { prefix = pre; content = pre + content; }
       } catch { /* preamble is best-effort — never block a dispatch */ }
-      this.session.send(content);
+      this.session.send(content, repeat ? prefix + next.content : undefined);
       if (repeat) this.emit("repeat_pointer", { item: next, of: repeat.of, savedChars: next.content.length - repeat.pointer.length });
       else this._rememberSent(next);
     } catch (err) {

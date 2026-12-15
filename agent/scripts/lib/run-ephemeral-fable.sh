@@ -124,6 +124,9 @@ cd "$CWD" || { rm -f "$OUT_TMP.prompt" "$OUT_TMP.local-rules"; exit 1; }
 # the installation locks forks down (lib/agent-env.sh, docs/agent-secrets.md).
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/agent-env.sh"
 jori_agent_env_cmd forks
+if [ -z "${CLAUDE_BIN:-}" ] && [ -x "$JORI_INSTALL_TOOLS/bin/subscription-model" ]; then
+  CLAUDE="$JORI_INSTALL_TOOLS/bin/subscription-model"
+fi
 ${AGENT_ENV_CMD[@]+"${AGENT_ENV_CMD[@]}"} "$CLAUDE" -p \
   --model "$MODEL" \
   --effort xhigh \

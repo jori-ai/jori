@@ -11,6 +11,7 @@
 // Result discipline (Conway + OpenCLAW): <=5 {title,url,snippet}, snippets
 // capped short — no full-article reproduction, minimal context cost.
 
+import subscriptionRouter from "../../lib/subscription-router.cjs";
 import { execFile } from "node:child_process";
 import { MODELS } from "../../lib/models.cjs";
 import { createRequire } from "node:module";
@@ -22,7 +23,7 @@ const SNIPPET_CAP = 400;
 function resolveClaudeBin() {
   return (
     process.env.CLAUDE_BIN ||
-    (process.env.HOME ? `${process.env.HOME}/.local/bin/claude` : null) ||
+    (process.env.HOME ? subscriptionRouter.modelBinary() : null) ||
     "claude"
   );
 }

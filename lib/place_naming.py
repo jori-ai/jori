@@ -586,7 +586,7 @@ EN_CALL_S = 8
 EN_CALLS_PER_RUN = 6
 PLACE_NAME_EN_CACHE = places_local.data_path(".cache", "place-name-english.json")
 MODELS_ENV = os.path.join(REPO, "agent", "config", "models.env")
-CLAUDE_BIN = os.environ.get("CLAUDE_BIN") or os.path.expanduser("~/.local/bin/claude")
+CLAUDE_BIN = os.environ.get("CLAUDE_BIN") or os.path.join(REPO, "bin", "subscription-model")
 EN_PROMPT = """You turn map labels into the English an English-speaking traveller would write in a diary. Each label is a place, street or area name printed by a map database, in any language or script; "kind" says which. For each label give:
 - "en": the name English speakers use for it. A place known by an English name gets it (הכותל המערבי -> Western Wall, העיר העתיקה -> Old City). Otherwise transliterate it into Latin letters, keeping its own name and translating only generic words such as cafe, market, park, stadium (קפה נמרוד -> Cafe Nimrod). A street or area keeps its own name, transliterated, never swapped for another word (שומרון -> Shomron, not Samaria). A label in Latin letters comes back exactly as given, unless it is a descriptive name in a language other than English (Archäologischer Park -> Archaeological Park). Never substitute a different place.
 - "is_name": false when the label is not a name at all, only a bare road number, code or postcode; otherwise true.

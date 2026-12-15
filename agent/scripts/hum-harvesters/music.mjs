@@ -12,6 +12,7 @@
 //                            words in them are not read as kernel-guard tokens
 //   home_sources             extra prompt text used only at home (editorial sources, groups to watch)
 // Off when there is neither a music profile nor extra_taste.
+import subscriptionRouter from "../../../lib/subscription-router.cjs";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -25,7 +26,7 @@ import { extractJsonObject } from "../../../lib/extract-json.mjs";
 const require = createRequire(import.meta.url);
 const BIN_DIR = require("../../../lib/root.cjs").installTools("bin");
 const { MODELS } = require("../../../lib/models.cjs");
-const CLAUDE = path.join(os.homedir(), ".local/bin/claude");
+const CLAUDE = subscriptionRouter.modelBinary();
 const CFG = localConfig("hum-music", { home_metro: "", home_label: "", extra_taste: "", home_sources: "" });
 if (!CFG.extra_taste && CFG.extra_taste_file) {
   try { CFG.extra_taste = fs.readFileSync(path.join(require("../../../lib/instance.cjs").localDir(), CFG.extra_taste_file), "utf8").trim(); } catch {}

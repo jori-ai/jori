@@ -446,6 +446,7 @@ class ChatSupervisor {
       unsetEnv: ["ANTHROPIC_API_KEY"],
       // Which agent-env lockdown entry applies (lib/agent-env.cjs).
       agentEnvId: this.args.agent || "chat",
+      isChatReply: () => this.currentTurn?.source === "jori",
       // No idle compaction for the long-running chat session (Claude Code
       // 2.1.299+ would otherwise compact it after ~54 idle minutes). Chat has its
       // own context guard; this is per supervisor session, so the user's own
@@ -1272,8 +1273,8 @@ class ChatSupervisor {
   // A turn the Max usage limit refused. Dispatch holds until the window resets
   // (+1 min). A turn that did no work goes back to the front of the queue
   // once; refused again on that retry, it is dropped, so nothing loops. One
-  // that called any tool is not re-run: it may have sent something. Never
-  // routed around the limit (Max-only, agent/CLAUDE.md).
+  // that called any tool is not re-run: it may have sent something. This path
+  // runs when the optional ChatGPT fallback did not finish the turn.
   _onQuotaRefusal(ev, t) {
     const now = Date.now();
     const last = this.quotaInfo;

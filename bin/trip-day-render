@@ -163,7 +163,7 @@ function resolve(stop, date) {
 // Only the WINNER is re-hosted. Candidates are fetched to a temp dir straight
 // from the Places media endpoint and thrown away, so this costs one upload, not
 // ten.
-const CLAUDE_BIN = process.env.CLAUDE_BIN || `${process.env.HOME}/.local/bin/claude`;
+const CLAUDE_BIN = process.env.CLAUDE_BIN || require("../lib/subscription-router.cjs").modelBinary();
 const MAX_CANDIDATES = 6;
 
 // Candidates come through the store (place-photo-store.js): each slot of a

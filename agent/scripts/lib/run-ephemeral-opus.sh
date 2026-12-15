@@ -187,7 +187,7 @@ if ! max_auth_check "$CLAUDE"; then
     echo "$(date '+%Y-%m-%d %H:%M:%S') [$JOB] REFUSED: not on the Max subscription ($MAX_AUTH_SUMMARY) (confirmed Max sign-in outage — watchdog.sh owns that page; not paged)" >> "$LOG"
   else
     echo "$(date '+%Y-%m-%d %H:%M:%S') [$JOB] REFUSED: not on the Max subscription ($MAX_AUTH_SUMMARY)" >> "$LOG"
-    "$HOME/Dev/jori/bin/jori-send-curl" --skip-precheck --channel system --observed-error "$MAX_AUTH_SUMMARY" \
+    "$JORI_INSTALL_TOOLS/bin/jori-send-curl" --skip-precheck --channel system --observed-error "$MAX_AUTH_SUMMARY" \
       "⚠️ $JOB refused to start: this run's \`claude auth status\` was not the Max subscription ($MAX_AUTH_SUMMARY), and these runs use nothing else. Nothing ran and nothing was billed. Remedy: sign Claude Code in to the Max account from a GUI session on ${JORI_HOST_LABEL:-the host}." >> "$LOG" 2>&1 || true
   fi
   exit "$MAX_AUTH_REFUSED_RC"
@@ -246,6 +246,9 @@ cd "$CWD" || { rm -f "$OUT_TMP.prompt" "$OUT_TMP.local-rules"; exit 1; }
 # the installation locks forks down (lib/agent-env.sh, docs/agent-secrets.md).
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/agent-env.sh"
 jori_agent_env_cmd forks
+if [ -z "${CLAUDE_BIN:-}" ] && [ -x "$JORI_INSTALL_TOOLS/bin/subscription-model" ]; then
+  CLAUDE="$JORI_INSTALL_TOOLS/bin/subscription-model"
+fi
 ${AGENT_ENV_CMD[@]+"${AGENT_ENV_CMD[@]}"} "$CLAUDE" -p \
   --model "$MODEL" \
   --effort "$EFFORT" \

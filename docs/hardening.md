@@ -2,15 +2,15 @@
 
 For a host running Jori around the clock. None of this is needed to try it.
 
-## Auth: Max only, fail-stop
+## Subscription authentication
 
-The agents run on a Claude Max login and nothing else ([`agent-auth-model.md`](agent-auth-model.md)):
+The agents default to a Claude Max login ([`agent-auth-model.md`](agent-auth-model.md)):
 
 - The supervisors spawn `claude -p` with `ANTHROPIC_API_KEY` removed from the child environment (`unsetEnv` in `agent/supervisor/claude-session.mjs`), so a key in `.env` can never make an agent bill per token.
 - Ephemeral forks (the weekly review, improvement plan, system-issue review) source `agent/scripts/lib/max-auth-guard.sh`, which clears every `ANTHROPIC_*` variable and refuses to start unless `claude auth status` reports a first-party Max login.
-- If Max is unavailable — expired login, quota, network — **Jori is down by design.** It alerts instead of routing around the failure. Re-login with `claude` on the host.
+- An expired login or network outage still stops agent work. For quota exhaustion only, an operator may opt into a private, host-bound ChatGPT login. Keep `~/.local/jori-codex/home` owner-only and outside the repository. The secret guard covers this directory.
 
-The single exception is the wiki's answer panel, which may fall back to the API under a monthly cap with its own key (`JORI_WIKI_API_KEY`, `lib/api-fallback.mjs`); leave the key unset, or set `WIKI_API_FALLBACK=0`, to keep everything on Max.
+The API exception is the wiki's answer panel, which may fall back to the API under a monthly cap with its own key (`JORI_WIKI_API_KEY`, `lib/api-fallback.mjs`); leave the key unset, or set `WIKI_API_FALLBACK=0`, to keep everything on Max.
 
 ## Outbound precheck
 

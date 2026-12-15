@@ -54,7 +54,7 @@ const BIN = installTools("bin");
 const DATA_DIR = installTools("data/trip-reservoir");
 const VERIFY_BIN = path.join(BIN, "trip-place-verify");
 const SEND_CURL_BIN = path.join(BIN, "jori-send-curl");
-const CLAUDE_BIN = process.env.CLAUDE_BIN || path.join(require("node:os").homedir(), ".local/bin/claude");
+const CLAUDE_BIN = process.env.CLAUDE_BIN || require("../lib/subscription-router.cjs").modelBinary();
 
 // Who travels and how, from trip-planning.json: `travellers` (the research
 // prompt's subject), `research_style` (lines for HOW THEY TRAVEL — what to

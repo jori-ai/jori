@@ -3042,7 +3042,7 @@ def _haiku_toolless(prompt, timeout=30):
         raise RuntimeError("JORI_MODEL_HAIKU missing from agent/config/models.env")
     env = {k: v for k, v in _agent_env("findme").items() if k not in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")}
     r = subprocess.run(
-        [os.path.expanduser("~/.local/bin/claude"), "-p", "--model", model, "--effort", "low",
+        [os.path.join(os.path.dirname(os.path.abspath(__file__)), "subscription-model"), "-p", "--model", model, "--effort", "low",
          "--tools", "", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
          "--setting-sources", "project", "--no-session-persistence", "--output-format", "text"],
         input=prompt, capture_output=True, text=True, timeout=timeout, env=env, cwd=tempfile.gettempdir(),

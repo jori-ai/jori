@@ -9,6 +9,8 @@
 //   s.send(text);                 // write user message, returns correlation-id string
 //   await s.stop();               // EOF stdin, wait for exit
 
+import { QuotaFallback } from "./quota-fallback.mjs";
+import router from "../../lib/subscription-router.cjs";
 import { spawn, spawnSync } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
@@ -347,6 +349,14 @@ export class ClaudeSession extends EventEmitter {
       // it unset the CLI leaves the literal in the path and the server (the
       // chat agent's phone-channel among them) never starts.
       if (!childEnv.JORI_HOME) childEnv.JORI_HOME = REPO_ROOT;
+      const publish = ev => {
+        this.emit("event", ev);
+        if (ev.type === "result") this.emit("result", ev);
+        if (ev.type === "rate_limit_event") this.emit("rate_limit", ev);
+      };
+      const fallback = this.fallback = this.opts.agentEnvId && router.enabled()
+        ? new QuotaFallback(this.opts, childEnv, [this.opts.mcpConfig, ...localMcpConfigs(this.opts)], publish)
+        : null;
       const child = spawn(bin, args, {
         cwd: this.opts.cwd,
         stdio: ["pipe", "pipe", "pipe"],
@@ -365,7 +375,13 @@ export class ClaudeSession extends EventEmitter {
         if (!line.trim()) return;
         let ev;
         try { ev = JSON.parse(line); } catch { return; }
-        this.emit("event", ev);
+        if (fallback?.consume(ev)) {
+          // Preserve the sample used by the usage graph and allowance brake.
+          // The dispatchers must not hold a turn still being handled.
+          if (ev.type === "rate_limit_event") this.emit("event", ev);
+          return;
+        }
+        publish(ev);
         if (ev.type === "system" && ev.subtype === "init") {
           this.ready = true;
           this.lastInit = ev;
@@ -376,8 +392,6 @@ export class ClaudeSession extends EventEmitter {
           }
           this.emit("ready", ev);
         }
-        if (ev.type === "result") this.emit("result", ev);
-        if (ev.type === "rate_limit_event") this.emit("rate_limit", ev);
       });
 
       child.stderr.on("data", (chunk) => {
@@ -391,12 +405,14 @@ export class ClaudeSession extends EventEmitter {
       });
 
       child.on("exit", (code, signal) => {
+        fallback?.stop();
         clearTimeout(spawnConfirmTimer);
         this.ready = false;
         this.emit("exit", { code, signal });
         if (!earlyExit) { earlyExit = true; reject(new Error(`child exited immediately (code=${code} signal=${signal})`)); }
       });
       child.on("error", (err) => {
+        fallback?.stop();
         clearTimeout(spawnConfirmTimer);
         earlyExit = true;
         reject(err);
@@ -416,13 +432,15 @@ export class ClaudeSession extends EventEmitter {
     return await spawnOnce(false);
   }
 
-  send(content) {
+  send(content, fullContent = content) {
     if (!this.child || this.child.exitCode !== null) throw new Error("session not running");
+    if (this.fallback?.send(fullContent, this.ready)) return;
     const frame = { type: "user", message: { role: "user", content } };
     this.child.stdin.write(JSON.stringify(frame) + "\n");
   }
 
   async stop({ timeoutMs = 10_000 } = {}) {
+    this.fallback?.stop();
     if (!this.child) return;
     // Already exited (normal exit OR via signal): nothing to wait for.
     // Previously only checked exitCode, which stays null after SIGKILL — that

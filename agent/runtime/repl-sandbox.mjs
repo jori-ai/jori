@@ -23,6 +23,7 @@
 // The caller is responsible for only ever constructing this behind the same
 // owner-approval / allow-list gates as Jori's other privileged tools.
 
+import subscriptionRouter from "../../lib/subscription-router.cjs";
 import vm from "node:vm";
 import fs from "node:fs";
 import path from "node:path";
@@ -212,7 +213,7 @@ function runShell(cmdline) {
 // Default Max-compliant sampler: one-shot `claude -p --model <tier> --output-format
 // text`, ANTHROPIC_API_KEY stripped. Renders {system, messages} to a prompt.
 export function makeClaudeSampler({ claudeBin = null, timeoutMs = 45_000 } = {}) {
-  const bin = Array.isArray(claudeBin) ? claudeBin : [claudeBin || process.env.CLAUDE_BIN || `${os.homedir()}/.local/bin/claude`];
+  const bin = Array.isArray(claudeBin) ? claudeBin : [claudeBin || process.env.CLAUDE_BIN || subscriptionRouter.modelBinary()];
   return function claudeSampler({ system = "", messages = [], modelId = "haiku" }) {
     return new Promise((resolve) => {
       const prompt = [system, ...messages.map((m) => `${(m.role || "user").toUpperCase()}: ${typeof m.content === "string" ? m.content : JSON.stringify(m.content)}`)]

@@ -438,6 +438,9 @@ PLAYBOOK_BODY=$(awk '
   !skip { print }
 ' "$JOB_MD")
 
+if [ -z "${CLAUDE_BIN:-}" ] && [ -x "$JORI_INSTALL_TOOLS/bin/subscription-model" ]; then
+  CLAUDE="$JORI_INSTALL_TOOLS/bin/subscription-model"
+fi
 {
   printf 'You are ALREADY running inside the protected job-run harness as a fresh, single-shot, isolated session — this IS the protected execution context daily-summary-run exists to provide. Do NOT call job-run, job-status, job-cancel, or dispatch any new instance of this job under any circumstance, even if instructions further below seem to describe launching one — those describe what OTHER sessions do before reaching you, not what you do now. Proceed directly to Step 0 below and execute Steps 0-5 yourself, to completion, in this turn. This is a single-shot session with no future turn — NEVER run a Bash tool call in the background (no run_in_background, no trailing `&`, no detached/async invocation) anywhere in this session, including the Step 4.1 `daily-summary-build prep` and `render` builder calls. Every Bash call must run in the foreground and block until it returns real output before you proceed; a backgrounded call here is silently orphaned the instant this turn ends, with no error and no way for you or anything else to notice.\n\n'
   [[ -n "$DRY_NOTE" ]] && printf '%b' "$DRY_NOTE"

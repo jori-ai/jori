@@ -1,3 +1,4 @@
+import { listenForReplies } from "../../lib/fallback-reply.mjs";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { MODELS } from "../../lib/models.cjs";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -268,7 +269,7 @@ mcp.setRequestHandler(ListToolsRequestSchema, async () => ({
   ],
 }));
 
-mcp.setRequestHandler(CallToolRequestSchema, async (request) => {
+async function phoneTool(request) {
   if (request.params.name === "reply") {
     let message;
     try {
@@ -527,7 +528,17 @@ mcp.setRequestHandler(CallToolRequestSchema, async (request) => {
   }
 
   return { content: [{ type: "text", text: "Unknown tool" }], isError: true };
-});
+}
+mcp.setRequestHandler(CallToolRequestSchema, phoneTool);
+
+// Only the supervisor's original subscriber may turn a fallback answer into
+// a reply. It uses exactly the same handler as a Claude reply tool call.
+if (process.env.JORI_PHONE_PRIMARY === "1" && process.env.JORI_REPLY_SOCKET && process.env.JORI_DISPATCH_URL) {
+  listenForReplies(process.env.JORI_REPLY_SOCKET, message => {
+    if (typeof message !== "string" || !message.trim()) throw Error("Empty reply");
+    return phoneTool({ params: { name: "reply", arguments: { message } } });
+  });
+}
 
 // --- Profiling ---
 

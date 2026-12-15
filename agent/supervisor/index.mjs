@@ -1110,14 +1110,17 @@ class Supervisor {
         const sid = info.result.session_id || this.state.sessionId;
         const cum = info.result.total_cost_usd ?? 0;
         const c = this.costCursor;
-        const fresh = c.sessionId !== sid || cum < c.cost;
+        // Ephemeral ChatGPT counters start at zero. Keep Claude's cumulative
+        // cursor untouched, or its next turn bills the whole session again.
+        const independent = info.result.provider === "chatgpt";
+        const fresh = independent || c.sessionId !== sid || cum < c.cost;
         const d = (cur, prev) => (fresh || cur < prev ? cur : cur - prev);
         const row = {
           cost: d(cum, c.cost), input: d(input, c.input), output: d(output, c.output),
           cacheRead: d(cacheRead, c.cacheRead), cacheCreate: d(cacheCreate, c.cacheCreate),
           webSearch: d(webSearch, c.webSearch),
         };
-        this.costCursor = { sessionId: sid, cost: cum, input, output, cacheRead, cacheCreate, webSearch };
+        if (!independent) this.costCursor = { sessionId: sid, cost: cum, input, output, cacheRead, cacheCreate, webSearch };
         this.eventLog.appendJobCost({
           dispatch_id: info.message?.id || null,
           short_id: shortId,

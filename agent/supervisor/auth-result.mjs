@@ -37,7 +37,7 @@ export const CHAT_AUTH_OFFLINE_REPLY =
 // past its first step qualifies, so a real multi-turn reply that happens to
 // quote "Failed to authenticate" is left alone.
 export function authFailureText(ev) {
-  if (!ev || typeof ev.result !== "string") return null;
+  if (!ev || ev.provider === "chatgpt" || typeof ev.result !== "string") return null;
   const text = ev.result.trim();
   if (!text || text.length > AUTH_RESULT_MAX_CHARS) return null;
   if (!AUTH_ERROR_RE.test(text)) return null; // lang-regex-ok: CLI error string, see AUTH_ERROR_RE

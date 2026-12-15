@@ -30,6 +30,7 @@
 //
 // Playbook: agent/ops-agent/jobs/watchlist-intro-email.md
 
+import subscriptionRouter from "../lib/subscription-router.cjs";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -172,7 +173,7 @@ For EACH title, run a web search for its critical reception, then write:
 Output ONE JSON object and nothing else:
 {"items":[{"id":<id>,"about":"...","reviews":"...","why":"..."}]}`;
   try {
-    const out = execFileSync(path.join(HOME, ".local/bin/claude"), [
+    const out = execFileSync(subscriptionRouter.modelBinary(), [
       "-p", "--model", MODELS.sonnet, "--effort", "low", "--allowedTools", "WebSearch", "--output-format", "text", prompt,
     ], { encoding: "utf8", timeout: 420000, maxBuffer: 4 * 1024 * 1024, stdio: ["ignore", "pipe", "ignore"], env: require("../lib/agent-env.cjs").modelEnv() });
     const json = out.slice(out.indexOf("{"), out.lastIndexOf("}") + 1);

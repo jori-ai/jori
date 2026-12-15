@@ -14,6 +14,7 @@
 // A read takes two to ten minutes. Nothing here holds an HTTP response open
 // for it: the route answers 202 at once, and the callback carries the answer.
 
+import subscriptionRouter from "../../lib/subscription-router.cjs";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -29,7 +30,7 @@ const loadModels = () => require("../../lib/models.cjs").MODELS;
 const recordCost = (args) => { try { require("../../lib/fork-cost-ledger.cjs").recordForkCost(args); } catch (e) { console.error(`[web-read] cost row not written: ${e.message}`); } };
 
 const HOME = process.env.HOME;
-const CLAUDE_BIN = process.env.CLAUDE_BIN || path.join(HOME, ".local/bin/claude");
+const CLAUDE_BIN = process.env.CLAUDE_BIN || subscriptionRouter.modelBinary();
 const WORK_DIR = installTools("data/web-read");
 const JOB_TIMEOUT_MS = 12 * 60 * 1000;
 const MAX_QUEUE = 6;

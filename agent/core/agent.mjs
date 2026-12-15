@@ -27,6 +27,7 @@
 // _sendWaiters resolve with the turn's assistant-text snapshot; subagents cannot
 // interrupt (kind rule).
 
+import subscriptionRouter from "../../lib/subscription-router.cjs";
 import { EventEmitter } from "node:events";
 import { spawn } from "node:child_process";
 import os from "node:os";
@@ -276,7 +277,7 @@ export function makeClaudeTextExecutor({ claudeBin = null, model = "haiku", time
 function resolveClaudeBin(claudeBin) {
   if (Array.isArray(claudeBin)) return claudeBin;
   if (typeof claudeBin === "string") return [claudeBin];
-  const fallback = process.env.CLAUDE_BIN || `${os.homedir()}/.local/bin/claude`;
+  const fallback = process.env.CLAUDE_BIN || subscriptionRouter.modelBinary();
   return [fallback];
 }
 

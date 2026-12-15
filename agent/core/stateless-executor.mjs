@@ -26,6 +26,7 @@
 // `spawnFn` and `renderPrompt` are injectable so the loop is unit-testable
 // without spawning a real `claude -p` (tests pass a fake spawnFn).
 
+import subscriptionRouter from "../../lib/subscription-router.cjs";
 import { spawn as nodeSpawn } from "node:child_process";
 import { MODELS } from "../../lib/models.cjs";
 import os from "node:os";
@@ -35,7 +36,7 @@ const { modelEnv } = createRequire(import.meta.url)("../../lib/agent-env.cjs");
 function resolveClaudeBin(claudeBin) {
   if (Array.isArray(claudeBin)) return claudeBin;
   if (typeof claudeBin === "string") return [claudeBin];
-  return [process.env.CLAUDE_BIN || `${os.homedir()}/.local/bin/claude`];
+  return [process.env.CLAUDE_BIN || subscriptionRouter.modelBinary()];
 }
 
 // Render one message's content (string | array of blocks) to text, keeping a
