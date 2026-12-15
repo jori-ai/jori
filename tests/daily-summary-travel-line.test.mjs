@@ -455,3 +455,69 @@ test("the switch measures to the held start again", () => {
 });
 
 }
+
+// --- a walk in a stop the email does not draw, inside a journey's gap, still prints ----------------
+// The case (synthetic places): an hour-long drive, the car left in a 9-minute unnamed dwell beside the office, a walk
+// round the block (1,000 steps), then the office. The dwell is too short to draw and the journey was the gap's whole
+// line, so the walk printed nowhere while the day's step count held it; the journey also ran on to the office's start.
+const { buildJourneys } = require("../lib/journeys.js");
+const render = require("../lib/daily-summary-render.js");
+const GTZ = "Etc/GMT+5";   // UTC-05:00 all year
+const gms = (hm) => Date.parse(`2026-12-05T${hm}:00-05:00`);
+const gtext = (html) => html.replace(/<[^>]+>/g, "").replace(/&amp;/g, "&").replace(/\s+/g, " ");
+function gstop(id, s, e, name, lat, lon, extra = {}) {
+  return { id, start: s, end: e, start_ts_ms: gms(s), end_ts_ms: gms(e), duration_min: Math.round((gms(e) - gms(s)) / 60000), lat, lon, tz: GTZ,
+    place: { name, source: "user_confirmed" }, companions: [],
+    provenance: { title: name, certainty: "known", title_kind: "venue", tier: "CONFIRMED" }, ...extra };
+}
+function parkedDayRender(over = {}) {
+  const B = [10.25, 20.2];
+  const stops = [gstop("s1", "00:05", "07:31", "Home", 10.0, 20.0),
+    gstop("k", "08:09", "08:18", null, B[0] + 0.0014, B[1], { place: { name: null, source: "unknown" }, provenance: { title: null, certainty: "none", title_kind: "unknown", tier: "WEAK_GUESS" } }),
+    gstop("s2", "08:22", "17:00", "Office", B[0], B[1])];
+  const legs = stops.slice(0, -1).map((a, i) => ({ from: a.id, to: stops[i + 1].id,
+    duration_min: Math.round((stops[i + 1].start_ts_ms - a.end_ts_ms) / 60000), distance_km: 10, mode: null }));
+  const spine = [{ type: "leg", id: "l0", mode: "driving", mode_uncertain: false, start_ms: gms("07:31"), end_ms: gms("08:09"), routed_m: 0, straight_m: 36000, geometry: "straight_line" }];
+  const j = buildJourneys({ date: "2026-12-05", dayStartMs: gms("00:00"), dayEndMs: gms("00:00") + 86400000, tz: GTZ, stops, legs, spine, bookings: [], segments: [], calendar: [] });
+  const steps = { walks: [{ kind: "in_stop", stop_id: "k", start_ms: gms("08:05"), end_ms: gms("08:17"), mins: 12, steps: 1000 }] };
+  return { date: "2026-12-05", tz: GTZ, tzs: [GTZ], stops, travel_legs: legs, calendar_busy: [], unmatched_calendar_events: [],
+    map_url: "https://example.test/map.png", path: { spine, stats: {} }, journeys: j.journeys, steps, ...over };
+}
+
+test("a walk held by a stop the email hides prints after the journey that spans it", () => {
+  const d = parkedDayRender();
+  assert.equal(d.journeys.length, 1);
+  assert.equal(d.journeys[0].parked_at, "k");
+  const t = gtext(render.buildSkeleton(d, {}));
+  assert.match(t, /Drive · Home to Office Arrives 8:09am · 38 min/);
+  // the part of the walk inside its own stop's window: the minutes before are the car's
+  assert.match(t, /Walk 8:09 to 8:17am · 8 min · 667 steps/);
+  assert.ok(t.indexOf("Arrives 8:09am") < t.indexOf("Walk 8:09") && t.indexOf("Walk 8:09") < t.indexOf("8:22am · Office"), t);
+});
+
+test("the markdown day carries the walk, and the header's miles count it once it has a distance", () => {
+  const d = parkedDayRender();
+  assert.match(render.buildMarkdown(d, {}), /\*Walk 8:09 to 8:17am · 8 min · 667 steps\*/);
+  // give the day a stride (a mapped walk block of 1,000 m over 1,250 steps: 0.8 m a step)
+  const withStride = parkedDayRender({ stops: [...parkedDayRender().stops,
+    { id: "w", start_ts_ms: gms("18:00"), end_ts_ms: gms("18:30"), excursion: { routed_m: 1000, steps: 1250 } }] });
+  const { printedWalkMeters, gapWalks } = render._internal;
+  const drawn = withStride.stops.filter(s => s.id !== "k" && s.id !== "w");
+  const w = gapWalks(withStride, drawn[0], drawn[1], drawn);
+  assert.equal(w.length, 1);
+  assert.ok(printedWalkMeters(withStride, drawn) >= 667 * 0.8 - 1, "the walk's metres reach the header's total");
+});
+
+test("a walk of a drawn stop, or one outside the gap, is not printed twice or out of place", () => {
+  const { gapWalks } = render._internal;
+  const d = parkedDayRender();
+  const drawn = d.stops.filter(s => s.id !== "k");
+  // filed under a stop that IS drawn: the stop's own list prints it
+  assert.equal(gapWalks({ ...d, steps: { walks: [{ ...d.steps.walks[0], stop_id: "s2" }] } }, drawn[0], drawn[1], drawn).length, 0);
+  // a walk whose stop lies outside this gap
+  assert.equal(gapWalks({ ...d, steps: { walks: [{ ...d.steps.walks[0], start_ms: gms("20:00"), end_ms: gms("20:12") }] } }, drawn[0], drawn[1], drawn).length, 0);
+  // off switch
+  const old = process.env.JORI_JOURNEY_GAP_WALKS;
+  process.env.JORI_JOURNEY_GAP_WALKS = "0";
+  try { assert.equal(gapWalks(d, drawn[0], drawn[1], drawn).length, 0); } finally { if (old === undefined) delete process.env.JORI_JOURNEY_GAP_WALKS; else process.env.JORI_JOURNEY_GAP_WALKS = old; }
+});
