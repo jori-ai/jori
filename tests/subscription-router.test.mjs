@@ -1,6 +1,6 @@
 import { test, beforeEach, afterEach } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { once } from "node:events";
 import os from "node:os";
 import path from "node:path";
@@ -246,4 +246,22 @@ test("the allowance governor frees held jobs on rejection and respects an explic
   assert.match(JSON.parse(r.stdout).reason,/ChatGPT/);
   write(state,JSON.stringify({answers:{review:{choice:"delay",resets_at:new Date(Date.now()+60000).toISOString()}}}));
   assert.equal(check().status,3);
+});
+
+test("the warm judge retries its refused call and routes already queued work", async () => {
+  const { WarmClaude } = await import("../lib/warm-claude.mjs");
+  let starts = 0;
+  const judge = new WarmClaude({model:"stub",spawnFn:() => {
+    starts++;
+    return spawn(process.execPath, ["-e", `process.stdin.once("data",()=>{
+      console.log(JSON.stringify(${JSON.stringify(limit)}));
+      console.log(JSON.stringify(${JSON.stringify(result)}));
+    });`]);
+  }});
+  try {
+    const answers = await Promise.all([judge.run("first"), judge.run("second")]);
+    assert.deepEqual(answers,["Answer: first","Answer: second"]);
+    assert.equal(starts,1);
+    assert.equal(calls(),"GG");
+  } finally { judge.close(); }
 });
