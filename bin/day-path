@@ -444,6 +444,41 @@ def walked_share(pts):
     return (walk / total) if total > 0 else 1.0
 
 
+HOLE_PACE_SHARE = 0.5      # holes must carry this share of a leg's metres AND of its time
+
+
+def hole_aware_kmh(seg):
+    """A leg's pace for moding: its median, raised to its holes' pace when the holes carry the leg.
+
+    median_kmh reads only the fix pairs the phone saw -- a pair that lands across a hole is skipped --
+    so a leg whose middle the phone did not see is moded by its slow ends: a 20.8 km drive with 94% of
+    its metres and 72% of its minutes in holes (the driveway and the car park were the only pairs seen,
+    2 km/h) was "walking", and its metres reached the walked total. A hole is real movement: the
+    straight line between its two fixes is the least the user covered in the time between them.
+
+    Only ever raises the pace, and only when the holes dominate the leg both ways (so a drive with the
+    phone silent followed by a long walk stays a walking leg, its walked metres scaled by walked_share),
+    and only from holes between two real fixes: an anchor's time is the visit row's, no pace to read.
+    JORI_LEG_HOLE_PACE=0 restores the median alone."""
+    med = seg.get("median_kmh")
+    if os.environ.get("JORI_LEG_HOLE_PACE") == "0":
+        return med
+    pts, holes = seg.get("pts") or [], seg.get("holes") or []
+    if len(pts) < 2 or not holes or sum(1 for p in pts if p.get("kind") == "fix") < 2:
+        return med
+    real = [h for h in holes
+            if h.get("i") is not None and pts[h["i"]].get("kind") != "anchor" and pts[h["i"] + 1].get("kind") != "anchor"]
+    span_s = (pts[-1]["t"] - pts[0]["t"]).total_seconds()
+    hole_s = sum((h["t1"] - h["t0"]).total_seconds() for h in real)
+    hole_m = sum(h["m"] for h in real)
+    total_m = seg.get("straight_m") or 0
+    if span_s <= 0 or hole_s <= 0 or total_m <= 0:
+        return med
+    if hole_s < HOLE_PACE_SHARE * span_s or hole_m < HOLE_PACE_SHARE * total_m:
+        return med
+    return round(max(med or 0.0, hole_m / 1000 / (hole_s / 3600)), 1)
+
+
 def walk_metres(matched_m, straight_m, pts):
     """The metres a walking leg covered, before walked_share scales them.
 
@@ -1618,6 +1653,8 @@ def build(date_str, tzname, rows, do_match=True, verbose=False, statements=None)
             for r in seg["runs"]:
                 if r["hole"] and r["t0"] == h["t0"]:
                     h["m"], h["straight"] = r["m"], False
+        # the pace every reader moding this leg (and the walked total) goes by
+        seg["median_kmh"] = hole_aware_kmh(seg)
 
     # --- 12. numbers, all from the same nodes -------------------------------------
     def seg_m(seg):

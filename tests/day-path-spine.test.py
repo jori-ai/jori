@@ -353,5 +353,131 @@ class RouteStreetNames(unittest.TestCase):
                          ["Main Street", "7th Avenue", "Avenue of the Arts", "Elm Street"])
 
 
+# --- a leg the phone mostly did not see is moded by its holes ---------------------
+# The case (synthetic places): the user drove 18 km. The phone logged the first minutes at the
+# driveway and the last at the car park (3 km/h) and little between: five-minute jumps of 4-5 km,
+# every one a hole. median_kmh reads only the pairs the phone saw, so it was the driveway's 3 km/h
+# and the spine called the whole leg "walking": its 18 km reached the walked total and, in
+# resolve-day, a 4.8 km/h crossing pace billed the stops either side for hours of "walking".
+# Now a leg the holes carry (most of its metres and most of its minutes) is moded by their pace.
+from datetime import timezone  # noqa: E402
+
+HP_T0 = datetime(2026, 12, 14, 23, 23, 0, tzinfo=timezone.utc)      # 18:23 on the day's clock (EST)
+HP_HOME = G(0.0, 0.0)
+HP_CAR_PARK = G(220.0, 18150.0)
+
+
+def hp_fix(sec, pos, acc=12.0, activity=None):
+    return dict(t=HP_T0 + timedelta(seconds=sec), lat=pos[0], lon=pos[1], acc=acc, kind="fix", activity=activity)
+
+
+def hp_drive_fixes():
+    """Seen: 3 minutes out of the driveway and 3 at the car park. Between them, only holes."""
+    seen_out = [hp_fix(120, G(120, 0)), hp_fix(180, G(170, 0)), hp_fix(240, G(220, 0))]
+    holes = [hp_fix(540, G(220, 4000)), hp_fix(840, G(220, 9000)), hp_fix(1140, G(220, 14000)), hp_fix(1440, G(220, 18000))]
+    seen_in = [hp_fix(1500, G(220, 18050)), hp_fix(1560, G(220, 18100)), hp_fix(1620, G(220, 18150))]
+    return seen_out + holes + seen_in
+
+
+def hp_anchor(sec, pos):
+    return dict(t=HP_T0 + timedelta(seconds=sec), lat=pos[0], lon=pos[1], acc=30, kind="anchor")
+
+
+def hp_seg_of(pts, holes, straight_m, median=None):
+    return dict(pts=pts, holes=holes, straight_m=straight_m,
+                median_kmh=median if median is not None else mod.median_kmh(pts))
+
+
+def hp_hole(pts, i, m):
+    return dict(i=i, t0=pts[i]["t"], t1=pts[i + 1]["t"], m=m, min=round((pts[i + 1]["t"] - pts[i]["t"]).total_seconds() / 60))
+
+
+class HoleAwarePace(unittest.TestCase):
+    def drive_seg(self):
+        pts = [hp_anchor(0, HP_HOME)] + hp_drive_fixes() + [hp_anchor(1800, HP_CAR_PARK)]
+        holes = [hp_hole(pts, 3, 4000), hp_hole(pts, 4, 5000), hp_hole(pts, 5, 5000), hp_hole(pts, 6, 4000)]
+        return hp_seg_of(pts, holes, sum(mod._dist(a, b) for a, b in zip(pts, pts[1:])))
+
+    def test_precondition_the_pairs_the_phone_saw_are_a_walkers(self):
+        seg = self.drive_seg()
+        self.assertLess(seg["median_kmh"], mod.WALK_PAIR_MAX_KMH, "the unfixed median calls this leg walking")
+        self.assertEqual(mod.leg_mode(seg["median_kmh"]), "walking")
+
+    def test_a_leg_the_holes_carry_takes_their_pace(self):
+        seg = self.drive_seg()
+        kmh = mod.hole_aware_kmh(seg)
+        self.assertGreaterEqual(kmh, 22, "18 km in 20 minutes of holes is a drive")
+        self.assertEqual(mod.leg_mode(kmh), "driving")
+
+    def test_a_drive_then_a_long_walk_stays_a_walk(self):
+        """One hole of 10 km in 15 minutes, then two hours on foot: the holes are a sliver of the leg."""
+        pts = [hp_anchor(0, HP_HOME), hp_fix(60, G(0, 100)), hp_fix(960, G(0, 10100))]       # the hole: 15 min, 10 km
+        pts += [hp_fix(960 + 600 * k, G(60 * k, 10100 + 700 * k)) for k in range(1, 13)]
+        pts += [hp_anchor(960 + 7200 + 60, G(720, 18500))]
+        seg = hp_seg_of(pts, [hp_hole(pts, 1, 10000)], sum(mod._dist(a, b) for a, b in zip(pts, pts[1:])))
+        self.assertEqual(mod.hole_aware_kmh(seg), seg["median_kmh"])
+        self.assertEqual(mod.leg_mode(mod.hole_aware_kmh(seg)), "walking")
+
+    def test_a_hole_by_an_anchor_is_no_pace(self):
+        """An anchor's time is a visit row's: the jump from it to the first fix reads no speed."""
+        pts = [hp_anchor(0, HP_HOME), hp_fix(600, G(0, 9000)), hp_fix(660, G(0, 9050)), hp_fix(720, G(0, 9100)), hp_anchor(1800, G(0, 9150))]
+        seg = hp_seg_of(pts, [hp_hole(pts, 0, 9000)], 9150)
+        self.assertEqual(mod.hole_aware_kmh(seg), seg["median_kmh"])
+
+    def test_it_only_raises_the_pace(self):
+        """Holes covering hours at a crawl (a phone left quiet) never lower a leg's pace."""
+        pts = [hp_anchor(0, HP_HOME), hp_fix(60, G(0, 100)), hp_fix(120, G(0, 160)), hp_fix(7320, G(0, 1160)), hp_fix(7380, G(0, 1210))]
+        seg = hp_seg_of(pts, [hp_hole(pts, 2, 1000)], 1210, median=4.0)
+        self.assertEqual(mod.hole_aware_kmh(seg), 4.0)
+
+    def test_a_leg_with_no_holes_or_with_one_fix_is_left_alone(self):
+        pts = [hp_anchor(0, HP_HOME), hp_fix(60, G(0, 100)), hp_fix(120, G(0, 160)), hp_anchor(180, G(0, 200))]
+        self.assertEqual(mod.hole_aware_kmh(hp_seg_of(pts, [], 200)), mod.median_kmh(pts))
+        one = [hp_anchor(0, HP_HOME), hp_fix(600, G(0, 9000)), hp_anchor(1200, G(0, 9100))]
+        self.assertEqual(mod.hole_aware_kmh(hp_seg_of(one, [hp_hole(one, 0, 9000)], 9100, median=None)), None)
+
+    def test_kill_switch(self):
+        old = os.environ.get("JORI_LEG_HOLE_PACE")
+        os.environ["JORI_LEG_HOLE_PACE"] = "0"
+        try:
+            seg = self.drive_seg()
+            self.assertEqual(mod.hole_aware_kmh(seg), seg["median_kmh"])
+        finally:
+            if old is None:
+                os.environ.pop("JORI_LEG_HOLE_PACE", None)
+            else:
+                os.environ["JORI_LEG_HOLE_PACE"] = old
+
+
+def hp_visit_row(i, start, end, pos, name):
+    return dict(id=f"v{i}", segment_type="visit", latitude=pos[0], longitude=pos[1], accuracy_m=15.0,
+                arrived_at=start.isoformat(), departed_at=end.isoformat(), activity="stationary",
+                place_name=name, place_type="address", city=None)
+
+
+def hp_fix_row(i, f):
+    return dict(id=f"f{i}", segment_type="transit", latitude=f["lat"], longitude=f["lon"], accuracy_m=f["acc"],
+                arrived_at=f["t"].isoformat(), departed_at=None, activity=f.get("activity") or "walking",
+                place_name=None, place_type="transit", city=None)
+
+
+class HoleDriveOnTheSpine(unittest.TestCase):
+    def test_the_spine_leg_of_a_mostly_hole_drive_is_driving(self):
+        """The whole path: home all afternoon, a drive the phone mostly did not see, the car park all evening."""
+        home_fixes = [hp_fix(-3600 * 4 + 1800 * k, (HP_HOME[0] + 0.00001 * k, HP_HOME[1])) for k in range(8)]
+        car_fixes = [hp_fix(1900 + 600 * k, G(220 + 3 * k, 18150)) for k in range(6)]
+        rows = [hp_fix_row(i, f) for i, f in enumerate(home_fixes + hp_drive_fixes() + car_fixes)]
+        rows.append(hp_visit_row(1, HP_T0 - timedelta(hours=4), HP_T0, HP_HOME, "Example Flat"))
+        rows.append(hp_visit_row(2, HP_T0 + timedelta(seconds=1800), HP_T0 + timedelta(hours=1, minutes=30), HP_CAR_PARK, "Example Car Park"))
+        day = mod.build("2026-12-14", "America/New_York", rows, do_match=False)
+        legs = [n for n in day["spine"] if n["type"] == "leg" and n["start_ms"] >= int(HP_T0.timestamp() * 1000) - 600_000
+                and n["mins"] >= 20]
+        self.assertTrue(legs, [(n["type"], n["id"], n.get("mins")) for n in day["spine"]])
+        leg = legs[0]
+        self.assertEqual(leg["mode"], "driving", leg)
+        self.assertEqual(leg["walked_m"], 0, "none of a drive is walked")
+        self.assertLess(day["stats"]["walked_km"], 1.0, "the miles walked in the header are not the drive's")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

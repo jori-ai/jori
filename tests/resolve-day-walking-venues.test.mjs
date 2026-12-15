@@ -523,3 +523,91 @@ test("a window whose only on-foot leg is mostly outside it is read as before, no
   );
   assert.equal(_internal.vehicleBracketed(drivingOnly, msS(W0), msS(W1)), false);
 });
+
+// --- a drive the phone mostly did not see is still a drive ---------------------------
+// The case (synthetic places): home until 18:23, dinner 18.3 km away from 19:22, the drive between
+// them seen only as holes (the map-matcher was down, so the day path carries no routed `legs`, only
+// the jumps between fixes). crossingPaceMPerH read legs alone, found none, and fell to the walking
+// floor: 297 minutes demanded for a 59-minute gap, and the reconciler took 211 minutes out of the
+// afternoon at home and cut the dinner to one minute. The holes say how fast the user could go:
+// 4 to 5 km in five minutes.
+
+const hpMs = (hhmm) => Date.parse(`2026-12-14T${hhmm}:00-05:00`);
+const HP_HOME = fakeAt(0, 0);
+const HP_DINNER = fakeAt(220, 18300);
+
+// A hpHole as day-path writes it: its bounding fixes' times and the metres between them.
+const hpHole = (t0, t1, m) => ({ start_ms: hpMs(t0), end_ms: hpMs(t1), m });
+
+// The drive: 18:25 to 18:59, every five minutes a jump of 4 to 5 km.
+function hpDriveHoles() {
+  return [hpHole("18:25", "18:30", 4000), hpHole("18:30", "18:35", 5000), hpHole("18:35", "18:40", 5000), hpHole("18:40", "18:45", 4000)];
+}
+
+const hpStop = (id, name, from, to, p, source) => ({
+  id, start: from, end: to, start_ts_ms: hpMs(from), end_ts_ms: hpMs(to),
+  duration_min: Math.round((hpMs(to) - hpMs(from)) / 60000),
+  lat: p.lat, lon: p.lon, pattern: "dwell",
+  place: { name, source, confidence: 0.9 }, photos: [], companions: [],
+});
+const hpHomeStop = () => hpStop("s-home", "Home Example", "14:03", "18:23", HP_HOME, "user_confirmed");
+const hpDinnerStop = () => hpStop("s-dinner", "Dinner Example", "19:22", "19:51", HP_DINNER, "osm_overpass");
+
+const hpNoLegs = (holes) => ({ segments: [{ legs: [], holes }] });
+
+test("holes with no routed legs give the pace he drove, not the walking floor", () => {
+  const pace = crossingPaceMPerH(hpNoLegs(hpDriveHoles()), hpMs("18:23"), hpMs("19:22"));
+  assert.ok(pace > RECONCILE_PACE_M_PER_H * 5, `expected a drive's pace, got ${pace} m/h`);
+  assert.ok(pace <= 130_000, `capped at ground speed, got ${pace}`);
+});
+
+test("a drive seen only as holes does not eat the stops either side of it", () => {
+  const stops = [hpHomeStop(), hpDinnerStop()];
+  const { adjustments } = reconcileStopTimeline(stops, hpNoLegs(hpDriveHoles()));
+  assert.equal(adjustments.length, 0, "59 minutes covers an 18 km drive: nothing to reconcile");
+  assert.equal(stops[0].end, "18:23");
+  assert.equal(stops[0].duration_min, 260);
+  assert.equal(stops[1].start, "19:22");
+  assert.equal(stops[1].duration_min, 29);
+});
+
+test("the same gap with no holes and no legs is still billed as a walk", () => {
+  // Evidence, not optimism: silence must not buy a hpStop a free pass.
+  assert.equal(crossingPaceMPerH(hpNoLegs([]), hpMs("18:23"), hpMs("19:22")), RECONCILE_PACE_M_PER_H);
+  const stops = [hpHomeStop(), hpDinnerStop()];
+  const { adjustments } = reconcileStopTimeline(stops, hpNoLegs([]));
+  assert.equal(adjustments.length, 1);
+  assert.ok(stops[0].duration_min < 260, "the earlier hpStop pays for a crossing nothing shows");
+});
+
+test("a slow hpHole is no evidence of a drive", () => {
+  // a phone left quiet for an hour 3 km on: 3 km/h, under the floor
+  const slow = [hpHole("18:30", "19:30", 3000)];
+  assert.equal(crossingPaceMPerH(hpNoLegs(slow), hpMs("18:23"), hpMs("19:22")), RECONCILE_PACE_M_PER_H);
+});
+
+test("a hpHole under a minute long is a deferred upload, not a speed", () => {
+  const artifact = [{ start_ms: hpMs("18:30"), end_ms: hpMs("18:30") + 20_000, m: 2000 }];
+  assert.equal(crossingPaceMPerH(hpNoLegs(artifact), hpMs("18:23"), hpMs("19:22")), RECONCILE_PACE_M_PER_H);
+});
+
+test("a hpHole outside the gap is not read", () => {
+  const elsewhere = [hpHole("21:00", "21:05", 5000)];
+  assert.equal(crossingPaceMPerH(hpNoLegs(elsewhere), hpMs("18:23"), hpMs("19:22")), RECONCILE_PACE_M_PER_H);
+});
+
+test("a glitch of 5 km in a minute is capped at ground speed", () => {
+  const glitch = [hpHole("18:30", "18:31", 5000)];
+  const pace = crossingPaceMPerH(hpNoLegs(glitch), hpMs("18:23"), hpMs("19:22"));
+  assert.equal(pace, 130_000);
+});
+
+test("JORI_CROSSING_HOLES=0 reads the routed legs alone", () => {
+  const old = process.env.JORI_CROSSING_HOLES;
+  process.env.JORI_CROSSING_HOLES = "0";
+  try {
+    assert.equal(crossingPaceMPerH(hpNoLegs(hpDriveHoles()), hpMs("18:23"), hpMs("19:22")), RECONCILE_PACE_M_PER_H);
+  } finally {
+    if (old === undefined) delete process.env.JORI_CROSSING_HOLES; else process.env.JORI_CROSSING_HOLES = old;
+  }
+});
