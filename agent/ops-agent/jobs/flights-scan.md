@@ -23,6 +23,8 @@ Since `last_scan_at` (minus an hour of overlap) in `data/flights-scan-state.json
 - Sender-domain sweeps for airlines, stays, car rentals, and everything else (`travel_domains`: rail, ferry, tour, ticket and table sites, agencies) — public defaults in `lib/flights-scan.mjs`; an installation adds its own with `extend_airline_domains` / `extend_stay_domains` / `extend_car_domains` / `extend_travel_domains` in `agent/local/config/flights-scan.json`.
 - **Never an English subject filter.** Confirmations arrive in Hebrew, Spanish, French… (an airline's non-English booking summary was silently dropped by an old `subject:(confirmation…)` filter). The domain sweep also catches cancellations in any language. When a new travel sender appears, add its domain to the config.
 
+With `discover_bookings: true` in the local flights-scan config, the scanner also searches incoming mail from every sender in each configured mailbox, including archived and promotional mail. Jev sees the subject, short snippet and attachment types after the local privacy exclusions. A likely or ambiguous event, lodging, transport, dining or booking update goes to the existing full parser. A verdict alone cannot write a booking. The scanner keeps separate per-mailbox discovery cursors, queued IDs and retries for failed previews. An explicit `--message` bypasses discovery.
+
 Already-processed message ids are skipped; at most 60 emails a run. Emails are read **oldest first**, so a later change to the same booking wins.
 
 ## Step 2.5 — TripIt first (code)
