@@ -788,3 +788,477 @@ test("a record set aside because its occurrence already fired stays aside, quiet
   assert.equal(calls.sent.length, 1);
   assert.equal(W.listEvents({ ruleId: AFTER.id }).filter((e) => e.kind === "trip_gone").length - before, 1, "set aside once, not every tick");
 });
+
+const alertEvent = {type:"email.received",subject_key:"email:abc123",summary:"Google Alert digest",
+  data:{message_id:"abc123",from:"Google Alerts <googlealerts-noreply@google.com>"}};
+const alertTime = Date.parse("2026-10-27T14:00:00Z");
+const listing = "The Acme Quartet live in Lisbon on June 1";
+function digest(results) {
+  return {headers:{from:alertEvent.data.from},message:{id:"abc123",payload:{headers:[
+    {name:"Authentication-Results",value:"mx.google.com; dmarc=pass header.from=google.com"},
+    {name:"From",value:alertEvent.data.from}
+  ]}},body:"=== Daily Digest [Acme Quartet] ===\r\n\r\n"+results.map(s=>s+"\r\n<https://www.google.com/url?url=https%3A%2F%2Fexample.com%2Fexample>\r\n\r\n").join("")+
+    "- - - - - - -\r\nAccount\r\n<https://www.google.com/alerts/remove?token=private>"};
+}
+function setupAlerts() {
+  reset();
+  W.upsertRule({id:"quartet",title:"Watch the Acme Quartet",recurrence:"each",
+    trigger:{kind:"event",listens:["email.*"],condition:"Acme Quartet live in Lisbon"},action:{notify:"A concert!"}});
+  W.spoolEvents([alertEvent]);
+}
+
+test("alerts exclude search headings, links, private account controls and unauthenticated mail",async()=>{
+  const {snippets}=await import("../lib/watch-alerts.mjs");
+  const mail=digest(["An unrelated headline",listing]);
+  assert.deepEqual(snippets(mail,"abc123"),["An unrelated headline",listing]);
+  assert.throws(()=>snippets(mail,"other"));
+  mail.message.payload.headers[0].value="mx.google.com; dmarc=fail header.from=google.com";
+  assert.throws(()=>snippets(mail,"abc123"));
+});
+
+test("mixed formats and unfinished results defer the whole digest",async()=>{
+  const {snippets}=await import("../lib/watch-alerts.mjs");
+  const mail=digest(["Other",listing]);
+  mail.body=mail.body.replace("<https://www.google.com/url?url=https%3A%2F%2Fexample.com%2Fexample>","<https://example.com/unknown>");
+  assert.deepEqual(snippets(mail,"abc123"),[null]);
+  const partial=digest(["Other"]);
+  partial.body=partial.body.replace("- - - - - - -","Unfinished\r\n- - - - - - -");
+  assert.deepEqual(snippets(partial,"abc123"),["Other",null]);
+});
+
+test("second opinion sees cancellations and ignores invented evidence", async()=>{
+  setupAlerts();
+  const cancelled="CANCELLED: "+listing;
+  const {deps,calls}=fakeDeps({gogJson:()=>digest([cancelled]),
+    alertJudge:async p=>{
+      if(p.includes("Look for relevant"))return {decisions:["no_match"],quote:"invented evidence"};
+      assert.ok(p.includes(cancelled));
+      assert.ok(!p.includes("invented evidence"));
+      return {decisions:["no_match"]};
+    }});
+  await W.tick({nowMs:alertTime,deps});
+  assert.equal(calls.judged.length+calls.sent.length+calls.asked.length,0);
+  assert.equal(W.getMatch("quartet",alertEvent.subject_key).verdict,"no_match");
+});
+
+test("malformed result selection retries, never caches a negative",async()=>{
+  setupAlerts();
+  const {deps,calls}=fakeDeps({gogJson:()=>digest([listing]),alertJudge:async()=>({decisions:[]})});
+  await W.tick({nowMs:alertTime,deps});
+  assert.ok(!W.getMatch("quartet",alertEvent.subject_key));
+  deps.alertJudge=async()=>({decisions:["match"]});
+  await W.tick({nowMs:alertTime+60000,deps});
+  assert.equal(calls.sent.length,1);
+});
+
+test("delivery blocks unchecked pre-upgrade matches even outside tick",async()=>{
+  setupAlerts();
+  const {deps,calls}=fakeDeps();
+  const {alertRevision}=await import("../lib/watch-alerts.mjs");
+  const base={...alertEvent,alertRevision:alertRevision(W.getRule("quartet"))};
+  const match={rule_id:"quartet",subject_key:alertEvent.subject_key,verdict:"match",detail:JSON.stringify(base)};
+  const blocked = async m=>assert.rejects(W.fire(W.getRule("quartet"),m,alertEvent,{deps}),/requires verification/);
+  await blocked(match);
+  for (const verdict of ["no_match","unclear"]) {
+    const detail=JSON.stringify({...base,alertVerdict:verdict});
+    await blocked({...match,detail,verdict});
+    await blocked({...match,detail});
+  }
+  const detail=JSON.stringify({...base,alertVerdict:"match"});
+  await blocked({...match,detail,rule_id:"another-rule"});
+  await blocked({...match,detail,subject_key:"email:elsewhere"});
+  await blocked({...match,detail:JSON.stringify({...base,alertVerdict:"match",data:{...alertEvent.data,message_id:"other"}})});
+  assert.equal(calls.sent.length,0);
+});
+
+test("read failure defers, late digest evidence can fire, no snippets in stored decisions", async()=>{
+  setupAlerts();
+  const {deps,calls}=fakeDeps({gogJson:()=>{throw Error("offline")},alertJudge:async p=>{
+    assert.ok(!p.includes("token=private"));
+    return {decisions:p.includes(listing)?["match"]:Array(32).fill("no_match")};
+  }});
+  await W.tick({nowMs:alertTime,deps});
+  assert.equal(calls.asked.length,0);
+  assert.equal(calls.sent.length,0);
+  deps.gogJson=()=>digest([...Array(32).fill("x ".repeat(1000)),listing]);
+  await W.tick({nowMs:alertTime+60000,deps});
+  assert.equal(calls.sent.length,1);
+  assert.ok(!W.getMatch("quartet",alertEvent.subject_key).detail.includes(listing));
+  assert.ok(!fs.readFileSync(W.PATHS.state,"utf8").includes(listing));
+});
+
+test("an older digest question is re-evaluated before waking the user",async()=>{
+  setupAlerts();
+  const {deps,calls}=fakeDeps({gogJson:()=>digest(["An unrelated newsletter"]),alertJudge:async()=>({decisions:["no_match"]})});
+  await W.tick({nowMs:alertTime,deps});
+  W.db().prepare("UPDATE watch_matches SET verdict='unclear',detail=? WHERE rule_id='quartet'").run(JSON.stringify({type:alertEvent.type,data:alertEvent.data}));
+  await W.tick({nowMs:alertTime+60000,deps});
+  assert.equal(calls.asked.length,0);
+  assert.equal(W.getMatch("quartet",alertEvent.subject_key).verdict,"no_match");
+});
+
+test("a rejected first result cannot hide another verified listing in the same batch", async()=>{
+  setupAlerts();
+  const {deps,calls}=fakeDeps({gogJson:()=>digest(["An unrelated headline",listing]),
+    alertJudge:async p=>{
+      assert.ok(p.includes(listing));
+      return {decisions:["no_match","match"]};
+    }});
+  await W.tick({nowMs:alertTime,deps});
+  assert.equal(calls.sent.length,1);
+  assert.equal(calls.asked.length,0);
+});
+
+test("large alerts respect the tick call cap, resume and defer malformed verification", async()=>{
+  setupAlerts();
+  let count=0;
+  const {deps,calls}=fakeDeps({gogJson:()=>digest([...Array(128).fill("Other listing"),listing]),
+    alertJudge:async p=>{
+      count++;
+      if(!p.includes(listing)) return {decisions:Array(32).fill("no_match")};
+      return {decisions:[count===10?"bad":"unclear"]};
+    }});
+  await W.tick({nowMs:alertTime,deps});
+  assert.equal(count,4);
+  await W.tick({nowMs:alertTime+60000,deps});
+  assert.equal(count,8);
+  await W.tick({nowMs:alertTime+120000,deps});
+  assert.equal(count,10);
+  assert.equal(calls.asked.length,0);
+  assert.equal(calls.sent.length,0);
+  await W.tick({nowMs:alertTime+180000,deps});
+  assert.equal(calls.asked.length,1);
+  assert.equal(count,12);
+});
+
+test("a disagreement is retried without firing or caching a miss",async()=>{
+  setupAlerts();
+  const {deps,calls}=fakeDeps({gogJson:()=>digest([listing]),
+    alertJudge:async p=>({decisions:[p.includes("Look for relevant")?"no_match":"match"]})});
+  await W.tick({nowMs:alertTime,deps});
+  assert.ok(!W.getMatch("quartet",alertEvent.subject_key));
+  assert.equal(calls.asked.length+calls.sent.length,0);
+  deps.alertJudge=async()=>({decisions:["match"]});
+  await W.tick({nowMs:alertTime+60000,deps});
+  assert.equal(calls.sent.length,1);
+});
+
+test("multiple sections parse, imitated separators cannot silently remove a result",async()=>{
+  const {snippets}=await import("../lib/watch-alerts.mjs");
+  const mail=digest(["Other"]);
+  mail.body+="\n"+digest([listing]).body;
+  assert.deepEqual(snippets(mail,"abc123"),["Other",listing]);
+  for(const fake of ["=== Another heading ===","- - - - - -"]) {
+    assert.deepEqual(snippets(digest(["Other",fake,listing]),"abc123"),fake.startsWith("===")?["Other",null,listing]:["Other",fake,listing]);
+  }
+});
+
+test("conflicting early judgments cannot hide a later verified match",async()=>{
+  setupAlerts();
+  const {deps,calls}=fakeDeps({gogJson:()=>digest([...Array(32).fill("Other"),listing]),
+    alertJudge:async p=>({decisions:p.includes(listing)?["match"]:
+      Array(32).fill(p.includes("Look for relevant")?"no_match":"unclear")})});
+  await W.tick({nowMs:alertTime,deps});
+  assert.equal(calls.sent.length,1);
+  assert.equal(calls.asked.length,0);
+});
+
+test("a returning message with a legacy negative can still match",async()=>{
+  setupAlerts();
+  const {deps,calls}=fakeDeps({gogJson:()=>digest([listing]),alertJudge:async()=>({decisions:["no_match"]})});
+  await W.tick({nowMs:alertTime,deps});
+  W.db().prepare("UPDATE watch_matches SET detail=? WHERE rule_id='quartet'").run(JSON.stringify(alertEvent));
+  W.spoolEvents([alertEvent]);
+  deps.alertJudge=async()=>({decisions:["match"]});
+  await W.tick({nowMs:alertTime+60000,deps});
+  assert.equal(calls.sent.length,1);
+});
+
+test("a wrapped heading must terminate before a separate result block",async()=>{
+  const {snippets}=await import("../lib/watch-alerts.mjs");
+  const mail=digest([listing]);
+  mail.body=mail.body.replace("] ===","]\n===");
+  assert.deepEqual(snippets(mail,"abc123"),[listing]);
+  mail.body=mail.body.replace("===\r\n\r\n","===\r\nHidden text\r\n\r\n");
+  assert.deepEqual(snippets(mail,"abc123"),[null]);
+});
+
+test("a retried batch discards any later uncertainty before reconsideration",async()=>{
+  setupAlerts();
+  let count=0;
+  const {deps,calls}=fakeDeps({gogJson:()=>digest(Array(33).fill("Other")),
+    alertJudge:async()=>{
+      count++;
+      if(count===3||count===4)return {decisions:["unclear"]};
+      return {decisions:Array(count>6?1:32).fill(count===1?"match":"no_match")};
+    }});
+  await W.tick({nowMs:alertTime,deps});
+  assert.ok(!W.getMatch("quartet",alertEvent.subject_key));
+  await W.tick({nowMs:alertTime+60000,deps});
+  assert.equal(count,8);
+  assert.equal(calls.asked.length+calls.sent.length,0);
+  assert.equal(W.getMatch("quartet",alertEvent.subject_key).verdict,"no_match");
+});
+
+test("ambiguous senders cannot use ordinary email matching or authenticate as an alert",async()=>{
+  const {snippets,googleAlert}=await import("../lib/watch-alerts.mjs");
+  const mail=digest([listing]);
+  mail.headers.from="another@example.com, "+mail.headers.from;
+  assert.ok(googleAlert({...alertEvent,data:{from:mail.headers.from}}));
+  assert.throws(()=>snippets(mail,"abc123"));
+  mail.headers.from=alertEvent.data.from;
+  mail.message.payload.headers.push({name:"From",value:mail.headers.from});
+  assert.throws(()=>snippets(mail,"abc123"));
+});
+
+test("editing a watch invalidates held decisions at delivery and on retry",async()=>{
+  setupAlerts();
+  const {deps,calls}=fakeDeps({gogJson:()=>digest([listing]),alertJudge:async()=>({decisions:["match"]})});
+  await W.tick({nowMs:alertTime,deps,dryRun:true});
+  const previous=W.getMatch("quartet",alertEvent.subject_key);
+  assert.equal(previous.verdict,"match");
+  const snapshot=W.getRule("quartet");
+  const edited=W.upsertRule({id:"quartet",title:"A different city",recurrence:"each",
+    trigger:{kind:"event",listens:["email.*"],condition:"Acme Quartet in Rome"},action:{notify:"Rome"}});
+  await assert.rejects(W.fire(snapshot,previous,alertEvent,{deps}),/requires verification/);
+  await assert.rejects(W.fire(edited,previous,alertEvent,{deps}),/requires verification/);
+  deps.alertJudge=async()=>({decisions:["no_match"]});
+  await W.tick({nowMs:alertTime+60000,deps});
+  assert.equal(W.getMatch("quartet",alertEvent.subject_key).verdict,"no_match");
+  assert.equal(calls.sent.length,0);
+});
+
+test("adjacent sections without controls defer instead of dropping a possible cancellation",async()=>{
+  const {snippets}=await import("../lib/watch-alerts.mjs");
+  const mail=digest(["Other"]);
+  const start=mail.body.split("- - - - -")[0];
+  mail.body=start+"=== "+listing+" ===\n\n";
+  assert.deepEqual(snippets(mail,"abc123"),["Other",null]);
+  mail.body+="News\n<https://www.google.com/url?url=https%3A%2F%2Fexample.com%2Ftest>";
+  assert.deepEqual(snippets(mail,"abc123"),["Other",null]);
+  mail.body=start+"=== CANCELLED ===\n\n"+listing+"\n<https://www.google.com/url?url=https%3A%2F%2Fexample.com%2Ftest>";
+  assert.deepEqual(snippets(mail,"abc123"),["Other",null]);
+  mail.body=start+"=== daily digest\n"+listing+" ===\n\nNews\n<https://www.google.com/url?url=https%3A%2F%2Fexample.com%2Ftest>";
+  assert.deepEqual(snippets(mail,"abc123"),["Other",null]);
+});
+
+test("unfinished results or missing breaks cannot merge a query into evidence",async()=>{
+  const {snippets}=await import("../lib/watch-alerts.mjs");
+  const mail=digest(["Other"]);
+  const start=mail.body.split("- - - - -")[0];
+  for (const header of ["unfinished\n=== "+listing+" ===\n\n","=== "+listing+" ===\n"]) {
+    mail.body=start+header+"News\n<https://www.google.com/url?url=https%3A%2F%2Fexample.com%2Ftest>";
+    assert.deepEqual(snippets(mail,"abc123"),["Other",null]);
+  }
+});
+
+test("an ambiguous linked heading defers a miss but never hides a later match",async()=>{
+  setupAlerts();
+  const marker="=== "+listing+" ===";
+  const {deps,calls}=fakeDeps({gogJson:()=>digest(["Other",marker]),
+    alertJudge:async p=>{
+      assert.ok(!p.includes(marker));
+      return {decisions:p.includes(listing)?["no_match","match"]:["no_match"]};
+    }});
+  await W.tick({nowMs:alertTime,deps});
+  assert.ok(!W.getMatch("quartet",alertEvent.subject_key));
+  assert.equal(calls.asked.length+calls.sent.length,0);
+  deps.gogJson=()=>digest(["Other",marker,listing]);
+  await W.tick({nowMs:alertTime+60000,deps});
+  assert.equal(calls.sent.length,1);
+});
+
+test("unlinked artist or cancellation text quarantines the affected listing only",async()=>{
+  const {snippets}=await import("../lib/watch-alerts.mjs");
+  const mail=digest(["Acme Quartet\n\nOther band live in Lisbon",listing]);
+  assert.deepEqual(snippets(mail,"abc123"),[null,listing]);
+  setupAlerts();
+  const {deps,calls}=fakeDeps({gogJson:()=>digest(["Cancelled\n\n"+listing]),
+    alertJudge:async()=>({decisions:["match"]})});
+  await W.tick({nowMs:alertTime,deps});
+  assert.ok(!W.getMatch("quartet",alertEvent.subject_key));
+  assert.equal(calls.sent.length+calls.asked.length,0);
+  const partial=digest([listing]);
+  partial.body=partial.body.replace("- - - - - - -","unfinished\r\n- - - - - - -");
+  deps.gogJson=()=>partial;
+  await W.tick({nowMs:alertTime+60000,deps});
+  assert.equal(calls.sent.length,1);
+});
+
+test("consecutive links cannot detach a cancellation from the next listing",async()=>{
+  const {snippets}=await import("../lib/watch-alerts.mjs");
+  const mail=digest(["Cancelled",listing,"Unrelated"]);
+  mail.body=mail.body.replace("example>\r\n\r\n","example>\r\n");
+  assert.deepEqual(snippets(mail,"abc123"),[null,"Unrelated"]);
+});
+
+test("inline or bare URLs cannot splice unrelated evidence",async()=>{
+  const {snippets}=await import("../lib/watch-alerts.mjs");
+  for(const url of ["https://example.com", "HTTP://example.com", "www.other.com"]) {
+    const mail=digest(["Acme Quartet\n"+url+"\nOther show in Lisbon",listing]);
+    assert.deepEqual(snippets(mail,"abc123"),[null,listing]);
+  }
+});
+
+test("malformed headings preserve earlier listings and redirects must occupy a whole line",async()=>{
+  const {snippets}=await import("../lib/watch-alerts.mjs");
+  const mail=digest([listing]);
+  mail.body+="\n=== Unfinished\n\n";
+  assert.deepEqual(snippets(mail,"abc123"),[listing,null]);
+  const extra=digest([listing,"Other"]);
+  extra.body=extra.body.replace("example>","example> CANCELLED <https://example.com>");
+  assert.deepEqual(snippets(extra,"abc123"),[null]);
+});
+
+test("malformed delimiters cannot detach cancellation text and a complete footer ends a listing",async()=>{
+  const {snippets}=await import("../lib/watch-alerts.mjs");
+  const mail=digest(["Cancelled\n<http>\n\n"+listing,"Other"]);
+  assert.deepEqual(snippets(mail,"abc123"),[null,"Other"]);
+  const last=digest([listing]);
+  last.body=last.body.replace("example>\r\n\r\n","example>\r\n");
+  assert.deepEqual(snippets(last,"abc123"),[listing]);
+});
+
+test("non-Google links cannot clear a pending qualification",async()=>{
+  const {snippets}=await import("../lib/watch-alerts.mjs");
+  const mail=digest(["Cancelled\n\n<https://example.com/unknown>\n\n"+listing,"Other"]);
+  assert.deepEqual(snippets(mail,"abc123"),[null,"Other"]);
+});
+
+test("malformed redirects, bare domains and custom links cannot clear qualifications",async()=>{
+  const {snippets}=await import("../lib/watch-alerts.mjs");
+  for(const link of ["<https://www.google.com/url?broken>","<https://www.google.com/url?url=broken>",
+      "example.net","ftp://example.com","mailto:person@example.com"]) {
+    assert.deepEqual(snippets(digest(["Cancelled\n"+link+"\n\n"+listing,"Other"]),"abc123"),[null,"Other"]);
+  }
+});
+
+test("only the actual destination hostname in the publisher position is redacted",async()=>{
+  const {snippets}=await import("../lib/watch-alerts.mjs");
+  assert.deepEqual(snippets(digest(["News\nexample.com\nTickets on sale","News\nother.com\nAnother"]),"abc123"),
+    ["News\n[publisher]\nTickets on sale",null]);
+});
+
+test("venue shorthand and dotted performer names in the watch remain eligible",async()=>{
+  const {snippets}=await import("../lib/watch-alerts.mjs");
+  const name="will.i.am";
+  const mail=digest(["Acme Quartet @ Lisbon",name+" @ Lisbon",name+".example.net/show"]);
+  assert.deepEqual(snippets(mail,"abc123",{condition:name+" concert"}),["Acme Quartet @ Lisbon",name+" @ Lisbon",null]);
+  assert.deepEqual(snippets(mail,"abc123"),["Acme Quartet @ Lisbon","[redacted name] @ Lisbon",null]);
+});
+
+test("punctuated performer names survive even when shared with the publisher",async()=>{
+  const {snippets}=await import("../lib/watch-alerts.mjs");
+  const rule={condition:"Watch for ‘will.i.am’ concerts"};
+  const titles=["will.i.am: Live in Lisbon","[will.i.am] — tickets","will.i.am’s show","Tickets\nwill.i.am\nLive in Lisbon"];
+  const mail=digest(titles);
+  mail.body=mail.body.replaceAll("example.com","will.i.am");
+  assert.deepEqual(snippets(mail,"abc123",rule),[...titles.slice(0,3),"Tickets\n[publisher or name, ambiguous: will.i.am]\nLive in Lisbon"]);
+});
+
+test("ordinary words and labels ending in URI-like text are not links",async()=>{
+  const {snippets}=await import("../lib/watch-alerts.mjs");
+  const titles=["Grand Hotel: Acme Quartet live in Lisbon","Hotel:Tickets","Return: Show","Data: a performance"];
+  assert.deepEqual(snippets(digest(titles),"abc123"),titles);
+});
+
+test("punctuation trimming preserves dotted names without admitting URL suffixes",async()=>{
+  const {snippets}=await import("../lib/watch-alerts.mjs");
+  const rule={condition:"will.i.am concerts"};
+  const titles=["Live: will.i.am...","Live: will.i.am…"];
+  const links=["?token=private","/events","#token",":8080","?q=test&x=a"].map(s=>"will.i.am"+s);
+  assert.deepEqual(snippets(digest([...titles,...links]),"abc123",rule),[...titles,...links.map(()=>null)]);
+});
+
+test("a dotted supporting artist does not suppress the requested band",async()=>{
+  const {snippets}=await import("../lib/watch-alerts.mjs");
+  const mail=digest([listing+" with will.i.am"]);
+  assert.deepEqual(snippets(mail,"abc123",{condition:listing}),[listing+" with [redacted name]"]);
+});
+
+test("non-performance watches retain dotted dates and use their own criteria",async()=>{
+  const {judgeAlert}=await import("../lib/watch-alerts.mjs");
+  const rule={id:"opening",condition:"The library opens on 01.06.2027"};
+  const ctx={getAlert:()=>digest(["Library opens 01.06.2027"]),alerts:new Map(),alertChecks:{},
+    maxCalls:4,fallbacks:0,nowMs:alertTime,deps:{alertJudge:async p=>{
+      assert.ok(p.includes("without any performer or event requirement"));
+      assert.ok(p.includes("Library opens 01.06.2027"));
+      return {decisions:["match"]};
+    }}};
+  assert.equal((await judgeAlert(rule,alertEvent,ctx)).verdict,"match");
+});
+
+test("a damaged fragment cannot block a separate verified question",async()=>{
+  setupAlerts();
+  const {deps,calls}=fakeDeps({gogJson:()=>digest(["other.net",listing]),
+    alertJudge:async()=>({decisions:["unclear"]})});
+  await W.tick({nowMs:alertTime,deps});
+  assert.equal(calls.asked.length,1);
+  assert.equal(calls.sent.length,0);
+});
+
+test("preserve publisher boundaries and keep IP links and queries out of model input",async()=>{
+  const {snippets}=await import("../lib/watch-alerts.mjs");
+  const mail=digest(["Heading\nexample.com\nTickets","Heading\nAcme Quartet\nAnother band's concert",
+    "192.0.2.1/show?token=private","[2001:db8::1]/show","localhost/path?token=secret"]);
+  mail.body=mail.body.replaceAll("url=https%3A%2F%2Fexample.com","url=https%3A%2F%2Fwww.example.com");
+  assert.deepEqual(snippets(mail,"abc123"),["Heading\n[publisher]\nTickets","Heading\nAcme Quartet\nAnother band's concert",null,null,null]);
+});
+
+test("bracketed artist names and dates are distinct from IPv6",async()=>{
+  const {snippets}=await import("../lib/watch-alerts.mjs");
+  const titles=["[ABBA] tickets","Acme Quartet [2027]"];
+  assert.deepEqual(snippets(digest([...titles,"[::1]/path"]),"abc123"),[...titles,null]);
+});
+
+test("venue mentions need no spaces and email addresses stay private",async()=>{
+  const {snippets}=await import("../lib/watch-alerts.mjs");
+  const titles=["Quartet@Lisbon","Acme Quartet (@LisbonVenue)"];
+  assert.deepEqual(snippets(digest([...titles,"Contact: name@example.com"]),"abc123"),[...titles,null]);
+});
+
+test("double slash separators remain evidence and contact URIs never reach the judge",async()=>{
+  const {snippets}=await import("../lib/watch-alerts.mjs");
+  const title="Acme Quartet // Live in Lisbon // June 1";
+  assert.deepEqual(snippets(digest([title,"sms:+15550100000","custom:+15550100000","//example.org"]),"abc123"),
+    [title,null,null,null]);
+});
+
+test("wrapped parameters are withheld and a named dotted performer may precede a venue",async()=>{
+  const {snippets}=await import("../lib/watch-alerts.mjs");
+  const mail=digest(["Tickets\n?token=private","&token=private","will.i.am@Lisbon","will.i.am@example.net"]);
+  assert.deepEqual(snippets(mail,"abc123",{condition:"will.i.am in Lisbon"}),[null,null,"will.i.am@Lisbon",null]);
+});
+
+test("dotted venues differ from addresses and oversized entries never hide a later concert",async()=>{
+  const {snippets}=await import("../lib/watch-alerts.mjs");
+  const venue="Acme Quartet @St.James Hall in Lisbon";
+  assert.deepEqual(snippets(digest([venue,"name@St.James"]),"abc123"),[venue,null]);
+  setupAlerts();
+  const {deps,calls}=fakeDeps({gogJson:()=>digest(["x".repeat(90000),listing]),
+    alertJudge:async p=>({decisions:p.includes(listing)&&p.length<8192?["match"]:[]})});
+  await W.tick({nowMs:alertTime,deps});
+  assert.equal(calls.sent.length,1);
+});
+
+test("a failed multi-result check splits into smaller batches on retry",async()=>{
+  setupAlerts();
+  const {deps,calls}=fakeDeps({gogJson:()=>digest(["Other",listing]),alertJudge:async p=>{
+    const data=JSON.parse(p.split("\n").at(-1));
+    if (data.results.length>1) throw Error("too large");
+    return {decisions:[data.results[0]===listing?"match":"no_match"]};
+  }});
+  await W.tick({nowMs:alertTime,deps});
+  assert.equal(calls.sent.length,0);
+  await W.tick({nowMs:alertTime+60000,deps});
+  assert.equal(calls.sent.length,1);
+});
+
+test("dash-separated names survive alongside oversized malformed text",async()=>{
+  const {snippets}=await import("../lib/watch-alerts.mjs");
+  const title="will.i.am—Live in Lisbon";
+  const mail=digest(["[".repeat(100000),".".repeat(100000)+"a",title]);
+  assert.deepEqual(snippets(mail,"abc123",{condition:"will.i.am in Lisbon"}),[null,null,title]);
+  mail.body="x".repeat(4*1024*1024+1);
+  assert.throws(()=>snippets(mail,"abc123"),/too large/);
+});
