@@ -305,6 +305,10 @@ test("a slot question the ledger closed is not pending, and a reply to a closed 
   try {
     assert.equal(pendingSlots(d).question, null);
     assert.ok(!openHumItems(d).some((it) => it.id === "q-place"));
+    const retired = resolveHumTarget(placeMsg, d);
+    assert.equal(retired.closed.status, "retired");
+    assert.equal(retired.is_current_pending, false);
+    assert.equal(retired.route, 'hum-answer q-place --late "<their answer>"');
     const t = resolveHumTarget(lunchMsg, d);
     assert.equal(t.kind, "question");
     assert.equal(t.id, "evf-lunch");

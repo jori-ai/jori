@@ -14,9 +14,11 @@
 //   min_move_pct    smallest absolute day move worth a candidate
 //   max_cache_age_h older than this, the cache is the prior close — stay quiet
 import fs from "node:fs";
+import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { readStdinJson, emit, emitNull, stampRun, writeTopicState, localConfig } from "./_common.mjs";
-import { stockContext, stockLabel } from "../../../lib/stock-context.mjs";
+import { optionalBin } from "../../../lib/ext-hooks.mjs";
+import { installTools } from "../../../lib/root.cjs";
 
 const require = createRequire(import.meta.url);
 const { brokerConfig, brokerFile } = require("../../../lib/broker-config.cjs");
@@ -97,8 +99,17 @@ const dir = top.pct >= 0 ? "up" : "down";
 // still emits, with the ticker and an explicit "no cause found" the composer
 // must say plainly (agent rule: stocks are named in full, with the why).
 let ctx = null;
-try { ctx = await stockContext(top.symbol, { now }); } catch {}
-const label = stockLabel(ctx) || top.symbol;
+// The optional installation helper returns one row per requested ticker.
+// Resolve it only for a qualifying move, never during startup or off-hours.
+const lookup = optionalBin(installTools("bin"), "stock-context");
+if (lookup && top.symbol) {
+  try {
+    const output = execFileSync(lookup, [top.symbol], { encoding: "utf8", timeout: 10000, stdio: ["ignore", "pipe", "pipe"] });
+    const [row] = JSON.parse(output);
+    if (row?.ticker === top.symbol.trim().toUpperCase() && Array.isArray(row.news)) ctx = row;
+  } catch { /* missing, unreachable or malformed context leaves the move intact */ }
+}
+const label = ctx?.name ? `${ctx.name} (${ctx.ticker})` : top.symbol;
 
 stampRun("stocks", true);
 emit({

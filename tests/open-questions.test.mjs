@@ -88,7 +88,42 @@ test("retired questions close; the chat agent sees every open one and its route"
   const t = resolveHumTarget("mx", dir, now);
   assert.equal(t.kind, "question");
   assert.equal(t.route, 'hum-answer q-x "<their answer>"');
-  assert.equal(resolveHumTarget("my", dir, now), null);
+  const retired = resolveHumTarget("my", dir, now);
+  assert.equal(retired.closed.status, "retired");
+  assert.equal(retired.is_current_pending, false);
+  assert.equal(retired.route, 'hum-answer q-y --late "<their answer>"');
+  assert.deepEqual(OQ.dueForReask(now).map(q => q.id), ["q-x"]);
+});
+
+test("a direct late reply to a closed question leaves the newer pending slot and ledger alone", t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "oq-closed-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const data = path.join(home, "data");
+  fs.mkdirSync(data);
+  const env = { ...process.env, HOME: home, JORI_HOME: home, JORI_DATA_DIR: data, SUPABASE_SERVICE_ROLE_KEY: "" };
+  const pending = path.join(data, "hum-pending-question.json");
+  const ledger = path.join(data, "open-questions.jsonl");
+  const other = JSON.stringify({ id: "new", question: "A different question?" });
+  fs.writeFileSync(pending, other);
+  const bin = path.join(path.dirname(new URL(import.meta.url).pathname), "../bin/hum-answer");
+  const run = (...args) => spawnSync(process.execPath, [bin, ...args], { env, encoding: "utf8" });
+  for (const status of ["retired", "answered"]) {
+    const events = [{ ev: "asked", id: status, at: iso(Date.now()), question: "Old question?", msg_id: "old" },
+      { ev: status, id: status, at: iso(Date.now()) }].map(e => JSON.stringify(e)).join("\n") + "\n";
+    fs.writeFileSync(ledger, events);
+    fs.writeFileSync(pending, JSON.stringify({ id: status, question: "Stale pending copy" }));
+    assert.equal(run(status, "No explicit route").status, 3);
+    fs.writeFileSync(pending, other);
+    assert.equal(run(status, "No explicit route").status, 3);
+    const result = run(status, "--late", "Actual answer");
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).open_question_closed, false);
+    assert.equal(fs.readFileSync(pending, "utf8"), other);
+    assert.equal(fs.readFileSync(ledger, "utf8"), events);
+  }
+  assert.equal(run("unknown", "--late", "Unrelated").status, 3);
+  const captured = fs.readFileSync(path.join(data, "hum-learnings.jsonl"), "utf8").trim().split("\n").map(s => JSON.parse(s));
+  assert.deepEqual(captured.map(r => [r.id, r.late, r.answer]), [["retired", true, "Actual answer"], ["answered", true, "Actual answer"]]);
 });
 
 test("hum-answer files a late answer to an open question with no slot", () => {

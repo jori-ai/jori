@@ -52,6 +52,8 @@ These are easy to confuse and do genuinely different jobs.
 
 A sensor must never reason about whether the user *should* be pinged. It reports that the world moved; the gate decides whether that is worth an agent turn; the playbook decides what, if anything, to say. Keeping those three separate is the whole reason this is cheap.
 
+The stocks harvester checks for an optional `stock-context` executable in the installation only after the market, cache and move checks pass. It accepts a JSON array with the matching ticker, company and news. Without that helper or if it fails, the move still carries the ticker and an explicit news gap.
+
 ## The event
 
 ```jsonc

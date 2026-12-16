@@ -89,11 +89,16 @@ if (!id || !answer) {
 const slot = readPending();
 const ledgerQ = getQuestion(id);
 const openInLedger = ledgerQ?.status === "open";
-// The question being answered: the slot when it is this id, else the ledger's
-// open record of it (an earlier ask, its window long closed).
-const pending = slot && slot.id === id ? slot
-  : openInLedger ? { id, asked_at: ledgerQ.first_asked_at, subject: ledgerQ.subject, memory_hook: ledgerQ.memory_hook, question: ledgerQ.question }
-  : null;
+// A direct reply can correct an answered or retired question after its
+// slot has gone. Require the explicit --late route for those closed rows.
+const canFile = openInLedger || late;
+let pending = null;
+if (slot?.id === id && (!ledgerQ || canFile)) {
+  pending = slot;
+} else if (ledgerQ && canFile) {
+  pending = { id, asked_at: ledgerQ.first_asked_at, subject: ledgerQ.subject,
+    memory_hook: ledgerQ.memory_hook, question: ledgerQ.question };
+}
 if (!pending) {
   if (!slot) { console.error(`No pending or open question with id=${id}.`); process.exit(2); }
   console.error(`Pending id=${slot.id}, got id=${id} (and ${id} is not an open question)`);

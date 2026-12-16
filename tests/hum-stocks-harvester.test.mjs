@@ -9,7 +9,7 @@ import { spawnSync } from "node:child_process";
 
 const BIN = path.resolve(path.dirname(new URL(import.meta.url).pathname), "../agent/scripts/hum-harvesters/stocks.mjs");
 
-function run({ broker = true, positions = null, ageH = 1, now = "2026-01-14T15:00:00Z", cfg = {}, fixture = {} }) {
+function run({ broker = true, positions = null, ageH = 1, now = "2026-01-14T15:00:00Z", cfg = {}, fixture = null }) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "hum-stocks-"));
   const local = path.join(home, "local");
   fs.mkdirSync(path.join(local, "config"), { recursive: true });
@@ -23,11 +23,20 @@ function run({ broker = true, positions = null, ageH = 1, now = "2026-01-14T15:0
     const t = (Date.parse(now) - ageH * 3.6e6) / 1000;
     fs.utimesSync(cache, t, t);
   }
-  const fx = path.join(home, "stock-fixture.json");
-  fs.writeFileSync(fx, JSON.stringify(fixture));
+  if (fixture) {
+    fs.mkdirSync(path.join(home, "bin"));
+    fs.writeFileSync(path.join(home, "bin", "stock-context"), `#!/usr/bin/env node
+const ticker = process.argv[2];
+const row = ${JSON.stringify(fixture)}[ticker];
+if (!row) process.exit(1);
+console.log(JSON.stringify([{ ticker, ...row }]));
+`, { mode: 0o755 });
+  }
   const r = spawnSync(process.execPath, [BIN], { input: "{}", encoding: "utf8",
-    env: { ...process.env, STOCK_CONTEXT_FIXTURE: fx, HOME: home, JORI_HOME: home, JORI_LOCAL_DIR: local, JORI_DATA_DIR: path.join(home, "data"), HUM_STOCKS_NOW: now } });
+    env: { ...process.env, HOME: home, JORI_HOME: home, JORI_LOCAL_DIR: local, JORI_DATA_DIR: path.join(home, "data"), HUM_STOCKS_NOW: now } });
   fs.rmSync(home, { recursive: true, force: true });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.stdout.trim(), "expected a candidate or an explicit null");
   const line = r.stdout.trim().split("\n").at(-1);
   return { out: line === "null" || !line ? null : JSON.parse(line), err: r.stderr };
 }
@@ -37,6 +46,7 @@ const POS = [{ symbol: "AAA", day_change_pct: 1.2 }, { symbol: "BBB", day_change
 test("a 2%+ move inside market hours from a fresh cache is a candidate", () => {
   const { out } = run({ positions: POS });              // 10:00 at UTC-5, a Wednesday
   assert.equal(out.topic, "stocks");
+  assert.equal(out.supporting_data.no_news_reason, "the news lookup did not run");
   assert.match(out.signal, /BBB down 3\.4% today/);
 });
 
@@ -59,8 +69,15 @@ test("no story found is said, never guessed", () => {
 });
 
 test("an unreachable lookup still emits, with the ticker and a stated gap", () => {
-  const { out } = run({ positions: POS });  // ticker not in the (empty) fixture
+  const { out } = run({ positions: POS, fixture: {} });  // helper exits unsuccessfully
   assert.match(out.signal, /BBB down 3\.4% today/);
+  assert.deepEqual(out.supporting_data.news, []);
+});
+
+test("a different ticker's news cannot be attributed to the mover", () => {
+  const { out } = run({ positions: POS, fixture: { BBB: { ticker: "AAA", name: "Other", news: [{ title: "Unrelated" }] } } });
+  assert.equal(out.signal, "BBB down 3.4% today");
+  assert.equal(out.supporting_data.company, null);
   assert.deepEqual(out.supporting_data.news, []);
 });
 
