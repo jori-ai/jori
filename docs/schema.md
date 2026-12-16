@@ -8,10 +8,21 @@ views use `OR REPLACE`, and policies and triggers are dropped (`IF EXISTS`) and
 created again. Nothing in these files names a person, an email address or a
 project.
 
-`tests/schema-migrations.test.mjs` checks that every table, view and RPC the
+`tests/schema-migrations.test.mjs` checks that every Jori-owned table, view and RPC the
 kernel's code reaches through PostgREST has a `CREATE` here, that no file holds
 an email address or a project ref, that every statement can be re-run, and that
 RLS is on for every table.
+
+## Trip companion tables
+
+Trip owns its plan, people, membership, reservation and guide-link tables,
+including their access policies. The Trip integration requires that schema
+in the same project. Install it through Trip. Running Jori migrations alone
+does not provision Trip or grant access to its records.
+
+The scanner reports those dependencies separately in `tripTables` using
+the exact names in `lib/schema-migrations.cjs`. New names, even those
+starting with `tc_`, still require a migration or verified ownership.
 
 ## A fresh install
 

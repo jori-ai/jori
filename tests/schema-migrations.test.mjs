@@ -2,7 +2,7 @@
 // lib/schema-migrations.cjs, bin/jori-migrate). Static checks only: nothing
 // here connects to a database.
 //
-//   * every table / view / RPC the kernel's code reaches through PostgREST has
+//   * every Jori-owned table / view / RPC the kernel's code reaches through PostgREST has
 //     a CREATE in system/migrations;
 //   * no migration carries an email address or this installation's project ref;
 //   * every statement is written to be re-run (IF NOT EXISTS / OR REPLACE /
@@ -17,6 +17,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
@@ -34,13 +35,32 @@ test("there are ordered migration files, foundation first", () => {
   assert.deepEqual(names, [...names].sort());
 });
 
-test("every table the kernel code references has a CREATE", () => {
-  const refs = sm.kernelReferences();
+const refs = sm.kernelReferences();
+
+test("every Jori-owned table the kernel references has a CREATE", () => {
   const created = new Set([...objects.tables, ...objects.views]);
   const missing = [...refs.tables.keys()].filter((t) => !created.has(t))
     .map((t) => `${t} (${refs.tables.get(t).slice(0, 3).join(", ")})`);
   assert.deepEqual(missing, [], `tables referenced by kernel code with no CREATE in system/migrations:\n${missing.join("\n")}`);
   assert.ok(refs.tables.size >= 50, `scanner found only ${refs.tables.size} tables; the patterns may have broken`);
+});
+
+test("Trip dependencies stay visible and outside Jori migrations", () => {
+  assert.ok(refs.tripTables.get("tc_trips").includes("lib/trip-db.mjs"));
+  assert.ok(refs.tripTables.get("tc_guide_links").includes("bin/trip-guide-link"));
+  assert.ok(refs.tripTables.get("tc_reservation_events").includes("lib/trip-review.mjs"));
+  for (const name of refs.tripTables.keys()) {
+    assert.ok(!objects.tables.has(name) && !objects.views.has(name), name);
+  }
+});
+
+test("a new or mistyped Trip name still fails the migration coverage check", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "schema-check-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(root, "reader.js"), 'request("/rest/v1/tc_trips"); db.post("tc_typo", rows);');
+  const found = sm.kernelReferences(root, ["reader.js"]);
+  assert.deepEqual([...found.tripTables.keys()], ["tc_trips"]);
+  assert.deepEqual([...found.tables.keys()], ["tc_typo"]);
 });
 
 test("tables reached only through config defaults have a CREATE", () => {
@@ -51,7 +71,7 @@ test("tables reached only through config defaults have a CREATE", () => {
 });
 
 test("every RPC the kernel code calls is created", () => {
-  const { rpcs } = sm.kernelReferences();
+  const { rpcs } = refs;
   assert.ok(rpcs.size > 0);
   for (const fn of rpcs.keys()) assert.ok(objects.functions.has(fn), `rpc ${fn} has no CREATE FUNCTION`);
 });
