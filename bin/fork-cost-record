@@ -40,5 +40,6 @@ if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
 }
 
 recordForkCost({ job, result: obj, model });
-const text = typeof obj.result === "string" ? obj.result : "";
+const text = obj.provider === "chatgpt" && !obj.is_error && obj.outcome === "silent" && !obj.result
+  ? "[completed silently]" : typeof obj.result === "string" ? obj.result : "";
 process.stdout.write(text && !text.endsWith("\n") ? `${text}\n` : text);

@@ -334,6 +334,10 @@ class Supervisor {
       JORI_ROOT,
       `data/dispatcher-queue${args.agent === "ops" ? "" : "-" + args.agent}.json`
     ));
+    this.queuePersist.onInterrupted = item => {
+      this.eventLog.append({ kind: "fallback.interrupted", itemId: item.id });
+      this._sendPush(`⚠️ ChatGPT was interrupted during task ${item.id.slice(0, 8)}. It may have taken action. Saved for review without automatic replay.`);
+    };
     this.queueRestored = false;
     this.gmailSource = new GmailSource({
       lastHistoryFile: path.join(JORI_ROOT, "data/last-history-id.json"),
@@ -602,6 +606,9 @@ class Supervisor {
       // takes precedence and ops hits the same usage cap as the chat agent.
       unsetEnv: ["ANTHROPIC_API_KEY"],
       // Which agent-env lockdown entry applies (lib/agent-env.cjs).
+      beginFallback: () => this.queuePersist.beginFallback(this.dispatcher),
+      fallbackSource: () => this.dispatcher?.inFlight?.source,
+      fallbackProgress: () => { this.state.touch(); this.turnWatchdog.touch(true); },
       agentEnvId: this.args.agent || "ops",
       // Keep the session's prompt prefix byte-stable across rotations. With
       // git context on, claude -p snapshots `git status` + recent commits into
@@ -847,6 +854,7 @@ class Supervisor {
       console.error(`[supervisor] claude exited code=${code} signal=${signal}`);
       this.turnWatchdog.clear();
       // Re-queue in-flight dispatch so it's not lost across restarts.
+      this.queuePersist.interrupt(this.dispatcher);
       const requeued = this.dispatcher?.requeueInFlight();
       if (requeued) console.error(`[supervisor] re-queued in-flight dispatch: ${requeued.source}`);
       // Pause the dispatcher across the restart window. Otherwise an inbound
@@ -927,6 +935,7 @@ class Supervisor {
     // ever bypasses the pause, a non-null inFlight at this point would
     // otherwise be silently dropped — that was the 2026-05-07 failure mode.
     // Belt + suspenders.
+    this.queuePersist.interrupt(this.dispatcher);
     const pendingItems = [];
     if (this.dispatcher?.inFlight) {
       console.error(`[supervisor] rescuing in-flight ${this.dispatcher.inFlight.source} from old dispatcher`);
@@ -993,6 +1002,7 @@ class Supervisor {
       this._checkQueueAlarm();
     });
     this.dispatcher.on("dispatching", (item) => {
+      this.state.touch(); // Prior idle time is not time spent on this dispatch.
       const shortId = item.id.slice(0, 6);
       console.error(`[supervisor] disp ${shortId} → ${item.source}: ${(item.content ?? item.task ?? '').slice(0, 80)}...`);
       this.eventLog.append({ kind: "dispatcher.dispatching", item });
@@ -1075,6 +1085,10 @@ class Supervisor {
       const wakeSource = !info.message ? this.pendingWakeSource : null;
       this.pendingWakeSource = null;
       const source = info.message?.source || wakeSource || "-";
+      if (info.result.provider === "chatgpt" && info.result.is_error) {
+        this.eventLog.append({ kind: "fallback.incomplete", itemId: info.message?.id, source, outcome: info.result.outcome });
+        this._sendPush(`⚠️ ChatGPT could not finish background task ${shortId}. Check its result before retrying.`);
+      }
       const ms = info.result.duration_ms ?? "?";
       const cost = (info.result.total_cost_usd || 0).toFixed(4);
       const turns = info.result.num_turns ?? "?";
@@ -1247,6 +1261,11 @@ class Supervisor {
   // is unchanged on purpose — system-issue-review clusters on it — and the
   // reason is appended after it.
   _onTurnHang(item, ms, info) {
+    if (item?.fallbackStarted) {
+      this.queuePersist.interrupt(this.dispatcher);
+      this.session?.child?.kill("SIGKILL");
+      return;
+    }
     const src = item?.source || "unknown";
     const mins = Math.round((info?.elapsedMs ?? ms) / 60000);
     const why = hangReasonClause(info);

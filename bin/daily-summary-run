@@ -439,6 +439,7 @@ PLAYBOOK_BODY=$(awk '
 ' "$JOB_MD")
 
 if [ -z "${CLAUDE_BIN:-}" ] && [ -x "$JORI_INSTALL_TOOLS/bin/subscription-model" ]; then
+  export JORI_JOB="daily-summary"
   CLAUDE="$JORI_INSTALL_TOOLS/bin/subscription-model"
 fi
 {

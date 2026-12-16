@@ -193,7 +193,11 @@ elif [ -n "$PARK_FALLBACK" ] && [ ! -s "$RESULT" ]; then
   mv "$Q/running/$ID.json" "$Q/done/$ID.json"
   "$SEND" "${QUESTION[@]}" "🛠️ The build you asked for ($(label "$Q/done/$ID.json")) needs an answer from you before it can go on: $PARK_FALLBACK — tell me and I'll start it again with your answer." >> "$LOG" 2>&1 || true
 elif [ -s "$RESULT" ]; then
-  mv "$Q/running/$ID.json" "$Q/done/$ID.json"
+  if [ "$RC" -eq 0 ]; then
+    mv "$Q/running/$ID.json" "$Q/done/$ID.json"
+  else
+    mv "$Q/running/$ID.json" "$Q/failed/$ID.json"
+  fi
   "$SEND" "${REPORT[@]}" "🛠️ $(head -c 1500 "$RESULT")" >> "$LOG" 2>&1 || true
 else
   mv "$Q/running/$ID.json" "$Q/failed/$ID.json"

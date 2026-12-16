@@ -37,7 +37,7 @@ export class QuotaFallback {
   send(content, ready) {
     this.pending = null;
     if (typeof content === "string" && content.startsWith("/compact")) return false;
-    const turn = this.pending = { content, buffered: [], worked: false,
+    const turn = this.pending = { content, startedAt: Date.now(), buffered: [], worked: false,
       chat: !!this.opts.isChatReply?.(), init: !!this.opts.isChatInit?.() };
     const active = router.active();
     if (!active || (!ready && this.opts.isChatReply)) return false;
@@ -70,7 +70,10 @@ export class QuotaFallback {
     if (!t.info && (ev.terminal_reason === "blocking_limit" || ((ev.is_error || ev.terminal_reason === "api_error") && router.limitBanner(ev.result)))) {
       t.info = { status: "rejected" };
     }
-    if (!t.info) return false;
+    if (!t.info) {
+      if (!ev.is_error && ev.usage?.output_tokens > 0) router.recovered(t.startedAt);
+      return false;
+    }
     const window = router.remember(t.info);
     if (window && (t.worked || ev.num_turns > 1)) {
       // The refused turn cannot be safely repeated. Do not freeze the other
@@ -101,10 +104,12 @@ export class QuotaFallback {
         provider: "listener", result: "", num_turns: 1, total_cost_usd: 0, duration_ms: original?.duration_ms || 0 });
       return;
     }
-    let acted = false;
+    let acted = false, clearCheckpoint;
     console.error("[subscription] Claude quota refused, trying ChatGPT for", opts.agentEnvId);
     try {
+      clearCheckpoint = opts.beginFallback?.();
       const result = await this.execute({
+        source: opts.fallbackSource?.(), onProgress: opts.fallbackProgress,
         cwd: opts.cwd, content: t.content, chat: t.chat, agent: true,
         shell: opts.permissionMode === "bypassPermissions", web: true,
         configs: this.configs, allowedTools: opts.allowedTools, deny: (opts.disallowedTools || "").split(/\s+/).filter(Boolean),
@@ -127,11 +132,17 @@ export class QuotaFallback {
     } catch (err) {
       if (signal.aborted) return;
       const partial = acted || err.acted;
+      if (!partial) clearCheckpoint?.();
       console.error("[subscription] ChatGPT failed", partial ? "after tool use" : "before work", err.code || err.name);
       // The original refusal stays authoritative. Mark partial work explicitly
       // so neither dispatcher re-executes an action that may already have landed.
+      if (partial) {
+        this.publish({ type: "result", session_id, is_error: true, num_turns: 2, result: "",
+          provider: "chatgpt", fallbackFailed: true, outcome: "interrupted" });
+        return;
+      }
       this.publish({ type: "rate_limit_event", rate_limit_info: t.info });
-      this.publish({ ...original, type: "result", session_id, fallbackFailed: true, is_error: true, num_turns: partial ? 2 : 1, result: "" });
+      this.publish({ ...original, type: "result", session_id, fallbackFailed: true, is_error: true, num_turns: 1, result: "" });
     }
   }
 }

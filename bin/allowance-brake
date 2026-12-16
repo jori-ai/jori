@@ -147,7 +147,7 @@ const { installTools } = require("../lib/root.cjs");
 const { localConfig } = require("../lib/instance.cjs");
 
 const router = require("../lib/subscription-router.cjs");
-const onChatGPT = job => job !== "ask-miss-replay" && !!router.active();
+const allowProbe = job => job !== "ask-miss-replay" && !!router.windowState();
 
 const HOLD = 3;
 const CHEAPER = 4;
@@ -665,12 +665,12 @@ function check(job) {
   };
 
   const delay = st.answers?.[job];
-  if (onChatGPT(job)) {
+  if (allowProbe(job)) {
     if (delay?.choice === "delay" && !delay.consumed_at && Date.parse(delay.resets_at) > NOW && (!delay.key || !key || delay.key === key)) {
       return hold("you chose to wait for the reset");
     }
     closeQuestions(st, job, "Claude quota fallback");
-    return runNow("run", "Claude quota exhausted, using ChatGPT");
+    return runNow("run", router.active() ? "Claude quota exhausted, using ChatGPT" : "Claude quota recheck with ChatGPT available");
   }
   if (!over) {
     if (closeQuestions(st, job, "no longer over budget")) logLine(`closed open budget question(s) for ${job}: no longer over budget`);
@@ -813,7 +813,7 @@ function release() {
     const est = estimate(job, cfg, r, rows, h.tier || null);
     // Relaunched when the week has room on the usual model, or (step-down on)
     // on a cheaper one: `check` then picks the same rung.
-    if (!onChatGPT(job) && isOver(r, est, cfg) && !(cfg.step_down && importanceOf(cfg.jobs[job]) === "optional" && stepDown(job, cfg.jobs[job] || {}, cfg, r, rows, est, h.tier || null).rung)) continue;
+    if (!allowProbe(job) && isOver(r, est, cfg) && !(cfg.step_down && importanceOf(cfg.jobs[job]) === "optional" && stepDown(job, cfg.jobs[job] || {}, cfg, r, rows, est, h.tier || null).rung)) continue;
     if (flag("dry-run")) { process.stdout.write(`would release ${job}: launchctl kickstart gui/${process.getuid()}/${h.release_label}\n`); continue; }
     try {
       kick(h.release_label);
@@ -837,7 +837,7 @@ function status() {
   const rows = ledgerRows();
   const per = usdPerAllowance(cfg, r, rows);
   const planOf = (j, est) => {
-    if (onChatGPT(j)) return "chatgpt";
+    if (allowProbe(j)) return router.active() ? "chatgpt" : "probe";
     const entry = cfg.jobs[j] || {};
     if (importanceOf(entry) === "essential") return "run";
     if (!isOver(r, est, cfg)) return "run";

@@ -121,7 +121,7 @@ export class PriorityDispatcher extends EventEmitter {
   }
 
   _shouldInterrupt() {
-    if (!this.inFlight) return false;
+    if (!this.inFlight || this.inFlight.fallbackStarted) return false;
     if (this.inFlight.priority === PRIORITY.high) return false;
     const elapsed = Date.now() - this.inFlight.dispatchedAt;
     return elapsed > INTERRUPT_THRESHOLD_MS;

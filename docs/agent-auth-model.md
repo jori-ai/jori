@@ -15,6 +15,12 @@ The cheap-model helper (`lib/local-llm.mjs` `localLlmChat()`) is intentionally g
 
 ## ChatGPT during Claude quota exhaustion
 
+The governor distinguishes a scheduled Claude probe from a recovered budget. A probe keeps the job eligible, tries Claude first and requires another rejection to use ChatGPT. Explicit delays still win. A banner without reset information retains the current confirmed deadline.
+
+The dispatcher starts the activity clock at dispatch. Real tool and model progress refresh both watchdogs. Before a fallback may act, its queue item is checkpointed. A crash during that interval moves the item into a private `<queue>.interrupted.jsonl` next to the queue and raises an alert. Reconcile the task against its delivery and job records before any manual retry. A confirmed pre-action failure clears the checkpoint and keeps the usual retry behavior.
+
+Background turns report a structured outcome. Blocked, partial and unverified results are failures. Explicit silent completion is valid. Deep Dream additionally requires fresh state and log records. The independent review tool passes only the requested rubric, request and evidence to a fresh tool-free ChatGPT turn. The existing critic, approval and deployment rules still apply. The comedy watcher has a dedicated CLI adapter with no general shell access on restricted workers.
+
 Off by default. An operator who approves sharing Jori tasks, role instructions and tool results (including any private health and financial context) with their ChatGPT account can install the tested Codex CLI with `npm install --prefix "$HOME/.local/jori-codex" @openai/codex@0.178.0`. Use a separate private directory for its login. Run `CODEX_HOME="$HOME/.local/jori-codex/home" "$HOME/.local/jori-codex/node_modules/.bin/codex" login --device-auth` on that host. Never copy credentials into the checkout. Set `agent/local/config/chatgpt-fallback.json` to `{"enabled":true,"host":"<exact os.hostname()>"}` and reload idle supervisors. Set enabled to false to stop routing new requests.
 
 A rejected Claude window or a CLI usage-limit error opens a shared window in `~/.local/jori-codex/quota.json`. Warnings and budget projections cannot open it. The next eligible call tries Claude at reset or after one hour, whichever comes first (15 minutes without a reset). The allowance governor keeps its normal pacing until a rejection. Explicit waits and the model-specific gate replay remain in effect.

@@ -92,6 +92,7 @@ PLAYBOOK_BODY=$(awk '
 
 log "start (sonnet $EFFORT)"
 if [ -z "${CLAUDE_BIN:-}" ] && [ -x "$JORI_INSTALL_TOOLS/bin/subscription-model" ]; then
+  export JORI_JOB="finance-review"
   CLAUDE="$JORI_INSTALL_TOOLS/bin/subscription-model"
 fi
 {

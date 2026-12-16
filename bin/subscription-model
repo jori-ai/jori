@@ -79,6 +79,7 @@ async function main() {
       if (flags["--output-format"]) argv[argv.indexOf("--output-format")+1] = "json";
       else argv.push("--output-format", "json");
     }
+    const startedAt = Date.now();
     primary = await run(argv, input);
     let result, info, worked = false;
     if (convert || format !== "text") {
@@ -96,6 +97,7 @@ async function main() {
     const refused = info?.status === "rejected" ? info :
       failed && (result?.terminal_reason === "blocking_limit" || router.limitBanner(result?.result || primary.out || primary.err))
         ? { status: "rejected" } : null;
+    if (!failed && !refused && primary.out.trim() && !router.limitBanner(primary.out)) router.recovered(startedAt);
     const noWork = !worked && (result ? result.num_turns <= 1 && !Number(result.total_cost_usd) : !convert && format === "text");
     if (!failed || !refused || !router.remember(refused) || !noWork || control.signal.aborted) {
       process.stdout.write(primary.out);
@@ -106,13 +108,17 @@ async function main() {
   try {
     const extra = flags["--append-system-prompt-file"];
     const turn = await chatgptTurn({
-      agent, shell: agent, web, configs, deny, allowedTools: flags["--allowedTools"], effort: flags["--effort"],
+      agent, source: process.env.JORI_JOB, shell: agent, web, configs, deny, allowedTools: flags["--allowedTools"], effort: flags["--effort"],
       schema: flags["--json-schema"] ? JSON.parse(flags["--json-schema"]) : undefined,
       system: [flags["--system-prompt"], flags["--append-system-prompt"], extra && fs.readFileSync(extra, "utf8")].filter(Boolean).join("\n"),
       content: positional[0] ?? input, signal: control.signal,
     });
     if (format === "stream-json") console.log(JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: turn.result }] } }));
-    console.log(format === "text" ? turn.result : JSON.stringify(turn));
+    console.log(format === "text" ? (turn.result || (turn.outcome === "silent" ? "[completed silently]" : "")) : JSON.stringify(turn));
+    if (turn.is_error) {
+      console.error("[subscription] ChatGPT job incomplete", turn.outcome);
+      return 1;
+    }
     return 0;
   } catch (e) {
     console.error("[subscription] ChatGPT failed:", e.message);

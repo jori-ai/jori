@@ -265,3 +265,99 @@ test("the warm judge retries its refused call and routes already queued work", a
     assert.equal(calls(),"GG");
   } finally { judge.close(); }
 });
+
+test("interrupted fallback stays out of the queue on cold and in-process restarts", async () => {
+  const { QueuePersist } = await import("../agent/supervisor/queue-persist.mjs");
+  const file = path.join(dir,"queue.json");
+  const saved = new QueuePersist(file);
+  const held = [];
+  saved.onInterrupted = item => held.push(item.id);
+  const d = { inFlight:{ id:"first" }, queue:[{id:"later"}] };
+  saved.beginFallback(d);
+  const restored = saved.load();
+  assert.deepEqual(restored,{ inFlight:null,queue:[{id:"later"}] });
+  assert.deepEqual(saved.load(),restored);
+  d.inFlight = {id:"second"};
+  saved.beginFallback(d);
+  assert.ok(saved.interrupt(d));
+  assert.equal(d.inFlight,null);
+  assert.deepEqual(held,["first","second"]);
+  assert.equal(fs.statSync(file+".interrupted.jsonl").mode & 0o077,0);
+  d.inFlight = {id:"safe"};
+  const clear = saved.beginFallback(d);
+  clear();
+  assert.equal(saved.load().inFlight.id,"safe");
+});
+
+test("progress reaches the watchdog without publishing tool data", async () => {
+  let updates = 0;
+  await chatgptTurn({content:"test",onProgress:()=>updates++});
+  assert.equal(updates,2);
+});
+
+test("a probe window lets a scheduled job run while Claude gets first refusal", () => {
+  write(path.join(dir,"local/config/allowance-brake.json"),JSON.stringify({jobs:{review:{importance:"important"}}}));
+  const now = Date.now();
+  const info = {...rejected,resetsAt:now/1000+7200};
+  router.remember(info,now-4000000);
+  assert.equal(router.active(),null);
+  assert.equal(router.windowState().resetsAt,info.resetsAt);
+  const r=spawnSync(path.join(root,"bin/allowance-brake"),["check","review","--state",path.join(dir,"state.json"),"--events-dir",dir,"--json"],{encoding:"utf8"});
+  assert.equal(r.status,0,r.stderr);
+  assert.match(JSON.parse(r.stdout).reason,/recheck/);
+  assert.equal(call([], {PASS:"1"}).stdout.trim(),"Claude ok");
+  assert.equal(router.windowState(),null);
+  router.remember(info);
+  assert.equal(router.remember({status:"rejected"}).resetsAt,info.resetsAt);
+  assert.equal(router.windowState(info.resetsAt*1000),null);
+});
+
+test("background outcomes separate unfinished work from a quiet success", async () => {
+  const {jobResult}=await import("../lib/chatgpt-turn.mjs");
+  const start=Date.now()-2000;
+  const read=(outcome,answer,source="routine")=>jobResult(JSON.stringify({outcome,answer}),{source,start,root:dir});
+  assert.equal(read("partial","review unavailable").is_error,true);
+  assert.equal(read("blocked","missing").is_error,true);
+  assert.equal(read("completed","").is_error,true);
+  assert.equal(read("silent","").is_error,false);
+  assert.equal(read("completed","OK","dream-deep").outcome,"unverified");
+  write(path.join(dir,"data/dream-deep-state.json"),JSON.stringify({last_run_at:new Date().toISOString()}));
+  write(path.join(dir,"data/dream-deep-log.jsonl"),"{}\n");
+  assert.equal(jobResult("",{source:"dream-deep",start,root:dir}).outcome,"silent");
+  assert.ok(jobResult("",{source:"dream-deep",start:Date.now()+1,root:dir}).is_error);
+  const f=path.join(dir,"out.json");
+  write(f,JSON.stringify({...ok,result:"",outcome:"silent"}));
+  const response=spawnSync(process.execPath,[path.join(root,"bin/fork-cost-record"),"routine",f],{encoding:"utf8"});
+  assert.equal(response.stdout.trim(),"[completed silently]");
+});
+
+test("reviewer uses a separate tool-free turn with no inherited shell, history, or MCP",async()=>{
+  const {extraTools,independentReview,reviewer}=await import("../lib/fallback-tools.mjs");
+  assert.deepEqual(extraTools({agent:true,shell:true}),[reviewer]);
+  assert.deepEqual(extraTools({agent:true,shell:true,deny:["Agent"]}),[]);
+  assert.deepEqual(extraTools({agent:true,shell:false}),[]);
+  const result=await independentReview({rubric:"accuracy",request:"add",evidence:"a-b"},async o=>{
+    assert.ok(!o.agent && !o.shell && !o.web && !o.configs);
+    assert.equal(JSON.parse(o.content).evidence,"a-b");
+    return {result:"UNSAFE"};
+  });
+  assert.equal(result,"UNSAFE");
+  await assert.rejects(independentReview({rubric:"test"},()=>{}));
+});
+
+test("comedy job forwards the roster and offers only validated CLI operations",async()=>{
+  const {extraTools,comedyCommand,comedy}=await import("../lib/fallback-tools.mjs");
+  const {comedyDispatch}=await import("../bin/comedy-club-watch-run");
+  const d=comedyDispatch("Direction A",{roster_slice:["A. Comic"]});
+  assert.equal(d.job,"comedy-club-watch");
+  assert.ok(d.task.includes("A. Comic"));
+  const role={agent:true,shell:false,source:d.source};
+  assert.deepEqual(extraTools(role),[comedy]);
+  assert.deepEqual(extraTools({...role,deny:["Bash"]}),[]);
+  assert.deepEqual(extraTools({...role,source:"chat"}),[]);
+  assert.deepEqual(comedyCommand({operation:"pending"}).args,["--pending"]);
+  assert.throws(()=>comedyCommand({operation:"ingest",listings:'[{"url":"file:///private"}]'}));
+  assert.throws(()=>comedyCommand({operation:"deliver",keys:["--ingest"]}));
+  assert.throws(()=>comedyCommand({operation:"bash"}));
+  assert.deepEqual(comedyCommand({operation:"ingest",listings:"[]"}).args,["--ingest","-"]);
+});

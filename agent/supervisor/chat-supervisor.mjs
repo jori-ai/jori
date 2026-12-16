@@ -291,6 +291,10 @@ class ChatSupervisor {
     // every change, reloaded once at boot. An in-process restart still hands it
     // over in memory (startSession).
     this.queuePersist = new QueuePersist(path.join(dataDir, "queue.json"));
+    this.queuePersist.onInterrupted = item => {
+      this.eventLog.append({ kind: "fallback.interrupted", itemId: item.id });
+      this._sendSystemAlert(`⚠️ ChatGPT was interrupted during task ${item.id.slice(0, 8)}. It may have taken action. Saved for review without automatic replay.`);
+    };
     this.queueRestored = false;
     this.queueRestoredCount = 0;   // items this process reloaded at boot (/health queueRestored)
     this.session = null;
@@ -446,6 +450,9 @@ class ChatSupervisor {
       // phone-channel ack generation (Haiku only).
       unsetEnv: ["ANTHROPIC_API_KEY"],
       // Which agent-env lockdown entry applies (lib/agent-env.cjs).
+      beginFallback: () => this.queuePersist.beginFallback(this.dispatcher),
+      fallbackSource: () => this.dispatcher?.inFlight?.source,
+      fallbackProgress: () => { this.state.touch(); this.turnWatchdog.touch(true); },
       agentEnvId: this.args.agent || "chat",
       isChatReply: () => this.currentTurn?.source === "jori",
       isChatInit: () => this.currentTurn?.source === "init",
@@ -610,6 +617,9 @@ class ChatSupervisor {
       // Only applies to user-initiated `jori` dispatches; init / system
       // pings are allowed to end without a reply.
       const t = this.currentTurn;
+      if (ev.provider === "chatgpt" && ev.is_error && t?.source === "jori") {
+        this._sendSystemAlert("⚠️ ChatGPT stopped after taking action. Verify the last chat request before retrying.");
+      }
       // Usage-limit refusal (ops' half is dispatcher.mjs),
       // known only from structure: a rejected rate_limit_event during this
       // turn, or the CLI's synthetic message with error "rate_limit". This
@@ -687,6 +697,7 @@ class ChatSupervisor {
     this.session.on("exit", ({ code, signal }) => {
       console.error(`[chat-supervisor] claude exited code=${code} signal=${signal}`);
       if (this.interrupting) return; // Handled by interruptForHighPriority.
+      this.queuePersist.interrupt(this.dispatcher);
       const requeued = this.dispatcher?.requeueInFlight();
       if (requeued) console.error(`[chat-supervisor] re-queued in-flight: ${requeued.source}`);
       if (!this.restarting) this.restart().catch((e) => console.error(`[chat-supervisor] auto-restart failed: ${e.message}`));
@@ -800,6 +811,7 @@ class ChatSupervisor {
       this.eventLog.append({ kind: "dispatcher.coalesced", source, mergedCount, priorityName });
     });
     this.dispatcher.on("dispatching", (item) => {
+      this.state.touch(); // Prior idle time is not time spent on this dispatch.
       const mergeNote = item.mergedCount ? ` (+${item.mergedCount} merged)` : "";
       console.error(`[chat-supervisor] dispatch → ${item.source} [${item.priorityName}]${mergeNote}: ${item.content.slice(0, 80)}...`);
       this.eventLog.append({ kind: "dispatcher.dispatching", item });
@@ -879,6 +891,11 @@ class ChatSupervisor {
   // `info.reason` (idle | window | ceiling) names why it fired; its clause is
   // appended after the unchanged "restarting to retry" wording.
   _onTurnHang(item, ms, info) {
+    if (item?.fallbackStarted) {
+      this.queuePersist.interrupt(this.dispatcher);
+      this.session?.child?.kill("SIGKILL");
+      return;
+    }
     const src = item?.source || "unknown";
     const mins = Math.round((info?.elapsedMs ?? ms) / 60000);
     const why = hangReasonClause(info);
