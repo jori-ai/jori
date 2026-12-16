@@ -43,7 +43,10 @@ Increment `state.today.runs` in `data/hum-state.json`.
 
 ## Step 1 — Situation snapshot
 
-> **RUN STEPS 1 AND 2 WITH THE BASH SANDBOX DISABLED (`dangerouslyDisableSandbox: true`).** Required, not optional: under the sandbox `gog` / `apple-weather` / the exercise tracker / ASC calls fail (TLS, `x509 OSStatus -26276`) and hum goes blind to tasks, calendar, weather, exercise and TestFlight crashes. Keep the harvest in this Max-authenticated turn. Do NOT disable the sandbox for any other step. (Why: hum-detail.md § Step 1.)
+Run steps 1 and 2 in this authenticated turn. Both commands need host access for calendar, weather, tasks, exercise and TestFlight data (see hum-detail.md § Step 1).
+
+- **ChatGPT quota fallback** — Use the available `jori_bash` tool for the two commands below. The supervisor runs them on the host through Jori’s normal guards. No Claude sandbox flag is needed or supported. If this tool is absent or denies the operation, report the blocker. Keep the same privacy, permission and delivery rules throughout.
+- **Claude** — Use Bash with `dangerouslyDisableSandbox: true` for steps 1 and 2 only. Keep the sandbox enabled for every other step.
 
 Single cached composite (2-min TTL), input to every harvester and the ranker:
 
@@ -69,7 +72,7 @@ If the snapshot fails (empty/invalid JSON), log `run:error:no_situation` to `hum
 
 ## Step 2 — Topic harvest (parallel, one shell call)
 
-**Run with the Bash sandbox disabled** (`dangerouslyDisableSandbox: true`) — see Step 1.
+Use the same tool and execution settings as Step 1 for this harvest.
 
 **Set `HUM_FOCUS_LANES` from the dispatch payload's `lanes`.** Not optional — it is the whole point of an event dispatch. Without it the lanes the triggering event implicated are skipped by their own cadence and hum harvests something unrelated. (Incident: hum-detail.md § Step 2.)
 
