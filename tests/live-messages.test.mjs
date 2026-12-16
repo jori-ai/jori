@@ -30,7 +30,7 @@ function fixture() {
     { ts: iso(NOW - 1 * H), kind: "message", chat_id: "im1", chat_name: "Alex", is_group: false, from_me: true, sender: "me", text: "Yes, see you there" },
   ]);
   write(p.whatsapp, [
-    { ts: iso(NOW - 30 * 60e3), kind: "message", chat_id: "g1@g.us", is_group: true, group_name: "Book club", sender: "x@s.whatsapp.net", sender_name: "Sam", text: "Next meeting moves to Thursday" },
+    { ts: iso(NOW - 30 * 60e3), kind: "message", chat_id: "g1@g.us", is_group: true, group_name: "Book club", sender: "user@s.whatsapp.net", sender_name: "Sam", text: "Next meeting moves to Thursday" },
     { ts: iso(NOW - 25 * 60e3), kind: "message", chat_id: "status@broadcast", sender: "status", text: "a story post" },
   ]);
   write(p.slack, [
@@ -56,7 +56,7 @@ test("the block carries all three channels, both directions, and drops noise", (
   const { p } = fixture();
   fs.writeFileSync(p.session, JSON.stringify({ sessionId: "s1" }));
   const { block } = liveMessagesTurn({ now: NOW, tz: "UTC", ownerLabel: "Owner", p });
-  assert.match(block, /^<live-messages>/);
+  assert.ok(block.startsWith("<live-messages>"));
   assert.ok(block.includes("iMessage · Alex (1:1)"));
   assert.ok(block.includes("Alex: Dinner at 8?"));
   assert.ok(block.includes("Owner: Yes, see you there"));
@@ -101,11 +101,11 @@ test("per-chat and overall caps are stated, not hidden", () => {
   const block = formatBlock(rows, w, { tz: "UTC" });
   assert.ok(block.includes("m29"));
   assert.ok(!block.includes("Pat: m0\n"));
-  assert.match(block, /10 older messages in these chats not shown/);
+  assert.ok(block.includes("10 older messages in these chats not shown"));
   const many = [];
   for (let c = 0; c < 10; c++) for (let i = 0; i < 20; i++) many.push({ channel: "slack", ms: NOW - (c * 20 + i) * 1000, chat_id: `c${c}`, chat: `#c${c}`, is_group: true, from_me: true, who: "me", text: `x${c}-${i}` });
   const capped = formatBlock(many, w, { tz: "UTC", maxLines: 40 });
-  assert.match(capped, /quieter chats? \(\d+ messages?\) not shown/);
+  assert.match(capped, /quieter chats? \(\d+ messages?\) not shown/); // lang-regex-ok: generated truncation counter
   assert.ok(capped.includes("#c0"), "the most recent chat is kept");
 });
 

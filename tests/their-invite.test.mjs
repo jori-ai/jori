@@ -29,9 +29,9 @@ const theirs = (over = {}) => ({
 test("same person, or a colleague at a company domain, is the same party", () => {
   assert.ok(sameParty("pat@builder.test", ["pat@builder.test"]));
   assert.ok(sameParty("office@builder.test", ["lee@builder.test"]));
-  assert.ok(!sameParty("someone@gmail.com", ["friend@gmail.com"]), "a shared mail provider is not a company");
-  assert.ok(sameParty("friend@gmail.com", ["Friend@gmail.com"]));
-  assert.ok(!sameParty("room@resource.calendar.google.com", ["room@resource.calendar.google.com"]));
+  assert.ok(!sameParty("someone@gmail.com", ["user@gmail.com"]), "a shared mail provider is not a company");
+  assert.ok(sameParty("user@gmail.com", ["User@gmail.com"]));
+  assert.ok(!sameParty("example@resource.calendar.google.com", ["example@resource.calendar.google.com"]));
 });
 
 test("their invitation is found for the slot we are about to invite them to", () => {

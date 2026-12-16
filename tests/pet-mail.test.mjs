@@ -47,10 +47,10 @@ test("queries: the service, airline authorizations, and the user's sent mail nam
 
 test("own request candidates: sent by the user to an airline only", () => {
   const airlines = ["jetblue.com", "etihad.ae"];
-  assert.equal(isOwnPetRequestCandidate({ from: "Me <me@example.com>", to: "Pets <pets@etihad.ae>", labels: ["SENT"] }, { airlines }), true);
+  assert.equal(isOwnPetRequestCandidate({ from: "Me <me@example.com>", to: "Pets <reservations@etihad.ae>", labels: ["SENT"] }, { airlines }), true);
   assert.equal(isOwnPetRequestCandidate({ from: "Me <me@example.com>", to: "noreply@opendoorsnfp.com", labels: ["SENT"] }, { airlines }), false);
   assert.equal(isOwnPetRequestCandidate({ from: "Me <me@example.com>", to: "assistant@example.net", labels: ["SENT"] }, { airlines }), false);
-  assert.equal(isOwnPetRequestCandidate({ from: "Air <x@jetblue.com>", to: "me@example.com", labels: ["INBOX"] }, { airlines }), false);
+  assert.equal(isOwnPetRequestCandidate({ from: "Air <reservations@jetblue.com>", to: "me@example.com", labels: ["INBOX"] }, { airlines }), false);
 });
 
 test("signals: one per message, kept until stale; confirmed beats a later requested", () => {

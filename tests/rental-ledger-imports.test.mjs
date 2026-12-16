@@ -19,6 +19,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { createRequire } from "node:module";
 
@@ -69,6 +70,18 @@ const readers = () => {
 
 test("the portfolio CLI is among the readers found", () => {
   assert.ok(readers().some((r) => r.name === "bin/rentals"), "bin/rentals should require lib/rental-ledger.js");
+});
+
+test("rental help works with no optional network documentation installed", () => {
+  const run = command => spawnSync(process.execPath, [toolsPath("bin/rentals"), command], { encoding: "utf8" });
+  const help = run("help");
+  assert.equal(help.status, 0, help.stderr);
+  assert.ok(help.stdout.includes("networks"));
+  if (!fs.existsSync(toolsPath("lib/rental-networks.js"))) {
+    const missing = run("networks");
+    assert.equal(missing.status, 1);
+    assert.ok(missing.stderr.includes("Network documentation is unavailable"));
+  }
 });
 
 test("every reader imports every ledger symbol it uses", () => {

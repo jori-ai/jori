@@ -155,20 +155,20 @@ test("a stop inside another's time doesn't open a false gap", () => {
 
 test("mainland map shift: a GPS stop matches its shifted guide place; Hong Kong stays plain", async () => {
   const { placeDistanceM, wgsToGcj, onMainland } = await import("../lib/guide-link.mjs");
-  const gps = [22.5479, 114.0915]; // Shenzhen, plain GPS
+  const gps = [22.548, 114.092]; // Shenzhen, plain GPS
   const shifted = wgsToGcj(...gps);
   assert.ok(haversineM(...gps, ...shifted) > 300, "the shift is several hundred metres");
   assert.ok(placeDistanceM(...gps, ...shifted) < 5);
   assert.ok(placeDistanceM(...shifted, ...shifted) < 5, "a stop already on the guide's datum still matches");
-  assert.equal(onMainland(22.2848, 114.1503), false, "Hong Kong");
-  assert.equal(onMainland(22.1987, 113.5439), false, "Macau");
+  assert.equal(onMainland(22.285, 114.150), false, "Hong Kong");
+  assert.equal(onMainland(22.199, 113.544), false, "Macau");
   assert.equal(onMainland(48.85, 2.35), false, "Paris");
 });
 
 test("the Hong Kong / Shenzhen line", async () => {
   const { onMainland } = await import("../lib/guide-link.mjs");
   for (const [name, ll, main] of [
-    ["Huaqiangbei", [22.5479, 114.0915], true], ["Shekou", [22.483, 113.912], true], ["Nanshan", [22.523, 113.918], true],
+    ["Huaqiangbei", [22.548, 114.092], true], ["Shekou", [22.483, 113.912], true], ["Nanshan", [22.523, 113.918], true],
     ["Dapeng", [22.594, 114.514], true], ["Sham Shui Po", [22.330, 114.162], false], ["Sheung Wan", [22.286, 114.150], false],
     ["Tuen Mun", [22.391, 113.977], false], ["Sheung Shui", [22.501, 114.128], false], ["Lantau", [22.25, 113.90], false],
   ]) assert.equal(onMainland(...ll), main, name);

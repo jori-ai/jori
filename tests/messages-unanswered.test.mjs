@@ -11,7 +11,7 @@ const H = 3600e3;
 const NOW = Date.parse("2026-11-30T15:00:00Z");
 const iso = (ms) => new Date(ms).toISOString();
 
-const judged = (over) => ({ channel: "whatsapp", message_id: "m1", chat_id: "c1@s.whatsapp.net", chat: null, is_group: false, from: "Dana", text: "Can you send me the lease today?", level: "important", sent_at: iso(NOW - 3 * H), ...over });
+const judged = (over) => ({ channel: "whatsapp", message_id: "m1", chat_id: "user@s.whatsapp.net", chat: null, is_group: false, from: "Dana", text: "Can you send me the lease today?", level: "important", sent_at: iso(NOW - 3 * H), ...over });
 
 function reader(files) {
   return (file) => files[path.basename(file)] || [];
@@ -34,8 +34,8 @@ test("a message the user answered in that chat is not offered", () => {
   const files = {
     "message-alert-log.jsonl": [judged()],
     "whatsapp-inbox.jsonl": [
-      { ts: iso(NOW - 3 * H), kind: "message", chat_id: "c1@s.whatsapp.net", sender_name: "Dana", text: "Can you send me the lease today?" },
-      { ts: iso(NOW - 2 * H), kind: "message", chat_id: "c1@s.whatsapp.net", from_me: true, text: "Sending it tonight" },
+      { ts: iso(NOW - 3 * H), kind: "message", chat_id: "user@s.whatsapp.net", sender_name: "Dana", text: "Can you send me the lease today?" },
+      { ts: iso(NOW - 2 * H), kind: "message", chat_id: "user@s.whatsapp.net", from_me: true, text: "Sending it tonight" },
     ],
   };
   assert.equal(pickUnanswered({ tools: "/x", now: NOW, read: reader(files) }), null);
@@ -49,8 +49,8 @@ test("an unanswered one becomes a candidate with its chat context and the backlo
       judged({ channel: "imessage", message_id: "g2", chat_id: "chat-x", from: "Lee", level: "urgent", text: "Locked out, are you home?", sent_at: iso(NOW - 1 * H) }),
     ],
     "whatsapp-inbox.jsonl": [
-      { ts: iso(NOW - 4 * H), kind: "message", chat_id: "c1@s.whatsapp.net", sender_name: "Dana", text: "Hi!" },
-      { ts: iso(NOW - 3 * H), kind: "message", chat_id: "c1@s.whatsapp.net", sender_name: "Dana", text: "Can you send me the lease today?" },
+      { ts: iso(NOW - 4 * H), kind: "message", chat_id: "user@s.whatsapp.net", sender_name: "Dana", text: "Hi!" },
+      { ts: iso(NOW - 3 * H), kind: "message", chat_id: "user@s.whatsapp.net", sender_name: "Dana", text: "Can you send me the lease today?" },
     ],
     "slack-inbox.jsonl": [{ ts: iso(NOW - 5 * H), kind: "message", channel_id: "D9", user_name: "Robin", text: "Deck review?" }],
     "imessage-inbox.jsonl": [{ ts: iso(NOW - 1 * H), kind: "message", chat_id: "chat-x", sender_name: "Lee", text: "Locked out, are you home?" }],
