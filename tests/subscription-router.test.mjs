@@ -331,6 +331,34 @@ test("background outcomes separate unfinished work from a quiet success", async 
   assert.equal(response.stdout.trim(),"[completed silently]");
 });
 
+test("an unfinished fallback job pages once, by name and outcome, until Claude is back", async () => {
+  const {IncompletePages}=await import("../agent/supervisor/quota-fallback.mjs");
+  const pages=new IncompletePages();
+  const miss=outcome=>({provider:"chatgpt",is_error:true,outcome});
+  const first=pages.page(miss("partial"),"watch-action","0a1b2c");
+  for (const part of ["ChatGPT could not finish background task","watch-action","partial","0a1b2c"]) assert.ok(first.includes(part),part);
+  assert.ok(pages.page(miss("blocked"),"hum","3d4e5f").includes("hum (blocked, 3d4e5f)"));
+  assert.equal(pages.page(miss("partial"),"hum","6a7b8c"),null);
+  assert.equal(pages.page({provider:"chatgpt",is_error:false,outcome:"silent"},"hum","b1"),null);
+  assert.equal(pages.page({is_error:true,fallbackFailed:true},"hum","b2"),null);
+  assert.equal(pages.page(miss("partial"),"hum","b3"),null);
+  assert.equal(pages.page({is_error:false,num_turns:3},"daily-summary","c1"),null);
+  assert.ok(pages.page(miss("interrupted"),"hum","d1").includes("hum (interrupted, d1)"));
+});
+
+test("the process manager's activity clock restarts at dispatch and moves with fallback progress", () => {
+  // agent/bin/process-manager.mjs SIGKILLs an ops tier whose in-flight turn has
+  // a lastEventAgeMs past its threshold. A ChatGPT turn makes no Claude stream
+  // events, so without these touches the idle time before a dispatch counted as
+  // the turn's silence and healthy turns were killed seconds after they began.
+  const src=fs.readFileSync(path.join(root,"agent/supervisor/index.mjs"),"utf8");
+  const at=src.indexOf('this.dispatcher.on("dispatching", (item) => {');
+  assert.notEqual(at,-1);
+  assert.ok(src.slice(at,at+120).includes("this.state.touch();"),"a dispatch must restart the activity clock");
+  const progress=src.split("\n").find(l=>l.trim().startsWith("fallbackProgress:"));
+  assert.ok(progress?.includes("this.state.touch()"),"fallback progress must refresh the activity clock");
+});
+
 test("reviewer uses a separate tool-free turn with no inherited shell, history, or MCP",async()=>{
   const {extraTools,independentReview,reviewer}=await import("../lib/fallback-tools.mjs");
   assert.deepEqual(extraTools({agent:true,shell:true}),[reviewer]);

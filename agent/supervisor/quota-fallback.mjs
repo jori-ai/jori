@@ -146,3 +146,24 @@ export class QuotaFallback {
     }
   }
 }
+
+// The system page for a background job ChatGPT could not finish. It names the
+// job, how the turn ended and the task id, once per job while ChatGPT stands
+// in: a job that re-runs every few minutes would otherwise page on each miss.
+// Every miss still lands in the event log (fallback.incomplete). A Claude turn
+// that completes means the allowance is back, which re-arms every job.
+export class IncompletePages {
+  constructor() { this.paged = new Set(); }
+
+  // Returns the page text, or null when nothing should be sent.
+  page(result, source, id) {
+    if (!result) return null;
+    if (result.provider !== "chatgpt") {
+      if (!result.provider && !result.is_error) this.paged.clear();
+      return null;
+    }
+    if (!result.is_error || this.paged.has(source)) return null;
+    this.paged.add(source);
+    return `⚠️ ChatGPT could not finish background task ${source} (${result.outcome || "unverified"}, ${id}). Check its result before retrying. Further ${source} misses are logged, not paged, until Claude is back.`;
+  }
+}

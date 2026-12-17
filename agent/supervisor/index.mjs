@@ -67,6 +67,7 @@ import {
 } from "./context-guard.mjs";
 import { installRoot, installTools } from "../../lib/root.cjs";
 import subscription from "../../lib/subscription-router.cjs";
+import { IncompletePages } from "./quota-fallback.mjs";
 import { BriefInjector, briefReady, refreshDetached } from "../../lib/memory-brief.mjs";
 
 const HOME = process.env.HOME;
@@ -338,6 +339,7 @@ class Supervisor {
       this.eventLog.append({ kind: "fallback.interrupted", itemId: item.id });
       this._sendPush(`⚠️ ChatGPT was interrupted during task ${item.id.slice(0, 8)}. It may have taken action. Saved for review without automatic replay.`);
     };
+    this.incompletePages = new IncompletePages();
     this.queueRestored = false;
     this.gmailSource = new GmailSource({
       lastHistoryFile: path.join(JORI_ROOT, "data/last-history-id.json"),
@@ -1087,8 +1089,9 @@ class Supervisor {
       const source = info.message?.source || wakeSource || "-";
       if (info.result.provider === "chatgpt" && info.result.is_error) {
         this.eventLog.append({ kind: "fallback.incomplete", itemId: info.message?.id, source, outcome: info.result.outcome });
-        this._sendPush(`⚠️ ChatGPT could not finish background task ${shortId}. Check its result before retrying.`);
       }
+      const missed = this.incompletePages.page(info.result, source, shortId);
+      if (missed) this._sendPush(missed);
       const ms = info.result.duration_ms ?? "?";
       const cost = (info.result.total_cost_usd || 0).toFixed(4);
       const turns = info.result.num_turns ?? "?";
