@@ -15,6 +15,11 @@ Refusals raise PlacesRefused(code, reason): 3 month blocked by places-budget,
 4 tier opt-in/daily cap, 5 month ceiling, 6 cannot verify (wrong host, policy /
 ledger / lock unreadable — fail closed). Every refusal and every live call is
 logged (places_log). HTTP errors from Google propagate as urllib errors.
+
+The cost is reserved before the request and given back when Google turns the
+request away (HTTP 429 or 5xx): Google bills only the requests it answers, so
+the ledger counts what the bill will. A request with no status (a timeout)
+stays counted.
 """
 import json
 import os
@@ -195,11 +200,46 @@ def preflight(tool, method, tier, n=1, caller=None, ask=None):
         s["est_usd"] = round(s["est_usd"] + cost, 6)
         led["total_usd"] = round(float(led.get("total_usd") or 0) + cost, 6)
         led["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        tmp = f"{path}.{os.getpid()}.tmp"
-        with open(tmp, "w") as f:
-            json.dump(led, f, indent=1)
-        os.replace(tmp, path)
-    return {"caller": caller, "sku": sku, "cost": cost}
+        _save_ledger(path, led)
+    return {"caller": caller, "sku": sku, "cost": cost, "n": n, "month": led["month"]}
+
+
+def _save_ledger(path, led):
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(led, f, indent=1)
+    os.replace(tmp, path)
+
+
+def not_billed(status):
+    """Google bills only the requests it answers: a 429 or a 5xx is not on the bill
+    (twin of places-client.js notBilled). No status at all may have been answered."""
+    return status == 429 or (isinstance(status, int) and status >= 500)
+
+
+def release(res):
+    """Give back a preflight reservation for a request Google turned away (not_billed).
+    A refund that cannot be written leaves the ledger high, the safe side."""
+    if not res or not res.get("sku"):
+        return
+    path = _ledger_file()
+    try:
+        with _Lock(path):
+            if not os.path.exists(path):
+                return
+            with open(path) as f:
+                led = json.load(f)
+            s = (led.get("skus") or {}).get(res["sku"])
+            if led.get("month") != res.get("month") or not s:
+                return  # a new month: nothing of ours to give back
+            n = int(res.get("n") or 1)
+            s["calls"] = max(0, int(s.get("calls", 0)) - n)
+            s["est_usd"] = max(0.0, round(float(s.get("est_usd") or 0) - res["cost"], 6))
+            led["total_usd"] = max(0.0, round(float(led.get("total_usd") or 0) - res["cost"], 6))
+            led["updated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+            _save_ledger(path, led)
+    except Exception:
+        pass
 
 
 def _key(api_key):
@@ -245,6 +285,8 @@ def _request(tool, method, path, body, mask, tier, timeout, ask, api_key, caller
     finally:
         places_log.log_call(tool, method, tier=tier, status=status, ms=(time.time() - t0) * 1000, **ask)
         places_guard.count_tier_call(res["caller"], tier)
+        if not_billed(status):
+            release(res)
 
 
 def post(tool, path, body, mask, method, tier=None, timeout=15, api_key=None, caller=None, **ask):

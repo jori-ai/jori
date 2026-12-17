@@ -148,6 +148,49 @@ class ClientGates(unittest.TestCase):
         self.assertTrue(line["blocked"])
         self.assertTrue(line["note"].startswith("refused 4"))
 
+    def _post_with_status(self, status):
+        """One nearby search answered with `status` (None: the connection dropped)."""
+        import urllib.error
+        real = self.pc.urllib.request.urlopen
+
+        def fake(*a, **k):
+            if status is None:
+                raise urllib.error.URLError("connection reset")
+            if status >= 400:
+                raise urllib.error.HTTPError("u", status, "x", {}, None)
+
+            class R:
+                def __enter__(self): return self
+                def __exit__(self, *e): return False
+                def read(self): return b'{"places": []}'
+            R.status = status
+            return R()
+        self.pc.urllib.request.urlopen = fake
+        try:
+            return self.pc.post("findme", "places:searchNearby", {}, "places.displayName", "searchNearby", api_key="k")
+        except Exception as e:
+            return e
+        finally:
+            self.pc.urllib.request.urlopen = real
+
+    def test_turned_away_request_gives_its_reservation_back(self):
+        # Google bills only what it answers: a 429 or 5xx is not on the bill (twin of places-client.js).
+        self.policy["assumed_free_per_month"] = {}
+        self.policy["monthly_ceiling_usd"] = 0.07           # two billable Pro calls
+        self._write_policy()
+        for status in [429, 503] * 10:
+            self.assertEqual(getattr(self._post_with_status(status), "code", None), status)
+        with open(os.environ["PLACES_LEDGER_FILE"]) as f:
+            led = json.load(f)
+        self.assertEqual(led["skus"]["Places API Nearby Search Pro"]["calls"], 0)
+        self.assertEqual(led["total_usd"], 0)
+        self._post_with_status(200)                          # answered: billed
+        self._post_with_status(None)                         # no status: may have been answered, stays counted
+        with open(os.environ["PLACES_LEDGER_FILE"]) as f:
+            led = json.load(f)
+        self.assertEqual(led["skus"]["Places API Nearby Search Pro"]["calls"], 2)
+        self.assertAlmostEqual(led["total_usd"], 0.064)
+
 
 if __name__ == "__main__":
     unittest.main()

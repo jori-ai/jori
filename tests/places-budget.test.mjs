@@ -105,6 +105,76 @@ test("places-budget: a notify-only scope over its cap quotes how to stop it, and
   }
 });
 
+// The local ledger is what refuses calls, and the bill-based levels never see
+// it: a ceiling that refused every paid call for days said nothing. `check`
+// now posts one notice a month, the first time the ceiling refuses a call.
+const NSE = "Places API Nearby Search Enterprise";
+const refusedAt = (ts) => ({ ts, tool: "t", method: "searchNearby", tier: "enterprise", sku: NSE, blocked: true, note: "refused 5: Places month ceiling: $40.00 spent" });
+const POLICY = { monthly_ceiling_usd: 40, assumed_free_per_month: { [NSE]: 800 } };
+// A ledger file of this test's own; ceilingNoticeNow reads it at send time.
+function ledgerAt(total, nseCalls) {
+  const f = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "pb-ledger-")), "ledger.json");
+  fs.writeFileSync(f, JSON.stringify({ month: "2026-12", skus: { [NSE]: { calls: nseCalls, est_usd: total } }, total_usd: total }));
+  process.env.PLACES_LEDGER_FILE = f;
+  return f;
+}
+
+test("places-budget: one notice the first time in a month the ledger ceiling refuses a call", () => {
+  const PB = require("../bin/places-budget");
+  const entries = [
+    refusedAt("2026-12-04T04:12:00Z"), refusedAt("2026-12-05T01:00:00Z"),
+    { ts: "2026-12-05T02:00:00Z", tool: "t", method: "searchText", blocked: true, note: "refused 4: daily cap" }, // not the ceiling
+    refusedAt("2026-11-30T23:00:00Z"),                                                                           // last month
+  ];
+  const r = PB.ceilingRefusals(entries, "2026-12");
+  assert.deepEqual([r.refused, r.first, Object.keys(r.kinds)], [2, "2026-12-04T04:12:00Z", [NSE]]);
+  ledgerAt(40, 1840);
+  const figures = { month: "2026-12", entries, ledger_usd: 40, log_usd: 3.6, bill_usd: 3.19, ceiling_usd: 40, now: new Date("2026-12-05T03:00:00Z") };
+  const first = PB.ledgerState(null, figures);
+  assert.equal(first.due, true, "the first refusal of the month makes a notice due");
+  const notice = PB.ceilingNoticeNow(first.state, { kinds: first.kinds, policy: POLICY, pools: {} });
+  assert.match(notice, /^⚠️ Places is off for paid lookups/);
+  assert.match(notice, /\$40\.00 of the \$40\.00/);
+  assert.match(notice, /bill for the month says \$3\.19/);
+  assert.match(notice, /come to \$3\.60 by my call log/);
+  assert.match(notice, /places-budget ledger --write/);                     // ledger is the odd one out
+  // Recorded as sent: silent for the rest of the month, whatever else is refused.
+  const later = PB.ledgerState({ ...first.state, noticed_at: "2026-12-05T03:00:01Z" }, { ...figures, entries: [...entries, refusedAt("2026-12-09T00:00:00Z")] });
+  assert.equal(later.due, false);
+  assert.equal(later.state.refused, 3);
+  // A new month starts over; nothing refused, nothing due.
+  assert.equal(PB.ledgerState({ ...first.state, noticed_at: "x" }, { ...figures, month: "2027-01" }).due, false);
+  assert.equal(PB.ledgerState({ ...first.state, month: "2026-11", noticed_at: "x" }, figures).due, true);
+  // Real spend: the log agrees with the ledger, so the notice says so instead of offering a reset.
+  const real = PB.ceilingNoticeText({ ...first.state, log_usd: 39.9, bill_usd: 31 });
+  assert.match(real, /real spend/);
+  assert.doesNotMatch(real, /--write/);
+});
+
+// The notice is checked again when it is sent: `places-budget ledger --write`
+// can land between the refusal and the next hourly check, and a notice sent
+// then would say Places is off (and, with the ledger now agreeing with the
+// log, call it real spend) when nothing is refused any more.
+test("places-budget: no notice when the ledger was rebuilt between the refusal and the send", () => {
+  const PB = require("../bin/places-budget");
+  const pc = require("../lib/places-client.js");
+  const entries = [refusedAt("2026-12-04T04:12:00Z"), refusedAt("2026-12-05T01:00:00Z")];
+  const f = ledgerAt(40, 1840);
+  const { state, due, kinds } = PB.ledgerState(null, { month: "2026-12", entries, ledger_usd: 40, log_usd: 3.6, bill_usd: 3.19, ceiling_usd: 40 });
+  assert.equal(due, true);
+  // `places-budget ledger --write` runs now, before the send.
+  pc.writeLedger({ month: "2026-12", skus: { [NSE]: { calls: 697, est_usd: 0 } }, total_usd: 3.6 });
+  assert.equal(PB.ceilingNoticeNow(state, { kinds, policy: POLICY, pools: {} }), null);
+  // The next check counts only refusals after the rebuild: nothing due.
+  const rebuilt = JSON.parse(fs.readFileSync(f, "utf8"));
+  assert.equal(PB.ledgerState(state, { month: "2026-12", entries, ledger_usd: 3.6, log_usd: 3.6, bill_usd: 3.19, ceiling_usd: 40, rebuilt_at: rebuilt.rebuilt_at }).due, false);
+  // A rebuilt ledger does not hide a bill that really is at the ceiling.
+  assert.match(PB.ceilingNoticeNow({ ...state, log_usd: 3.6, bill_usd: 40.5 }, { kinds, policy: POLICY, pools: {} }) || "", /real spend/);
+  // Nor a raised ceiling: refusing then, not now.
+  ledgerAt(40, 1840);
+  assert.equal(PB.ceilingNoticeNow(state, { kinds, policy: { ...POLICY, monthly_ceiling_usd: 60 }, pools: {} }), null);
+});
+
 test("places-budget with no config: one local-guard scope, and check is off rather than broken", () => {
   const empty = fs.mkdtempSync(path.join(os.tmpdir(), "pb-empty-"));
   const bin = path.join(path.dirname(new URL(import.meta.url).pathname), "../bin/places-budget");

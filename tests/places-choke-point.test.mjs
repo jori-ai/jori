@@ -63,6 +63,7 @@ function sandbox(policyPatch = {}, ledger = null, state = null) {
   process.env.PLACES_LEDGER_FILE = path.join(d, "ledger.json");
   process.env.PLACES_BUDGET_STATE_FILE = path.join(d, "state.json");
   process.env.PLACES_LOG_FILE = path.join(d, "calls.jsonl");
+  process.env.PLACES_TIER_COUNTS_FILE = path.join(d, "counts.json");
   return d;
 }
 const pc = () => require("../lib/places-client.js");
@@ -128,6 +129,77 @@ test("a refused request is logged as blocked and never reaches the network", asy
   const line = JSON.parse(fs.readFileSync(path.join(d, "calls.jsonl"), "utf8").trim().split("\n").pop());
   assert.equal(line.blocked, true);
   assert.match(line.note, /^refused 5/);
+});
+
+// Google bills only what it answers: per day and SKU the billing export's count
+// equals the logged 2xx lines, every 429 (the project's per-day quota) and 5xx
+// missing from it. A reservation for a turned-away request is given back.
+test("a request Google turns away (429 / 5xx) gives its reservation back; a 2xx or no status keeps it", async () => {
+  const realFetch = globalThis.fetch;
+  const sku = "Places API Nearby Search Enterprise";
+  const ledger = () => JSON.parse(fs.readFileSync(process.env.PLACES_LEDGER_FILE, "utf8"));
+  try {
+    for (const status of [429, 503]) {
+      sandbox({ monthly_ceiling_usd: 5, assumed_free_per_month: {} });
+      globalThis.fetch = async () => new Response("{}", { status });
+      for (let i = 0; i < 3; i++) {
+        await assert.rejects(pc().post("example-tool", "places:searchNearby", {}, { mask: "places.rating", method: "searchNearby", key: "k" }),
+          (e) => e.status === status);
+      }
+      assert.deepEqual([ledger().skus[sku].calls, ledger().skus[sku].est_usd, ledger().total_usd], [0, 0, 0], `status ${status}`);
+    }
+    sandbox({ monthly_ceiling_usd: 5, assumed_free_per_month: {} });
+    globalThis.fetch = async () => new Response(JSON.stringify({ places: [] }), { status: 200 });
+    await pc().post("example-tool", "places:searchNearby", {}, { mask: "places.rating", method: "searchNearby", key: "k" });
+    globalThis.fetch = async () => { throw new Error("connection reset"); };   // no status: may have been answered
+    await assert.rejects(pc().post("example-tool", "places:searchNearby", {}, { mask: "places.rating", method: "searchNearby", key: "k" }));
+    assert.equal(ledger().skus[sku].calls, 2);
+    assert.equal(ledger().total_usd, 0.07);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test("a run of quota refusals cannot walk the ledger to the ceiling", async () => {
+  // The ceiling admits 3 billable calls. 50 turned-away requests leave it free for the next real one.
+  sandbox({ monthly_ceiling_usd: 0.105, assumed_free_per_month: {} });
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = async () => new Response("{}", { status: 429 });
+    for (let i = 0; i < 50; i++) {
+      await assert.rejects(pc().post("example-tool", "places:searchNearby", {}, { mask: "places.rating", method: "searchNearby", key: "k" }),
+        (e) => e.status === 429);
+    }
+    assert.equal(pc().preflight("example-tool", "searchNearby", "enterprise").cost, 0.035);
+  } finally { globalThis.fetch = realFetch; }
+});
+
+test("ledgerFromLog: the ledger the call log implies, priced the way preflight prices", () => {
+  const { ledgerFromLog } = pc();
+  const policy = { assumed_free_per_month: { "Places API Nearby Search Enterprise": 1 } };
+  const line = (ts, extra = {}) => ({ ts, tool: "t", method: "searchNearby", tier: "enterprise", cached: false, status: 200, n: 1, ...extra });
+  const entries = [
+    line(`${month}-02T00:00:00Z`),                     // inside the assumed allowance: $0
+    line(`${month}-02T00:01:00Z`, { status: 429 }),    // turned away: not billed
+    line(`${month}-02T00:02:00Z`, { status: 503 }),
+    line(`${month}-02T00:03:00Z`, { blocked: true }),  // refused here: never sent
+    line(`${month}-02T00:04:00Z`, { cached: true }),
+    line(`${month}-02T00:05:00Z`, { status: null }),   // no status: may have been answered
+    line(`${month}-02T00:06:00Z`),
+    line("1999-01-01T00:00:00Z"),                      // another month
+  ];
+  const led = ledgerFromLog(entries, policy, {}, month);
+  assert.deepEqual(led.skus["Places API Nearby Search Enterprise"], { calls: 3, est_usd: 0.07 });
+  assert.equal(led.total_usd, 0.07);
+});
+
+test("writeLedger replaces this month's ledger under the lock and keeps last month's total", () => {
+  sandbox({}, { month, skus: { S: { calls: 9, est_usd: 9 } }, total_usd: 9, previous: { month: "1999-12", total_usd: 1 } });
+  const out = pc().writeLedger({ month, skus: { S: { calls: 2, est_usd: 0.07 } }, total_usd: 0.07 });
+  const onDisk = JSON.parse(fs.readFileSync(process.env.PLACES_LEDGER_FILE, "utf8"));
+  assert.equal(onDisk.total_usd, 0.07);
+  assert.deepEqual(onDisk.previous, { month: "1999-12", total_usd: 1 });
+  assert.ok(out.rebuilt_at);
+  assert.equal(fs.existsSync(`${process.env.PLACES_LEDGER_FILE}.lock`), false);
+  assert.equal(JSON.parse(fs.readFileSync(`${process.env.PLACES_LEDGER_FILE}.before-rebuild`, "utf8")).total_usd, 9); // the old one, kept
 });
 
 test("an empty allowed_hosts is a single-machine installation: any host", () => {

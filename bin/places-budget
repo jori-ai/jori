@@ -33,6 +33,16 @@
  *   places-budget audit [--month YYYY-MM] [--by job|lane|day|query|tool|sku] [--no-bq] [--json]
  *                                  who spent the month: the call log grouped by
  *                                  caller, reconciled per SKU against the bill
+ *   places-budget ledger [--write] [--json]
+ *                                  the local spend ledger (what refuses calls)
+ *                                  beside the ledger the call log implies and the
+ *                                  bill; --write replaces the ledger with the log's
+ *
+ * The bill-based levels above never see the local ledger, which is what
+ * actually refuses calls at the month ceiling (lib/places-client.js). So
+ * `check` also records the ledger, the log's figure and the bill every hour,
+ * and posts one system-channel notice the first time in a month the ceiling
+ * refuses a call.
  */
 
 const fs = require("fs");
@@ -60,7 +70,7 @@ const LOG_FILE = path.join(ROOT, "data/logs/places-budget.log");
  */
 const CONFIG = localConfig("places-budget", {});
 const BQ_PROJECT = CONFIG.bq_project || instance().gcp_project || "";
-const { readPlacesLog, summarize, attribution, GOOGLE_METHOD, LOG_FILE: CALL_LOG, auditRows, skuFor } =
+const { readPlacesLog, summarize, attribution, GOOGLE_METHOD, LOG_FILE: CALL_LOG, auditRows, skuFor, priceFor } =
   require("../lib/places-log.js");
 // Calls on our key that this repo did not make. Above this many in the
 // window, `check` says so on the phone — another project holding the same key
@@ -316,6 +326,96 @@ function evaluate(spend, prev, month) {
   return { scopes, unscoped };
 }
 
+/** Pure: this month's calls the ledger ceiling refused (lib/places-client.js
+ *  logs each as blocked, note "refused 5: …") after `since` (a rebuilt ledger
+ *  starts the count over), the first one, and each kind refused (SKU → line). */
+function ceilingRefusals(entries, month, since = null) {
+  let refused = 0, first = null;
+  const kinds = {};
+  const after = since ? Date.parse(since) : null;
+  for (const e of entries || []) {
+    const ts = String(e.ts);
+    if (!e.blocked || !ts.startsWith(month) || !String(e.note || "").startsWith("refused 5")) continue;
+    if (after != null && !(Date.parse(ts) > after)) continue;
+    refused += Number(e.n) || 1;
+    if (!first || ts < first) first = ts;
+    const sku = e.sku || skuFor(e.method, e.tier) || `${e.method}/${e.tier}`;
+    kinds[sku] = { method: e.method, tier: e.tier, n: Number(e.n) || 1 };
+  }
+  return { refused, first, kinds };
+}
+
+/** Pure: the notice for a ceiling that is refusing. Says which of the three
+ *  figures is the odd one out, so it reads as a decision, not a puzzle. */
+function ceilingNoticeText(s) {
+  const when = s.first_refused ? ` since ${String(s.first_refused).slice(0, 16).replace("T", " ")} UTC` : "";
+  const bill = s.bill_usd == null ? "Google's bill could not be read" : `Google's bill for the month says ${usd(s.bill_usd)} (it lags a few hours)`;
+  const head =
+    `⚠️ Places is off for paid lookups: my spend ledger is at ${usd(s.ledger_usd)} of the ${usd(s.ceiling_usd)} monthly ceiling, ` +
+    `so I have refused ${s.refused.toLocaleString("en-US")} lookups${when}, and stop names, calendar addresses and venue checks go unresolved meanwhile. ` +
+    `${bill}, and the calls Google actually answered come to ${usd(s.log_usd)} by my call log.`;
+  const tail = s.ledger_usd - s.log_usd > LEDGER_DRIFT_USD
+    ? ` The ledger is ${usd(s.ledger_usd - s.log_usd)} above what the log supports: \`places-budget ledger\` shows the difference per SKU, and \`places-budget ledger --write\` resets it from the log.`
+    : " The call log agrees with the ledger, so this is real spend; it lifts when the month ends or the ceiling is raised.";
+  return head + tail;
+}
+// The ledger running this far above the call log's figure is a counting
+// fault, not spend.
+const LEDGER_DRIFT_USD = 1;
+const round2 = (x) => Math.round(x * 100) / 100;
+
+/**
+ * Pure: the `ledger` block of the state file, whether a notice is due, and
+ * the kinds of call refused. Due once a month, the first time the ceiling
+ * refuses a call (counted after the ledger's last rebuild); a new month
+ * starts over. Due is not send: ceilingNoticeNow checks again at send time.
+ */
+function ledgerState(prev, { month, entries, ledger_usd, log_usd, bill_usd, ceiling_usd, rebuilt_at = null, now = new Date() }) {
+  const { refused, first, kinds } = ceilingRefusals(entries, month, rebuilt_at);
+  const same = prev && prev.month === month;
+  const state = {
+    month, as_of: now.toISOString(),
+    ledger_usd: round2(ledger_usd), log_usd: round2(log_usd),
+    bill_usd: bill_usd == null ? null : round2(bill_usd),
+    ceiling_usd, refused, first_refused: first,
+    noticed_at: same ? prev.noticed_at || null : null,
+  };
+  return { state, due: refused > 0 && !state.noticed_at, kinds };
+}
+
+/**
+ * The notice to post now, or null. Reads the ledger file at send time and
+ * asks whether the ceiling would still refuse a call of a kind it refused:
+ * max(ledger, bill) + that call's cost > ceiling, priced the way preflight
+ * prices it. A ledger rebuilt (`ledger --write`) since the refusal, or a
+ * ceiling raised, means nothing is refused any more and nothing is said.
+ */
+function ceilingNoticeNow(view, { kinds, policy, pools, readLedger = () => require("../lib/places-client.js").readLedger() }) {
+  const pc = require("../lib/places-client.js");
+  const cur = readLedger();
+  const led = cur && cur.month === view.month ? cur : { month: view.month, skus: {}, total_usd: 0 };
+  const ceiling = Number(policy.monthly_ceiling_usd || 0);
+  const spent = Math.max(Number(led.total_usd || 0), Number(view.bill_usd || 0));
+  const refusing = Object.entries(kinds || {}).some(([sku, k]) =>
+    spent + pc.callCost(policy, led, pools || {}, sku, priceFor(k.method, k.tier), k.n) > ceiling);
+  if (!refusing) return null;
+  return ceilingNoticeText({ ...view, ledger_usd: round2(Number(led.total_usd || 0)), ceiling_usd: ceiling });
+}
+
+/** A job reporting its own stop on the system channel (agent/CLAUDE.md
+ *  § Outbound Precheck, class 5). It needs a decision, so it pushes. */
+function systemNotice(text) {
+  try {
+    execFileSync(path.join(__dirname, "jori-send-curl"),
+      ["--channel", "system", "--skip-precheck", "--push", "--intent", "places-ceiling", text],
+      { encoding: "utf8", timeout: 180_000 });
+    return true;
+  } catch (e) {
+    log(`ceiling notice failed via jori-send-curl: ${String(e.message).split("\n")[0]}`);
+    return false;
+  }
+}
+
 const LEVEL_RANK = { ok: 0, warned: 1, blocked: 2 };
 
 function cmdCheck() {
@@ -447,6 +547,35 @@ function cmdCheck() {
   try { pools = freePoolRemaining(fetchSkuSpend(month)); }
   catch (e) { log(`free-pool view skipped: ${e.message}`); }
 
+  // The ledger that refuses calls, beside the call log's figure and the bill.
+  // Best effort: a failure here must not stop the meter.
+  let ledgerView = prev && prev.month === month ? prev.ledger || null : null;
+  try {
+    const pc = require("../lib/places-client.js");
+    const { readPolicy } = require("../lib/places-guard.js");
+    const policy = readPolicy();
+    const entries = monthEntries(month);
+    const led = pc.readLedger();
+    const mine = led && led.month === month ? led : null;
+    const next = ledgerState(prev && prev.month === month ? prev.ledger : null, {
+      month, entries,
+      ledger_usd: mine ? Number(mine.total_usd || 0) : 0,
+      log_usd: pc.ledgerFromLog(entries, policy, pools, month).total_usd,
+      bill_usd: scopes.jori ? scopes.jori.spend_usd : null,
+      ceiling_usd: Number(policy.monthly_ceiling_usd || 0),
+      rebuilt_at: mine ? mine.rebuilt_at || null : null,
+    });
+    ledgerView = next.state;
+    log(`ledger ${usd(ledgerView.ledger_usd)} call-log ${usd(ledgerView.log_usd)} bill ${ledgerView.bill_usd == null ? "?" : usd(ledgerView.bill_usd)} ceiling ${usd(ledgerView.ceiling_usd)} refused-at-ceiling ${ledgerView.refused}`);
+    if (next.due) {
+      const notice = ceilingNoticeNow(ledgerView, { kinds: next.kinds, policy, pools });
+      if (!notice) log("ceiling notice not sent: the ledger no longer refuses those calls");
+      else if (systemNotice(notice)) ledgerView.noticed_at = new Date().toISOString();
+    }
+  } catch (e) {
+    log(`ledger view skipped: ${e.message}`);
+  }
+
   writeState({
     updated_at: new Date().toISOString(),
     month,
@@ -455,6 +584,7 @@ function cmdCheck() {
     unscoped,
     attribution: attributionState,
     free_pool_remaining: pools,
+    ledger: ledgerView,
     last_actions: actions,
   });
 
@@ -499,6 +629,77 @@ function cmdStatus(json) {
   for (const u of state.unscoped || []) {
     console.log(`  ${"unscoped".padEnd(11)} ${usd(u.spend_usd).padStart(8)}            ${u.project}`);
   }
+  const l = state.ledger;
+  if (l && l.month === state.month) {
+    console.log(`  ledger      ${usd(l.ledger_usd).padStart(8)} / ${usd(l.ceiling_usd).padStart(7)}  the local ceiling (call log says ${usd(l.log_usd)}; ` +
+      `${l.refused ? `${l.refused.toLocaleString("en-US")} calls refused at the ceiling this month` : "nothing refused at the ceiling"})`);
+  }
+}
+
+/** The ISO timestamp of the call log's oldest line (null when unreadable). */
+function firstLogTs() {
+  try {
+    const fd = fs.openSync(CALL_LOG, "r");
+    const buf = Buffer.alloc(8192);
+    const n = fs.readSync(fd, buf, 0, buf.length, 0);
+    fs.closeSync(fd);
+    return JSON.parse(buf.toString("utf8", 0, n).split("\n")[0]).ts || null;
+  } catch { return null; }
+}
+
+/**
+ * The local ledger beside what the call log implies and the bill, per SKU.
+ * --write replaces the month's ledger with the log's figure (under the
+ * ledger lock), only when the log reaches back to the start of the month.
+ */
+function cmdLedger() {
+  const month = monthKey();
+  const pc = require("../lib/places-client.js");
+  const { readPolicy } = require("../lib/places-guard.js");
+  const state = readState();
+  const pools = state && state.month === month ? state.free_pool_remaining || {} : {};
+  const cur = pc.readLedger();
+  const led = cur && cur.month === month ? cur : { month, skus: {}, total_usd: 0 };
+  const fromLog = pc.ledgerFromLog(monthEntries(month), readPolicy(), pools, month);
+  let bill = null, billErr = null;
+  try {
+    bill = {};
+    for (const b of fetchSkuSpend(month)) {
+      if (b.proj !== BQ_PROJECT) continue;
+      const x = (bill[b.sku] = bill[b.sku] || { calls: 0, cost: 0 });
+      x.calls += b.calls; x.cost += b.cost;
+    }
+  } catch (e) { bill = null; billErr = String(e.message).split("\n")[0]; }
+  const skus = [...new Set([...Object.keys(led.skus || {}), ...Object.keys(fromLog.skus), ...Object.keys(bill || {})])].sort();
+  const rows = skus.map((sku) => ({
+    sku,
+    ledger_calls: led.skus?.[sku]?.calls || 0, ledger_usd: led.skus?.[sku]?.est_usd || 0,
+    log_calls: fromLog.skus[sku]?.calls || 0, log_usd: fromLog.skus[sku]?.est_usd || 0,
+    bill_calls: bill ? bill[sku]?.calls || 0 : null, bill_usd: bill ? Math.round((bill[sku]?.cost || 0) * 100) / 100 : null,
+  }));
+  const totals = { ledger_usd: Number(led.total_usd || 0), log_usd: fromLog.total_usd,
+    bill_usd: bill ? Math.round(Object.values(bill).reduce((t, x) => t + x.cost, 0) * 100) / 100 : null };
+  const write = process.argv.includes("--write");
+  if (process.argv.includes("--json") && !write) {
+    console.log(JSON.stringify({ month, rows, totals, bill_error: billErr }, null, 2));
+    return;
+  }
+  console.log(`Places ledger ${month}: the local ledger (refuses calls at the ceiling), the call log's figure, and the bill`);
+  console.log(`  ${"sku".padEnd(48)} ${"ledger".padStart(14)} ${"call log".padStart(14)} ${"bill".padStart(14)}`);
+  const cell = (c, u) => (c == null ? "—" : `${c} ${usd(u)}`).padStart(14);
+  for (const r of rows) console.log(`  ${r.sku.slice(0, 48).padEnd(48)} ${cell(r.ledger_calls, r.ledger_usd)} ${cell(r.log_calls, r.log_usd)} ${cell(r.bill_calls, r.bill_usd)}`);
+  console.log(`  ${"total".padEnd(48)} ${usd(totals.ledger_usd).padStart(14)} ${usd(totals.log_usd).padStart(14)} ${(totals.bill_usd == null ? "—" : usd(totals.bill_usd)).padStart(14)}`);
+  console.log("  call log = live calls Google answered (or may have), priced the way the ledger prices them; the bill lags a few hours and counts the month in UTC");
+  if (billErr) console.log(`  billing export unavailable: ${billErr}`);
+  if (!write) return;
+  const first = firstLogTs();
+  if (!first || first >= `${month}-01`) {
+    console.error(`places-budget: the call log starts ${first || "(unreadable)"}, after the start of ${month}; refusing to rebuild the ledger from it`);
+    process.exit(1);
+  }
+  const out = pc.writeLedger(fromLog);
+  log(`ledger rebuilt from the call log: ${usd(totals.ledger_usd)} -> ${usd(out.total_usd)}`);
+  console.log(`ledger rewritten from the call log: ${usd(totals.ledger_usd)} -> ${usd(out.total_usd)} (the old one: ${path.basename(pc.ledgerFile())}.before-rebuild)`);
 }
 
 /** Exit 3 when the scope is blocked. Callers gate on this. */
@@ -891,6 +1092,8 @@ function main() {
       return cmdAttribution();
     case "audit":
       return cmdAudit();
+    case "ledger":
+      return cmdLedger();
     case "guard":
       if (!arg) {
         console.error("places-budget guard <scope>");
@@ -919,7 +1122,7 @@ function main() {
       console.error(
         "usage: places-budget check | status [--json] | calls | attribution | " +
           "audit [--month YYYY-MM] [--by job|lane|day|query|tool|sku] [--no-bq] [--json] | " +
-          "guard <scope> | block <scope> | unblock <scope>"
+          "ledger [--write] [--json] | guard <scope> | block <scope> | unblock <scope>"
       );
       process.exit(1);
   }
@@ -927,4 +1130,5 @@ function main() {
 
 if (require.main === module) main();
 
-module.exports = { reconcile, attributeBill, topCallersText, monthEntries, freePoolRemaining, evaluate, alertText, SCOPES };
+module.exports = { reconcile, attributeBill, topCallersText, monthEntries, freePoolRemaining, evaluate, alertText, SCOPES,
+  ceilingRefusals, ceilingNoticeText, ledgerState, ceilingNoticeNow };
