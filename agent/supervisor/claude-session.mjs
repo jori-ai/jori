@@ -59,6 +59,28 @@ export function supportsCliFlag(flag, { claudeBin = DEFAULT_CLAUDE, spawnSyncFn 
 
 export const LOCAL_RULES_FILE = "local-rules.md";
 
+/**
+ * The `--settings` fragment that keeps named MCP servers out of a session
+ * entirely: their tools, their tool names and their usage instructions.
+ * `--disallowedTools` removes a server's tools but leaves its instructions in
+ * the prompt, so a connector an agent never uses still costs its instruction
+ * text on every turn. Names are the server names `claude mcp list` prints
+ * (e.g. "claude.ai Bitly"). Per session: the user's own sessions keep them.
+ */
+export function deniedMcpSettings(servers) {
+  const names = (Array.isArray(servers) ? servers : []).filter((n) => typeof n === "string" && n.trim());
+  return names.length ? { deniedMcpServers: names.map((serverName) => ({ serverName })) } : {};
+}
+
+/**
+ * The environment switch that starts a session without Claude's auto-memory
+ * index (the project's MEMORY.md and its instructions). Only an agent whose
+ * config says `autoMemory: false` gets it.
+ */
+export function autoMemoryEnv(cfg) {
+  return cfg && cfg.autoMemory === false ? { CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" } : {};
+}
+
 // Kernel rulebooks in the system prompt (supervisor sessions only).
 //
 // claude -p puts the CLAUDE.md files it discovers in the FIRST USER MESSAGE,

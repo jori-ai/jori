@@ -23,7 +23,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import http from "node:http";
 import { spawn } from "node:child_process";
-import { ClaudeSession, buildLocalRulesFile, watchLocalRules } from "./claude-session.mjs";
+import { ClaudeSession, buildLocalRulesFile, watchLocalRules, deniedMcpSettings, autoMemoryEnv } from "./claude-session.mjs";
 import { gitGuardHooks } from "../../lib/rollback-guard-settings.mjs";
 import { supervisorSkillOverrides } from "../../lib/hidden-skills.cjs";
 import { PriorityDispatcher } from "../lib/priority-dispatcher.mjs";
@@ -239,8 +239,15 @@ function loadAgentConfig(configPath, agentName) {
   const cfg = JSON.parse(fs.readFileSync(configPath, "utf8"));
   const a = cfg.agents[agentName];
   if (!a) throw new Error(`agent "${agentName}" not found in ${configPath}`);
-  const extra = createRequire(import.meta.url)("../../lib/instance.cjs").localConfig("agents", { disallowed_tools: {} }).disallowed_tools?.[agentName];
+  const local = createRequire(import.meta.url)("../../lib/instance.cjs").localConfig("agents", { disallowed_tools: {}, denied_mcp_servers: {}, auto_memory: {} });
+  const extra = local.disallowed_tools?.[agentName];
   if (Array.isArray(extra) && extra.length) a.disallowedTools = [...(a.disallowedTools || []), ...extra];
+  // Servers kept out of the session entirely, instructions included
+  // (`denied_mcp_servers: { <agent>: ["claude.ai Bitly", ...] }`), and the
+  // auto-memory index switch (`auto_memory: { <agent>: false }`).
+  const denied = local.denied_mcp_servers?.[agentName];
+  if (Array.isArray(denied) && denied.length) a.deniedMcpServers = denied;
+  if (local.auto_memory?.[agentName] === false) a.autoMemory = false;
   return a;
 }
 
@@ -443,7 +450,7 @@ class ChatSupervisor {
       addDirs: [JORI_ROOT],
       claudeBin: this.args.claudeBin,
       resume,
-      env: { JORI_DISPATCH_URL: `http://127.0.0.1:${healthPort}/dispatch` },
+      env: { JORI_DISPATCH_URL: `http://127.0.0.1:${healthPort}/dispatch`, ...autoMemoryEnv(cfg) },
       // Chat agent MUST use the Max subscription. Hide ANTHROPIC_API_KEY from
       // the child so claude -p uses the Max credentials in
       // ~/.claude/.credentials.json; the API key is reserved exclusively for
@@ -463,7 +470,7 @@ class ChatSupervisor {
       // as is the git-rollback guard hook (D2, lib/rollback-guard.mjs).
       // + the skills a Jori agent never calls, hidden from its skill listing
       // (lib/hidden-skills.cjs; `hideUnusedSkills: false` in agents.json opts out).
-      settings: JSON.stringify({ idleCompaction: false, hooks: gitGuardHooks(), ...(cfg.hideUnusedSkills !== false ? { skillOverrides: supervisorSkillOverrides() } : {}) }),
+      settings: JSON.stringify({ idleCompaction: false, hooks: gitGuardHooks(), ...deniedMcpSettings(cfg.deniedMcpServers), ...(cfg.hideUnusedSkills !== false ? { skillOverrides: supervisorSkillOverrides() } : {}) }),
       // The operator's local rules (agent/local/shared.md + chat.md),
       // appended to the system prompt; omitted when there are none.
       appendSystemPromptFile: localRulesFile || undefined,

@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { ClaudeSession } from "../agent/supervisor/claude-session.mjs";
+import { ClaudeSession, deniedMcpSettings, autoMemoryEnv } from "../agent/supervisor/claude-session.mjs";
 
 import { REPO_ROOT as ROOT } from "../lib/root.cjs";
 
@@ -37,4 +37,32 @@ test("the idleCompaction setting reaches the claude argv as --settings JSON", ()
   const v = JSON.parse(args[args.indexOf("--settings") + 1]);
   assert.equal(v.idleCompaction, false);
   assert.equal(v.sandbox.enabled, false);
+});
+
+test("deniedMcpSettings names each server for --settings, and is empty without a list", () => {
+  assert.deepEqual(deniedMcpSettings(["claude.ai Bitly", "jori-tools"]), {
+    deniedMcpServers: [{ serverName: "claude.ai Bitly" }, { serverName: "jori-tools" }],
+  });
+  assert.deepEqual(deniedMcpSettings(undefined), {});
+  assert.deepEqual(deniedMcpSettings([]), {});
+  assert.deepEqual(deniedMcpSettings(["", 5, null]), {});
+  const settings = JSON.stringify({ idleCompaction: false, ...deniedMcpSettings(["claude.ai Bitly"]) });
+  const sess = new ClaudeSession({ sessionId: "00000000-0000-4000-8000-000000000000", model: "m", cwd: ROOT, settings });
+  const args = sess._buildArgs({ resume: true });
+  assert.deepEqual(JSON.parse(args[args.indexOf("--settings") + 1]).deniedMcpServers, [{ serverName: "claude.ai Bitly" }]);
+});
+
+test("autoMemoryEnv switches the memory index off only for an agent configured autoMemory:false", () => {
+  assert.deepEqual(autoMemoryEnv({ autoMemory: false }), { CLAUDE_CODE_DISABLE_AUTO_MEMORY: "1" });
+  assert.deepEqual(autoMemoryEnv({}), {});
+  assert.deepEqual(autoMemoryEnv({ autoMemory: true }), {});
+  assert.deepEqual(autoMemoryEnv(undefined), {});
+});
+
+test("only the chat supervisor passes the denied-server list and the memory switch", () => {
+  const chat = fs.readFileSync(path.join(ROOT, "agent/supervisor/chat-supervisor.mjs"), "utf8");
+  assert.match(chat, /deniedMcpSettings\(cfg\.deniedMcpServers\)/);
+  assert.match(chat, /autoMemoryEnv\(cfg\)/);
+  const ops = fs.readFileSync(path.join(ROOT, "agent/supervisor/index.mjs"), "utf8");
+  assert.doesNotMatch(ops, /deniedMcpServers|deniedMcpSettings|autoMemoryEnv/);
 });
