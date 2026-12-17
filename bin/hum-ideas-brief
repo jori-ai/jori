@@ -10,9 +10,11 @@
 //
 // An idea the user already answered in the chat is not "being asked": hum-answer
 // logs the reply to hum-responses.jsonl under lane hum_improvement:<id>, but the
-// ledger stays "proposed" until hum-idea-decide records what the answer meant.
-// Those are listed apart, as answered and waiting to be acted on. Rows that are
-// not ideas (no status: a resolved question that landed in the ledger) are skipped.
+// ledger stays "proposed" until hum-idea-decide records what the answer meant
+// (or hum-ideas-reconcile, which reads the answer with a model when that step was
+// missed, finds a clear yes or no in it). Those are listed apart, as answered and
+// waiting to be acted on. Rows that are not ideas (no status: a resolved question
+// that landed in the ledger) are skipped.
 //
 // An idea the hum ranker retired in the reservoir (lib/hum-ideas.mjs retiredIds:
 // the situation ended, or it was expired) is no longer asked about, so it is not
@@ -29,13 +31,13 @@ import { readAllResponses } from "../lib/hum-responses.mjs";
 
 const ANSWER_LANE = "hum_improvement:";
 
-/** The user's latest answer to each hum improvement question, by idea id. */
+/** The user's latest answer to each hum improvement question, by idea id (with the question it answered). */
 export function answersById(responses) {
   const out = new Map();
   for (const r of responses || []) {
     const lane = String(r?.lane || "");
     if (r?.disposition !== "answered" || !lane.startsWith(ANSWER_LANE)) continue;
-    out.set(lane.slice(ANSWER_LANE.length), { at: r.ts || null, reply: String(r.reply_text || "") });
+    out.set(lane.slice(ANSWER_LANE.length), { at: r.ts || null, reply: String(r.reply_text || ""), question: r.ping_text || null });
   }
   return out;
 }
