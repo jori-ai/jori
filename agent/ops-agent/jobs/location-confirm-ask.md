@@ -51,7 +51,7 @@ The fix narrows WHO gets to write to that store, not WHETHER today's ask gets sk
 
 | File | Role |
 |---|---|
-| `bin/location-current-stop` | Detector. Pulls last 60 min of GPS (180 when the phone is silent), walks the current cluster back from the latest fix, and counts the silence since that fix as still being there (dwell = first fix → now; asks at ≥15 min; 2026-10-20). Resolves candidates via `resolve_place` with the user's Google saved places as an extra tier (`saved_places=True`), resolves candidates via `resolve_place`, decides if `needs_confirm: true`. Also reused directly by `location-confirm save-current` to check for a live dwell. |
+| `bin/location-current-stop` | Detector. Pulls last 60 min of GPS (180 when the phone is silent), walks the current cluster back from the latest fix, and counts the silence since that fix as still being there (dwell = first fix → now; asks at ≥15 min; 2026-10-20). Only fixes of 75 m accuracy or better are samples (§ Loose fixes). Resolves candidates via `resolve_place` with the user's Google saved places as an extra tier (`saved_places=True`), resolves candidates via `resolve_place`, decides if `needs_confirm: true`. Also reused directly by `location-confirm save-current` to check for a live dwell. |
 | `agent/scripts/trigger-location-confirm.sh` | Cron orchestrator (every 10 min). Runs detector, applies quiet-window logic, then resolves each ask through the hybrid path (precheck → Sonnet resolve → direct). |
 | `bin/location-confirm-precheck.mjs` | Programmatic precheck. Stdin: ask JSON. Stdout: `{decision: escalate\|ask, reasoning}`. Names no stop: every ask with candidates goes to the resolver (`tests/location-confirm-precheck.test.mjs`). |
 | `bin/location-confirm-resolve.mjs` | Resolve subprocess. Stdin: ask JSON. Pre-fetches calendar (±2h) + the user's chat messages since local midnight + wiki search results, then runs `localResolve()`'s tiers (§ Three paths, step 2). Stdout: `{decision: auto_confirm\|ask, venue?, reasoning, source, evidence?}`. Its `promoteConfirmedStop` is a separate, narrower safety-net writer — see the note below. |
@@ -88,6 +88,12 @@ The detector returns `needs_confirm: false` and the cron silently exits when:
 1. Primary source is in `{named_location, confirmed_stop, known_recurring, wifi_ssid}` — already known.
 2. `primary.confidence >= 0.90` — high confidence is its own answer.
 3. `primary.confidence >= 0.80` AND `photo_count >= 1` — a photo in the stop window bumps confidence by `+0.04` per photo; if it crosses 0.90, skip.
+
+## Loose fixes (in `location-current-stop`, 2026-12-17)
+
+A fix looser than `FIX_ACC_MAX_M` (75 m, the ask gate's own `ACC_MAX_M`) places the user nowhere, so it never anchors or joins the current dwell; the output's `imprecise_dropped` counts them. A still phone throws the odd cell-tower fix hundreds of metres off, then goes silent, and that one point used to become a 15-25 minute "dwell" a few blocks from a place the user never left; the question then went out ("you've been near <street address> …") and the user answered that they were home. A loose fix can still say where the user is NOT: one after the dwell's last precise fix whose whole accuracy circle (distance minus accuracy) lies more than the dwell radius away ends the dwell (`is_stop: false`, `reason: left_per_loose_fix`; a plane, a ship under way). Nothing precise in the extended window is `reason: only_imprecise_samples`. The retrospective lane (visit rows → `findme enrich` / `segment-ask`, behind `bin/ask-gate`) still asks about any real stop the live lane now stays quiet on.
+
+These asks have no visit row, so `bin/ask-gate` and its audit, and `stop-evidence audit` (where they show as `UNLINKED`), do not judge them; the gate's departure test would be the wrong test here anyway (this lane asks while the user is still at the stop). Replay: `bin/location-current-stop --at <ISO>` anchors the window but still reads rows uploaded after that moment (phones upload late), so a faithful replay also limits `created_at` to it. Tests: `tests/location-segment-confirmed-rest.test.py` (`CurrentStopNeedsAPreciseFix`).
 
 ## Quiet windows (in the trigger script)
 

@@ -20,6 +20,11 @@ that the live confirmation cron consumes:
 `needs_confirm` is true when the primary's source is osm_overpass /
 google_places / reverse_geocode / coordinate AND no photo evidence pushes
 confidence ≥ PHOTO_CONFIRM_THRESHOLD AND raw confidence < HIGH_CONFIDENCE_SKIP.
+
+A fix looser than FIX_ACC_MAX_M is not a sample here: it neither anchors nor
+joins the dwell (`imprecise_dropped` counts them). It can still say the user
+left: one after the dwell's last precise fix whose whole accuracy circle lies
+outside the dwell ends it (`is_stop: false`, reason `left_per_loose_fix`).
 """
 
 from __future__ import annotations
@@ -54,6 +59,21 @@ INFERRED_TAIL_SAMPLES = 3         # how many samples just before the silence to 
 INFERRED_TAIL_RADIUS_M = 400.0    # they should cluster within this — generous so a brief
                                   # walk-into-venue (200-300 m of settling-in) still counts
 
+# A fix looser than this places the user nowhere useful, so it never anchors or
+# joins the current dwell: the ask gate's own bar (lib/ask-gate.mjs ACC_MAX_M).
+# A still phone throws the odd cell-tower fix hundreds of metres off, and the
+# silence after it made that one point a "dwell" a few blocks from a place the
+# user never left. Rows with no accuracy (derived rows) are kept.
+FIX_ACC_MAX_M = 75.0
+
+
+def _placed(rows):
+    """(the samples precise enough to place the user, the looser ones)."""
+    kept, loose = [], []
+    for s in rows:
+        (kept if s.accuracy_m is None or s.accuracy_m <= FIX_ACC_MAX_M else loose).append(s)
+    return kept, loose
+
 LOC_SEG = os.path.join(os.path.dirname(os.path.abspath(__file__)), "location-segment")
 
 def main(argv=None) -> int:
@@ -76,7 +96,7 @@ def main(argv=None) -> int:
         now_ms = int(datetime.now(tz=timezone.utc).timestamp() * 1000)
     start_ms = now_ms - int(args.lookback_min * 60_000)
 
-    samples = mod["fetch_samples"](start_ms, now_ms)
+    samples, loose = _placed(mod["fetch_samples"](start_ms, now_ms))
     haversine_m = mod["haversine_m"]
     StopCandidate = mod["StopCandidate"]
     Sample = mod["Sample"]
@@ -92,10 +112,11 @@ def main(argv=None) -> int:
     pool = samples
     if len(samples) < MIN_SAMPLES:
         ext_start = now_ms - int(EXTENDED_LOOKBACK_MIN * 60_000)
-        pool = mod["fetch_samples"](ext_start, now_ms)
+        pool, loose = _placed(mod["fetch_samples"](ext_start, now_ms))
         if not pool:
-            return _emit({"is_stop": False, "reason": "no_samples_in_extended_window",
-                          "sample_count": 0})
+            return _emit({"is_stop": False,
+                          "reason": "only_imprecise_samples" if loose else "no_samples_in_extended_window",
+                          "sample_count": 0, "imprecise_dropped": len(loose)})
         inferred = True
         # If the last few fixes before the silence were spread out (driving),
         # the user was mid-route when GPS died. One prior fix gives no movement signal.
@@ -133,6 +154,22 @@ def main(argv=None) -> int:
     sampled_min = (cluster[-1].ts_ms - cluster[0].ts_ms) / 60_000
     silence_min = (now_ms - cluster[-1].ts_ms) / 60_000
     duration_min = (now_ms - cluster[0].ts_ms) / 60_000
+
+    # A loose fix cannot say where the user is, but one whose whole accuracy
+    # circle lies outside the dwell, after its last precise fix, says the user
+    # is no longer there (a flight, a ship under way): no dwell to ask about.
+    clat0 = sum(x.lat for x in cluster) / len(cluster)
+    clon0 = sum(x.lon for x in cluster) / len(cluster)
+    gone = [x for x in loose if x.ts_ms > cluster[-1].ts_ms
+            and haversine_m(clat0, clon0, x.lat, x.lon) - x.accuracy_m > args.dwell_radius_m]
+    if gone:
+        return _emit({
+            "is_stop": False,
+            "reason": "left_per_loose_fix",
+            "away_m": round(haversine_m(clat0, clon0, gone[-1].lat, gone[-1].lon)),
+            "away_acc_m": round(gone[-1].accuracy_m),
+            "imprecise_dropped": len(loose),
+        })
 
     if len(cluster) == 1:
         # One fix then silence: synthesize the span so the resolver has a window.
@@ -265,6 +302,7 @@ def main(argv=None) -> int:
         # between in code (the resolver's memory tier stands down).
         "known_ambiguous": known_ambiguous,
         "photo_count": photo_count,
+        "imprecise_dropped": len(loose),
         "needs_confirm": needs_confirm,
         "skip_reason": skip_reason,
     })

@@ -8,6 +8,9 @@ averaged in the walk down the avenue and landed 41 m off -- past the 30 m ring
 The samples themselves had nine precise, stationary fixes within 10 m of the
 club. Synthetic coordinates: metres north/east of a fake base point.
 
+Also here: the live ask's detector (bin/location-current-stop) builds no dwell
+from a fix too loose to place the user (CurrentStopNeedsAPreciseFix).
+
 Run: python3 tests/location-segment-confirmed-rest.test.py
 """
 import io, json, os, sys, unittest
@@ -176,6 +179,88 @@ class OneRequest(unittest.TestCase):
         with mock.patch.object(mod.urllib.request, "urlopen", boom):
             self.assertEqual(mod.nominatim_neighborhood_areas(1.0, 2.0), (None, []))
             self.assertIsNone(mod.nominatim_neighborhood(1.0, 2.0))
+
+
+# -- The live ask's detector never builds a dwell from a fix too loose to place
+# the user. A still phone at home threw one cell-tower fix (817 m accuracy) 181 m
+# away and went quiet; 25 minutes later bin/location-current-stop called that one
+# point a dwell, and the user was asked where they were. A fix looser than 75 m (the
+# ask gate's bar) is no sample; it can only say the user is no longer somewhere.
+
+import types  # noqa: E402
+from contextlib import redirect_stdout  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
+
+LCS_PATH = os.path.join(REPO, "bin", "location-current-stop")
+LIVE_NOW = T0 + 240 * 60_000
+HOME = P(0, 0)
+
+
+def fix(min_before, north_m, east_m, acc, activity="unknown"):
+    return mod.Sample(ts_ms=LIVE_NOW - int(min_before * 60_000), lat=P(north_m, east_m)[0],
+                      lon=P(north_m, east_m)[1], accuracy_m=acc, activity=activity)
+
+
+def live(rows):
+    """bin/location-current-stop's verdict at LIVE_NOW over `rows`, every lookup stubbed."""
+    g = {"__name__": "location_current_stop_under_test", "__file__": LCS_PATH}
+    with open(LCS_PATH) as fh:
+        exec(compile(fh.read(), LCS_PATH, "exec"), g)
+
+    def resolve(stop, opts, *rest, **kw):
+        clat, clon = stop.centroid()
+        if mod.haversine_m(clat, clon, *HOME) <= 30:
+            return mod.PlaceCandidate(name="Home", address=None, source="named_location", confidence=0.95), []
+        return mod.PlaceCandidate(name="1 Example St", address=None, source="reverse_geocode", confidence=0.65), []
+
+    seg = dict(mod.__dict__)
+    seg.update(fetch_samples=lambda a, b: sorted((r for r in rows if a <= r.ts_ms <= b), key=lambda r: r.ts_ms),
+               fetch_photos=lambda a, b: [], resolve_place=resolve, load_known_recurring_stops=lambda: [],
+               load_wifi_map=lambda: [], load_confirmed_stops=lambda: [])
+    g["runpy"] = types.SimpleNamespace(run_path=lambda path, run_name=None: seg)
+    g["_unified"] = lambda lat, lon: ([], [], False)
+    out = io.StringIO()
+    with redirect_stdout(out):
+        g["main"](["--at", datetime.fromtimestamp(LIVE_NOW / 1000, tz=timezone.utc).isoformat()])
+    return json.loads(out.getvalue())
+
+
+def at_home_then_one_loose_fix():
+    rows = [fix(141, -530, -220, 1414.0)]                       # an older cell fix, 575 m out
+    for i, m in enumerate((136, 134, 131, 128, 125, 113, 67, 67, 26)):
+        rows.append(fix(m, 16 + i % 3, 2 - i % 2, 4.0 + i))    # the phone on the desk
+    rows.append(fix(24.9, -165, -74, 817.0))                   # 181 m off, then silence
+    return rows
+
+
+def walk_to_a_cafe():
+    rows = [fix(m, 2, 1, 8.0, "stationary") for m in (70, 60, 50, 40)]
+    rows += [fix(34, 120, 0, 10.0, "walking"), fix(31, 250, 0, 10.0, "walking"), fix(28, 370, 0, 10.0, "walking")]
+    rows += [fix(26, 400, 5, 10.0, "stationary"), fix(25, 402, 3, 10.0, "stationary")]
+    return rows
+
+
+class CurrentStopNeedsAPreciseFix(unittest.TestCase):
+    def test_a_loose_fix_near_home_is_not_a_stop_to_ask_about(self):
+        r = live(at_home_then_one_loose_fix())
+        self.assertFalse(r["needs_confirm"], r)
+        self.assertEqual(r["skip_reason"], "already_known:named_location")
+        self.assertLess(mod.haversine_m(r["centroid"]["lat"], r["centroid"]["lon"], *HOME), 30)
+        self.assertEqual(r["imprecise_dropped"], 2)
+
+    def test_a_real_walk_to_a_cafe_is_still_asked_even_with_a_loose_fix_after(self):
+        rows = walk_to_a_cafe() + [fix(10, 150, -60, 300.0)]    # a cell fix pointing back home
+        r = live(rows)
+        self.assertTrue(r["is_stop"] and r["needs_confirm"], r)
+        self.assertLess(mod.haversine_m(r["centroid"]["lat"], r["centroid"]["lon"], *P(390, 3)), 30)
+        self.assertGreaterEqual(r["duration_min"], 25)
+
+    def test_a_loose_fix_far_beyond_its_own_error_says_the_user_left(self):
+        rows = [fix(m, 0, 0, 6.0, "stationary") for m in (170, 150, 130, 110, 100)]
+        rows += [fix(40, 900_000, 0, 79.0), fix(20, 900_200, 0, 500.0)]   # landed 900 km away
+        r = live(rows)
+        self.assertFalse(r["is_stop"], r)
+        self.assertEqual(r["reason"], "left_per_loose_fix")
 
 
 if __name__ == "__main__":
