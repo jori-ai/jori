@@ -115,6 +115,24 @@ test("concept-add is idempotent and keeps ambiguous names out of aliases", () =>
   assert.throws(() => people.addConcept({ target: "user_nobody", aliases: ["X"], conceptsPath }), /no page/);
 });
 
+test("concept-add refuses a text in place of a list, and one-character names", () => {
+  assert.throws(
+    () => people.addConcept({ target: "user_ben_doe", aliases: "Jul 2020: a summary line", conceptsPath }),
+    /must be lists of names/,
+  );
+  const r = people.addConcept({ target: "user_ben_doe", aliases: ["J", " ", "Benjamin Doe"], ambiguous: ["u"], conceptsPath });
+  assert.deepEqual(r.rejected, ["J", " ", "u"]);
+  assert.ok(r.entry.aliases.includes("Benjamin Doe"));
+  assert.equal(r.entry.aliases.some((a) => !linker.usableAlias(a)), false);
+  // An entry already holding single characters is cleaned on the next add.
+  const data = JSON.parse(fs.readFileSync(conceptsPath, "utf8"));
+  data.concepts.find((c) => c.target === "user_ben_doe").aliases.push("l", ":");
+  fs.writeFileSync(conceptsPath, JSON.stringify(data));
+  const again = people.addConcept({ target: "user_ben_doe", aliases: ["Ben Doe"], conceptsPath });
+  assert.equal(again.changed, true);
+  assert.deepEqual(again.entry.aliases.filter((a) => a.length < 2), []);
+});
+
 test("retarget rewrites only links with the exact display text", () => {
   const dry = people.retarget({ from: "user_team", to: "user_ben_doe", display: "Ben", dryRun: true });
   assert.deepEqual(dry, [{ id: "day_2026-03-07", count: 2 }]);

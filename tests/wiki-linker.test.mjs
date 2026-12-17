@@ -62,6 +62,25 @@ test("suggestLinks skips already-linked targets but finds unlinked concepts", ()
   );
 });
 
+test("one-character aliases (a letter, a space) are never loaded, so they never link", () => {
+  const strayPath = path.join(fixtureDir, "stray-concepts.json");
+  fs.writeFileSync(strayPath, JSON.stringify({
+    concepts: [
+      { target: "user_sam", aliases: ["J", "u", " ", ":", "Sam Rivers"], ambiguous_aliases: ["l", "Oz"] },
+      { target: "project_appco", aliases: ["Appco"] },
+    ],
+  }));
+  const sam = linker.loadConcepts({ conceptsPath: strayPath }).find((c) => c.target === "user_sam");
+  assert.deepEqual(sam.aliases, ["Sam Rivers"]);
+  assert.deepEqual(sam.ambiguous_aliases, ["Oz"], "a two-letter name stays usable");
+  assert.equal(linker.usableAlias(" "), false);
+  assert.equal(linker.usableAlias("J"), false);
+  assert.equal(linker.usableAlias("Or"), true);
+  // A page with spaces and stray letters gets no link to user_sam from them.
+  const s = linker.suggestLinks({ id: "reference_note", conceptsPath: strayPath });
+  assert.equal(s.some((x) => x.target === "user_sam"), false);
+});
+
 test("applySuggestions links first occurrence and refreshes page links", () => {
   const changed = linker.applySuggestions({ id: "reference_note", conceptsPath, editedBy: "test" });
   assert.equal(changed.length, 1);
