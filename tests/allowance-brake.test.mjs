@@ -617,6 +617,26 @@ it("--tier prices a run from the job's runs on that model family, and falls back
   assert.equal(odd.json.estimate.tier, undefined);
 });
 
+it("runs another provider served (the quota fallback's $0 rows) neither price a job nor count as its runs", () => {
+  const fx = fixture({ points: COOL, config: { ...GOV, usd_per_allowance: 1000 } });
+  ledger(fx, [
+    ...[24, 25, 26].map((d) => ({ ts: `2026-10-${d}T10:00:00Z`, source: "dream", total_cost_usd: 10, models: ["claude-opus-5-5"] })),
+    ...[27, 28, 29, 30, 31].map((d) => ({ ts: `2026-10-${d}T10:00:00Z`, source: "dream", total_cost_usd: 0, models: ["chatgpt"] })),
+  ]);
+  const r = run(fx, ["check", "dream", "--json"]);
+  assert.equal(r.json.estimate.runs, 3, "the five ChatGPT runs are not part of the estimate");
+  assert.equal(r.json.estimate.usd, 10);
+  assert.equal(r.json.estimate.share, 0.01);
+  // A job that only ran on the fallback has no Claude history to price it from.
+  const only = fixture({ points: COOL, config: { ...GOV, usd_per_allowance: 1000 } });
+  ledger(only, [27, 28].map((d) => ({ ts: `2026-10-${d}T10:00:00Z`, source: "dream", total_cost_usd: 0, models: ["chatgpt"] })));
+  assert.equal(run(only, ["check", "dream", "--json"]).json.estimate.basis, "no history");
+  // Rows that name no model at all keep counting, as before.
+  const bare = fixture({ points: COOL, config: { ...GOV, usd_per_allowance: 1000 } });
+  ledger(bare, [27, 28].map((d) => ({ ts: `2026-10-${d}T10:00:00Z`, source: "dream", total_cost_usd: 4 })));
+  assert.equal(run(bare, ["check", "dream", "--json"]).json.estimate.runs, 2);
+});
+
 it("last day: a large Opus build is not a 'small run', a small Sonnet one still is", () => {
   const cfg = { threshold: 0.95, usd_per_allowance: 1000, final_day: { hours: 24, threshold: 0.90, small_share: 0.005, small_ceiling: 0.98 },
     jobs: { "chat-build": { importance: "important", release_label: "ai.test.build" } } };

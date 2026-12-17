@@ -188,6 +188,13 @@ const flag = (name) => process.argv.includes("--" + name);
 const tierArg = () => { const t = String(arg("tier") || "").toLowerCase(); return TIERS.includes(t) ? t : null; };
 /** The family a ledger row ran on, from its models[] ids ("claude-opus-5-5" -> "opus"); null when unknown. */
 const tierOf = (models) => { const id = String((Array.isArray(models) ? models[0] : models) || "").toLowerCase(); return TIERS.find((t) => id.includes(t)) || null; };
+/** Whether a ledger row's run drew on the Claude allowance: its models[] name a Claude model, or name nothing.
+ *  A run another provider served (the quota fallback writes models ["chatgpt"] at $0) used none of the week,
+ *  so it neither prices a job nor counts as one of its recent runs. */
+const claudeServed = (models) => {
+  const ids = (Array.isArray(models) ? models : models ? [models] : []).map((m) => String(m || "").toLowerCase()).filter(Boolean);
+  return ids.length === 0 || ids.some((id) => id.includes("claude"));
+};
 
 const NOW = arg("now") ? Date.parse(arg("now")) : Date.now();
 const EVENTS_DIR = arg("events-dir") || installTools("agent/logs");
@@ -254,6 +261,7 @@ function ledgerRows() {
       const t = Date.parse(r.ts || "");
       const c = Number(r.total_cost_usd);
       if (!Number.isFinite(t) || !Number.isFinite(c) || t > NOW) continue;
+      if (!claudeServed(r.models)) continue; // another provider served it: not part of the week
       out.push({ t, job: r.source || null, usd: c, tier: tierOf(r.models) });
     }
   }
