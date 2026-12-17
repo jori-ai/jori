@@ -196,6 +196,23 @@ test("the rubric covers the user's words, who was there, the day's shape, times,
   assert.match(p, /Code-built stops are final for the PROSE REPAIR only\. They are not proof\./);
 });
 
+// daily-summary-fix gave up with "the two rules still disagree": the reviewer's rule F
+// listed "commits" as narration to delete, while the builder (daily-summary-commits.js)
+// guarantees every commit prints in the commits section and restores one a rewrite
+// drops. Each repair deleted the line, the builder put it back, and the reviewer
+// asked again. The rubric must keep the two apart.
+test("the rubric does not ask for the commits section to be deleted, which the builder restores", () => {
+  const p = R.reviewPrompt({ facts: "F", reportText: "T" });
+  const ruleF = p.split("\n").find((l) => l.startsWith("- System, pipeline or debugging narration"));
+  assert.ok(ruleF, "rule F line is missing");
+  // lang-regex-ok: asserts the text of our own prompt, not anything the user wrote
+  assert.doesNotMatch(ruleF.split("This does NOT cover")[0], /\bcommits\b/);
+  // lang-regex-ok: asserts the text of our own prompt, not anything the user wrote
+  assert.match(ruleF, /does NOT cover the commits section/);
+  // lang-regex-ok: asserts the text of our own prompt, not anything the user wrote
+  assert.match(ruleF, /Never report a commits-section line as narration/);
+});
+
 test("factPack hands the reviewer the user's own messages verbatim, inside the day only, with the stop they were sent during", () => {
   const manifest = {
     stops: [{ id: "s-7", start: "20:39", end: "23:35", title: "Café Example", provenance: { tier: "CONFIRMED" }, place_source: "confirmed_stop", companions: [] }],
