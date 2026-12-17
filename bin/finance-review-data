@@ -383,6 +383,7 @@ async function main() {
   const institutionOf = (t) => acct(t.account_id).institution_name || "bank";
   const titleish = (x) => String(x || "").trim().toLowerCase().replace(/(^|[\s(\-])([a-z])/g, (m, a, c) => a + c.toUpperCase()).replace(/\bB\.m\./i, "B.M.");
   const postedById = new Map(posted.map((x) => [x.transaction_id, x]));
+  const linkedByMask = new Map((accounts || []).map((a) => [String(a.mask), a.account_id]));
   const describe = (t) => {
     const v = cls.get(t.transaction_id) || {};
     if (v.expected_income_id && streamLabel.has(v.expected_income_id)) return streamLabel.get(v.expected_income_id);
@@ -428,7 +429,7 @@ async function main() {
     const base = wire ? `Wire from ${titleish(wire[1])}${wireBank ? ` (${titleish(wireBank[1])})` : ""}`
       : zelle ? `${titleish(zelle[1])} (Zelle)`
       : xfer ? `${titleish(xfer[1])} (bank transfer)`
-      : chk ? (extName ? `${extName} ••${chk[1]}` : `${institutionOf(t)} account ••${chk[1]} (not linked)`)
+      : chk ? (extName ? `${extName} ••${chk[1]}` : linkedByMask.has(chk[1]) ? label(linkedByMask.get(chk[1])) : `${institutionOf(t)} account ••${chk[1]} (not linked)`)
       : branch ? `Deposit at the ${institutionOf(t)} branch, ${branch[1].trim()}`
       : ownBank ? `Your ${ownBank.name} account (its side has not posted yet)`
       : ach ? (/^(ach|pmt|payment|payments|epay|web|ppd|ccd|transfer)$/i.test(ach[2]) ? titleish(ach[1].replace(/,?\s*inc\.?$/i, "")) : `${ach[1].trim()} — ${ach[2]}`) : who(t);
@@ -473,6 +474,7 @@ async function main() {
     to_your_other_accounts: wk.filter((t) => out(t) && kindOf(t) === "transfer_external"),
     capital: wk.filter((t) => out(t) && kindOf(t) === "capital"),
     unreviewed_large: wk.filter((t) => out(t) && kindOf(t) === "unreviewed_large"),
+    internal_transfers: wk.filter((t) => out(t) && kindOf(t) === "internal_transfer"),
   };
   // An own-bank transfer to an account Plaid does not see: whose is it? Asked
   // once per account; the answer goes in the account map's
