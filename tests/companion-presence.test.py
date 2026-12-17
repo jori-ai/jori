@@ -172,6 +172,67 @@ class Provisional(unittest.TestCase):
         self.assertEqual(cp.row_additions(rows, readings, at(100), known={"Sam"}, blocked={("flat", "Sam")}), [])
 
 
+class SteadyNear(unittest.TestCase):
+    """A companion sat 102-114 m from a long stay for 80 min (the next seats over
+    at a concert), every reading 'too close to call', and nobody was tagged."""
+
+    ROW = [visit("show", 0, 95, FLAT, acc=3)]
+
+    def adds(self, samples, rows=None):
+        return run(rows or self.ROW, samples)
+
+    def test_replay_of_a_steady_near_concert_tags_her(self):
+        # (minute into the row, metres from the stay): the eight real readings, then two together.
+        dist = [(13, 109), (16, 111), (36, 114), (36, 114), (46, 105), (56, 102), (76, 109), (86, 60), (96, 69)]
+        samples = [reading(m, offset(FLAT, d), acc=7) for m, d in dist]
+        readings, adds = self.adds(samples)
+        self.assertEqual([r["verdict"] for r in readings][:6], [None] * 6)       # none says together alone
+        self.assertTrue(all(r.get("near") for r in readings[:6]))
+        self.assertEqual([(a["id"], a["person"]) for a in adds], [("show", "Sam")])
+        self.assertGreaterEqual(adds[0]["cover"], 0.8)
+
+    def test_the_shared_threshold_is_unchanged(self):
+        self.assertEqual(cp.verdict(110, 30), None)            # still not together on its own
+        self.assertEqual(cp.verdict(150, 30), None)
+
+    def test_a_person_150m_away_only_briefly_is_not_tagged(self):
+        samples = [reading(m, offset(FLAT, 150), acc=7) for m in (40, 50)]
+        _, adds = self.adds(samples)
+        self.assertEqual(adds, [])
+
+    def test_alternating_with_a_vague_distance_is_not_tagged(self):
+        samples = [reading(m, offset(FLAT, 120 if i % 2 == 0 else 300), acc=7)
+                   for i, m in enumerate(range(5, 95, 10))]
+        _, adds = self.adds(samples)
+        self.assertEqual(adds, [])
+
+    def test_alternating_apart_is_not_tagged(self):
+        samples = [reading(m, offset(FLAT, 120 if i % 2 == 0 else 700), acc=7)
+                   for i, m in enumerate(range(5, 95, 10))]
+        _, adds = self.adds(samples)
+        self.assertEqual(adds, [])
+
+    def test_the_next_cafe_is_not_together(self):
+        # 250 m is past the near band however steady: undecided, never tagged.
+        samples = [reading(m, offset(FLAT, 250), acc=7) for m in range(5, 95, 10)]
+        readings, adds = self.adds(samples)
+        self.assertEqual(adds, [])
+        self.assertFalse(any(r.get("near") for r in readings))
+
+    def test_a_short_stay_needs_real_together_readings(self):
+        rows = [visit("brief", 0, 20, FLAT, acc=3)]
+        samples = [reading(m, offset(FLAT, 120), acc=7) for m in (3, 10, 17)]
+        _, adds = self.adds(samples, rows)
+        self.assertEqual(adds, [])
+
+    def test_near_needs_a_stay_not_a_moving_fix(self):
+        rows = [visit("walk", 0, 95, FLAT, acc=3)] + [fix(m, FLAT) for m in range(0, 95, 3)]
+        samples = [reading(m, offset(FLAT, 120), acc=7) for m in range(5, 95, 10)]
+        readings, adds = self.adds(samples, rows)
+        self.assertFalse(any(r.get("near") for r in readings))
+        self.assertEqual(adds, [])
+
+
 class Trail(unittest.TestCase):
     def test_a_visit_row_does_not_outrank_his_own_fixes(self):
         # A solo walk inside a long row at the flat, with fixes 8 min apart.

@@ -29,6 +29,11 @@ Rules, in order of how much they matter:
 - An open row (no departure yet) needs 30 observed minutes at 80% cover, and the
   name stays provisional: if a reading inside the row later says apart (the person left,
   the user stayed), it is taken back off (`review_provisional`).
+- A person who stays 100-180 m from a long (30 min+) stationary stay, on every
+  placed reading inside it, is `near`, not together, on each reading; a steady run
+  of at least three covering 80% of the row, with nothing apart or vague between,
+  tags the row (a concert's next stage over, not the next café: a brief or
+  alternating spell does not).
 - A visit row places the user only when none of the user's own fixes nearby disagrees.
 """
 
@@ -55,6 +60,16 @@ TOGETHER_MIN_M = 100               # together within max(100 m, combined uncerta
 TOGETHER_MAX_M = 200               # ... capped at 200 m (the next café is not "together")
 TOGETHER_COMBINED_MAX_M = 300      # never together when the two positions are this vague
 APART_MIN_M = 400                  # apart beyond max(400 m, 2x combined uncertainty)
+
+# A person who stays put 100-180 m from a long stationary stay (the next stage
+# over at a concert, the next table) is `near`: no single reading says together,
+# but a steady run of them with nothing apart or vague between does (judge_window).
+NEAR_STEADY_MAX_M = 180            # a reading this close, both sides placed by a stay, is `near`
+NEAR_COMBINED_MAX_M = 150          # ... only when the two positions are this tight
+NEAR_BASES = ("visit", "still")    # the user's position came from a stay, not a moving fix
+STEADY_MIN_ROW_MS = 30 * MIN       # only a row this long can be tagged on steady-near readings
+STEADY_MIN_READINGS = 3
+STEADY_MIN_COVER = 0.8             # and they must cover this much of it
 
 ROW_EDGE_MS = 5 * MIN              # arrival/departure skew between two phones
 ROW_MIN_COVER = 0.5
@@ -210,8 +225,12 @@ def classify(samples, fixes, spans):
         if pos:
             d = haversine_m(pos["lat"], pos["lon"], float(s["lat"]), float(s["lon"]))
             combined = pos["unc_m"] + float(acc)
-            row.update(placed=True, verdict=verdict(d, combined), d_m=round(d),
+            v = verdict(d, combined)
+            row.update(placed=True, verdict=v, d_m=round(d),
                        unc_m=round(combined), basis=pos["basis"])
+            if v is None and pos["basis"] in NEAR_BASES and d <= NEAR_STEADY_MAX_M \
+                    and combined <= NEAR_COMBINED_MAX_M:
+                row["near"] = True
         out.append(row)
     out.sort(key=lambda r: (r["person"], r["t"]))
     return out
@@ -270,9 +289,25 @@ def judge_window(person_readings, t0, t1, open_row=False):
     c = cover(t0, t1, together)
     need = 2 if t1 - t0 > LONG_ROW_MS else 1
     ok = not apart and len(together) >= need and c >= (OPEN_ROW_MIN_COVER if open_row else ROW_MIN_COVER)
+    near_n = 0
+    if not ok and not apart and t1 - t0 >= STEADY_MIN_ROW_MS:
+        # Steady near: every placed reading inside the row (edges excepted) is
+        # together or near, none is vague or apart, and they cover nearly all of it.
+        inside = [r for r in person_readings
+                  if r.get("placed") and t0 + ROW_EDGE_MS < r["t"] < t1 - ROW_EDGE_MS]
+        if all(r.get("verdict") == "together" or r.get("near") for r in inside):
+            close = [r["t"] for r in person_readings
+                     if (r.get("verdict") == "together" or r.get("near"))
+                     and t0 - ROW_EDGE_MS <= r["t"] <= t1 + ROW_EDGE_MS]
+            near_n = sum(1 for r in person_readings if r.get("near")
+                         and t0 - ROW_EDGE_MS <= r["t"] <= t1 + ROW_EDGE_MS)
+            nc = cover(t0, t1, close)
+            if near_n and len(close) >= STEADY_MIN_READINGS \
+                    and nc >= (max(OPEN_ROW_MIN_COVER, STEADY_MIN_COVER) if open_row else STEADY_MIN_COVER):
+                ok, c = True, nc
     if open_row and t1 - t0 < OPEN_ROW_MIN_MS:
         ok = False
-    return {"with": ok, "cover": round(c, 2), "together": len(together), "apart": len(apart)}
+    return {"with": ok, "cover": round(c, 2), "together": len(together), "apart": len(apart), "near": near_n}
 
 
 def canonical(name, aliases):
