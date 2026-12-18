@@ -22,6 +22,12 @@ const DRAFT_GATE = (() => {
 })();
 const checkDraft = DRAFT_GATE.checkDraft || (() => ({ ok: true, external: [] }));
 const checkSend = DRAFT_GATE.checkSend || (() => ({ ok: true }));
+// Every draft (draft, draft-reply, update-draft) goes through one check before
+// it is written: lib/gmail-draft.cjs vetDraft (the user's identity, the rules
+// above, and the source of every third-party address, lib/recipient-source.cjs,
+// agent/CLAUDE.md § Contact Lookups).
+const gmailDraft = require("../lib/gmail-draft.cjs");
+const recipientSourceLib = require("../lib/recipient-source.cjs");
 // The final review of mail sent AS the user (lib/onbehalf-review.mjs): optional, like the writing
 // rules above. A tree without the module sends with no review; every other failure to load it is
 // loud. reviewOnBehalf() returns {action: "send" | "hold" | "needs_user", exit?, message?, note?}.
@@ -316,41 +322,95 @@ function encodeHeaderValue(value) {
 }
 
 
-// Refuse a draft to a third party that breaks one of the installation's draft
-// rules. The rules, their scope and the note-to-self exemption all live in
-// lib/draft-gate.js (none without it).
-async function assertDraftAllowed(to, subject, body, command, { inheritedSubject = false } = {}) {
-  const verdict = checkDraft({
-    to,
-    subject,
-    body,
-    inheritedSubject,
-    selfAddress: await getAuthenticatedEmail(),
-    allowDashes: !!process.env.GMAIL_ACTION_ALLOW_DASHES,
-    allowUnsigned: !!process.env.GMAIL_ACTION_ALLOW_UNSIGNED,
-  });
-  if (verdict.ok) return;
+// ── Drafts ──────────────────────────────────────────────────────────────
+// `draft`, `draft-reply` and `update-draft` all run lib/gmail-draft.cjs, whose
+// vetDraft checks the draft as it will stand (identity, writing rules, the
+// source of every third-party address) before anything is written. A refusal
+// prints why and exits 1 (identity or a writing rule) or 14 (a recipient with
+// no allowed source). Nothing is written when it refuses.
 
-  const who = (verdict.external || []).join(", ");
-  console.error(
-    `gmail-action ${command}: ${verdict.message || `draft to ${who} breaks the installation's draft rule "${verdict.rule || "unnamed"}".`}`
-  );
-  process.exit(1);
+// A GET that throws instead of exiting, for the lookups a check makes.
+async function gmailGet(endpoint) {
+  const token = await getAccessToken();
+  const res = await fetchWithRetry(`${GMAIL_API}${endpoint}`, { headers: { Authorization: `Bearer ${token}` } });
+  const data = await res.json();
+  if (data.error) throw new Error(`Gmail API error: ${data.error.message} (http ${res.status})`);
+  return data;
 }
 
-async function createDraft(to, subject, body) {
-  await assertDraftAllowed(to, subject, body, "draft");
+// The addresses the user may send as: the account, any +tag of it, and its
+// verified send-as aliases. Never the assistant's own addresses.
+let _userIdentity = null;
+async function userIdentity() {
+  if (_userIdentity) return _userIdentity;
+  const account = String(await getAuthenticatedEmail()).toLowerCase();
+  const aliases = new Set();
+  try {
+    const r = await gmailGet("/settings/sendAs");
+    for (const x of r.sendAs || []) {
+      if (x.isPrimary || x.verificationStatus === "accepted") aliases.add(String(x.sendAsEmail || "").toLowerCase());
+    }
+  } catch { /* no alias list: the account alone */ }
+  const agent = new Set(AGENT_ADDRS.map((a) => String(a).toLowerCase()));
+  const at = OWNER_ADDR.lastIndexOf("@");
+  const ownerTag = (a) => at > 0 && a.endsWith(OWNER_ADDR.slice(at)) && a.startsWith(`${OWNER_ADDR.slice(0, at)}+`);
+  const selfRe = selfAddressRe();
+  const isUser = (a) => !agent.has(a) && (a === account || a === OWNER_ADDR || ownerTag(a) || aliases.has(a));
+  const isSelf = (a) => isUser(a) || selfRe.test(a);
+  _userIdentity = { account, isUser, isSelf };
+  return _userIdentity;
+}
 
-  const raw = Buffer.from(
-    `To: ${sanitizeHeader(to)}\r\nSubject: ${sanitizeHeader(subject)}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${body}`
-  ).toString("base64url");
+// The real Gmail and Contacts lookups behind lib/recipient-source.cjs.
+function recipientSourceDeps({ isSelf, isUser }) {
+  const meta = ["From", "Reply-To", "To", "Cc", "Bcc"].map((h) => `metadataHeaders=${h}`).join("&");
+  return {
+    isSelf, isUser,
+    contactsSearch: (a) => recipientSourceLib.contactsSearch(a),
+    contactsByName: (n) => recipientSourceLib.contactsByName(n),
+    gmailSearch: async (q, max) => (await gmailGet(`/messages?q=${encodeURIComponent(q)}&maxResults=${max}`)).messages || [],
+    gmailMessage: (id) => gmailGet(`/messages/${id}?format=metadata&${meta}`),
+    gmailThread: (id, format) => gmailGet(format === "full" ? `/threads/${id}?format=full` : `/threads/${id}?format=metadata&${meta}`),
+  };
+}
 
-  const draft = await gmailRequest("/drafts", "POST", {
-    message: { raw },
-  });
-  triageLog("DRAFT", { draftId: draft.id, to, subject });
-  console.log(`Draft created: ${draft.id}`);
-  return draft;
+async function draftDeps() {
+  const who = await userIdentity();
+  const srcDeps = recipientSourceDeps(who);
+  return {
+    selfAddress: who.account,
+    isSelf: who.isSelf,
+    isUserIdentity: who.isUser,
+    checkDraft,
+    overrides: { allowDashes: !!process.env.GMAIL_ACTION_ALLOW_DASHES, allowUnsigned: !!process.env.GMAIL_ACTION_ALLOW_UNSIGNED },
+    recipientSource: (addr, ctx) => recipientSourceLib.recipientSource(addr, ctx, srcDeps),
+    gmail: gmailRequest,
+  };
+}
+
+// Run one draft command; a refusal prints and exits with its code.
+async function runDraft(command, fn) {
+  try {
+    return await fn(await draftDeps());
+  } catch (e) {
+    if (e && e.name === "DraftRefused") {
+      console.error(`gmail-action ${command}: ${e.message}`);
+      process.exit(e.exit || 1);
+    }
+    throw e;
+  }
+}
+
+function printSources(sources) {
+  for (const x of sources || []) console.log(`  recipient ${x.address}: ${x.source}${x.detail ? ` (${x.detail})` : ""}${x.saveable === false ? " [not a source to save to Contacts]" : ""}`);
+}
+
+async function createDraft(to, subject, body, opts = {}) {
+  const r = await runDraft("draft", (deps) => gmailDraft.createDraft({ to, subject, body, ...opts }, deps));
+  triageLog("DRAFT", { draftId: r.draft.id, to: r.to, cc: r.cc, subject });
+  console.log(`Draft created: ${r.draft.id}`);
+  printSources(r.sources);
+  return r.draft;
 }
 
 // Markup detection (format, not language): the body opens with a tag or
@@ -544,30 +604,31 @@ async function sendDraft(draftId, { asked = null, reviewOverride = null } = {}) 
   return sent;
 }
 
-async function createDraftReply(messageId, body) {
-  const msg = await gmailRequest(`/messages/${messageId}?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=Message-ID`);
-  const headers = msg.payload.headers;
-  const from = headers.find((h) => h.name === "From")?.value || "";
-  const subject = headers.find((h) => h.name === "Subject")?.value || "";
-  const msgIdHeader = headers.find((h) => h.name === "Message-ID")?.value || "";
-  const threadId = msg.threadId;
+async function createDraftReply(messageId, body, opts = {}) {
+  const r = await runDraft("draft-reply", (deps) => gmailDraft.createDraftReply(messageId, body, opts, deps));
+  triageLog("DRAFT-REPLY", { draftId: r.draft.id, messageId, threadId: r.threadId, to: r.to, cc: r.cc, subject: r.subject });
+  console.log(`Draft reply created: ${r.draft.id} (thread: ${r.threadId})`);
+  printSources(r.sources);
+  return r.draft;
+}
 
-  const replySubject = subject.startsWith("Re:") ? subject : `Re: ${subject}`;
-  // The reply goes back to whoever sent the original, so that From header is
-  // the recipient the gate has to judge. The subject is THEIRS, carried forward
-  // verbatim, so rules about what Jori writes do not judge it (inheritedSubject).
-  await assertDraftAllowed(from, replySubject, body, "draft-reply", { inheritedSubject: true });
+// `update-draft <draftId>`: re-address or rewrite an existing draft, checked
+// exactly as a new draft is (lib/gmail-draft.cjs updateDraft).
+async function updateDraft(draftId, changes) {
+  const r = await runDraft("update-draft", (deps) => gmailDraft.updateDraft(draftId, changes, deps));
+  triageLog("DRAFT-UPDATE", { draftId, threadId: r.threadId || "", to: r.to, cc: r.cc, subject: r.subject });
+  console.log(`Draft updated: ${draftId}${r.threadId ? ` (thread: ${r.threadId})` : ""}`);
+  printSources(r.sources);
+  return r.draft;
+}
 
-  const raw = Buffer.from(
-    `To: ${sanitizeHeader(from)}\r\nSubject: ${sanitizeHeader(replySubject)}\r\nIn-Reply-To: ${sanitizeHeader(msgIdHeader)}\r\nReferences: ${sanitizeHeader(msgIdHeader)}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${body}`
-  ).toString("base64url");
-
-  const draft = await gmailRequest("/drafts", "POST", {
-    message: { raw, threadId },
-  });
-  triageLog("DRAFT-REPLY", { draftId: draft.id, messageId, threadId, to: from, subject: replySubject });
-  console.log(`Draft reply created: ${draft.id} (thread: ${threadId})`);
-  return draft;
+// `recipient-source <address>`: where an address may come from (the same check
+// every draft runs). Exit 0 with its source, 14 when it has none.
+async function recipientSourceCmd(address, ctx) {
+  const who = await userIdentity();
+  const r = await recipientSourceLib.recipientSource(address, ctx, recipientSourceDeps(who));
+  console.log(JSON.stringify(r, null, 2));
+  process.exit(r.ok ? 0 : 14);
 }
 
 // List unread inbox messages older than N minutes. Returns JSON array of
@@ -831,13 +892,68 @@ async function main() {
       await batchArchive(args.slice(1));
       break;
     case "draft":
-      if (args.length < 4) { console.error("Usage: gmail-action draft <to> <subject> <body>"); process.exit(1); }
-      await createDraft(args[1], args[2], args[3]);
-      break;
     case "draft-reply":
-      if (args.length < 3) { console.error("Usage: gmail-action draft-reply <messageId> <body>"); process.exit(1); }
-      await createDraftReply(args[1], args[2]);
+    case "update-draft":
+    case "recipient-source": {
+      const usage = {
+        "draft": "Usage: gmail-action draft <to> <subject> [<body> | --body <text> | --body-file <path>] [--cc <addr>]... [--bcc <addr>]... [--html] [--to-authorized \"<the user's words naming the address>\"]",
+        "draft-reply": "Usage: gmail-action draft-reply <messageId> [<body> | --body <text> | --body-file <path>] [--to <addr>]... [--cc <addr>]... [--reply-all] [--html] [--to-authorized \"<the user's words>\"]",
+        "update-draft": "Usage: gmail-action update-draft <draftId> [--to <addr>]... [--cc <addr>]... [--no-cc] [--subject <s>] [--body <text> | --body-file <path>] [--html] [--to-authorized \"<the user's words>\"]",
+        "recipient-source": "Usage: gmail-action recipient-source <address> [--thread <threadId>] [--to-authorized \"<the user's words>\"]",
+      }[cmd];
+      const positional = [];
+      const o = { to: [], cc: [], bcc: [] };
+      let noCc = false;
+      let rest = false;
+      for (let i = 1; i < args.length; i++) {
+        const a = args[i];
+        // a body or subject may itself start with "--"; an address or id may not
+        const value = (free = false) => {
+          const v = args[++i];
+          if (v === undefined || (!free && v.startsWith("--"))) { console.error(`gmail-action ${cmd}: ${a} needs a value\n${usage}`); process.exit(1); }
+          return v;
+        };
+        if (rest) positional.push(a);
+        else if (a === "--") rest = true;
+        else if (a === "--to") o.to.push(value());
+        else if (a === "--cc") o.cc.push(value());
+        else if (a === "--bcc") o.bcc.push(value());
+        else if (a === "--no-cc") noCc = true;
+        else if (a === "--reply-all") o.replyAll = true;
+        else if (a === "--html") o.html = true;
+        else if (a === "--subject") o.subject = value(true);
+        else if (a === "--body") o.body = value(true);
+        else if (a === "--body-file") o.body = fs.readFileSync(value(), "utf8");
+        else if (a === "--thread") o.threadId = value();
+        else if (a === "--to-authorized") o.authorized = value();
+        else if (a.startsWith("--")) { console.error(`gmail-action ${cmd}: unknown flag ${a}\n${usage}`); process.exit(1); }
+        else positional.push(a);
+      }
+      // draft and draft-reply take their body as the last positional or as --body / --body-file
+      if ((cmd === "draft" || cmd === "draft-reply") && o.body != null) positional.push(o.body);
+      const need = { "draft": 3, "draft-reply": 2, "update-draft": 1, "recipient-source": 1 }[cmd];
+      if (positional.length < need) { console.error(usage); process.exit(1); }
+      if (positional.length > need) { console.error(`gmail-action ${cmd}: unexpected argument ${JSON.stringify(positional[need]).slice(0, 60)}\n${usage}`); process.exit(1); }
+      if (cmd === "draft") {
+        await createDraft(positional[0], positional[1], positional[2], { cc: o.cc, bcc: o.bcc, html: o.html, authorized: o.authorized });
+      } else if (cmd === "draft-reply") {
+        await createDraftReply(positional[0], positional[1], { to: o.to, cc: o.cc, replyAll: o.replyAll, html: o.html, authorized: o.authorized });
+      } else if (cmd === "update-draft") {
+        const changes = { authorized: o.authorized, html: o.html };
+        if (o.to.length) changes.to = o.to;
+        if (o.cc.length || noCc) changes.cc = noCc ? [] : o.cc;
+        if (o.subject != null) changes.subject = o.subject;
+        if (o.body != null) changes.body = o.body;
+        if (!changes.to && !changes.cc && changes.subject == null && changes.body == null) {
+          console.error(`gmail-action update-draft: nothing to change (pass --to, --cc, --no-cc, --subject, --body or --body-file)\n${usage}`);
+          process.exit(1);
+        }
+        await updateDraft(positional[0], changes);
+      } else {
+        await recipientSourceCmd(positional[0], { threadId: o.threadId || null, authorized: o.authorized || "" });
+      }
       break;
+    }
     case "send": {
       // Positional args (first 3 non-flag args after 'send') = to, subject, body
       const positional = [];
@@ -950,8 +1066,24 @@ Commands:
   star <messageId>                      Add yellow star
   unstar <messageId>                    Remove star
   batch-archive <id1> <id2> ...         Archive multiple
-  draft <to> <subject> <body>           Create a draft
-  draft-reply <messageId> <body>        Draft (not send) a reply to a message
+  draft <to> <subject> <body> [--cc <addr>]... [--bcc <addr>]... [--html] [--to-authorized "<the user's words>"]
+                                        Create a draft (the body may also be --body <text> or --body-file <path>)
+  draft-reply <messageId> <body> [--to <addr>]... [--cc <addr>]... [--reply-all] [--html] [--to-authorized "..."]
+                                        Draft (not send) a reply in the message's thread: to its Reply-To, else
+                                        From (on a reply to your own message, its To); --to replaces, --cc adds
+  update-draft <draftId> [--to <addr>]... [--cc <addr>]... [--no-cc] [--subject <s>] [--body <t> | --body-file <f>]
+        [--html] [--to-authorized "..."]
+                                        Change an existing draft. Only the parts given change (headers only: the
+                                        body and attachments stay byte for byte; a new body is refused on a draft
+                                        with attachments). Checked exactly as a new draft
+                                        Every draft is checked first: it is the user's (From), the writing rules,
+                                        and every third-party address has a source: Google Contacts, the user's
+                                        correspondence, or the user's own words (--to-authorized). Exit 1 = an
+                                        identity or writing rule, 14 = an address with no source; nothing written
+  recipient-source <address> [--thread <threadId>] [--to-authorized "..."]
+                                        Where may this address come from? JSON; exit 0 = allowed (with the
+                                        source; "saveable": false = good for answering that thread only, never
+                                        saved to Contacts), 14 = no allowed source
   send <to> <subject> <body> [--html] [--attach <file>]... [--from-name <name>] [--from <address>]
                                         Send an email in a NEW thread (supports HTML, attachments, custom display name / alias)
   reply <messageId> <body> --from <address> [--from-name <name>] [--html] [--attach <file>]...

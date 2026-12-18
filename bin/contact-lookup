@@ -5,6 +5,8 @@
 //   contact-lookup enrich --name "Jon Barr" --domain "acme.com" [--email "jon@acme.com"]
 //   contact-lookup save --data '{"name":"Jon Barr","company":"Acme","email":"jon@acme.com"}' [--no-google]
 //     (also writes through to Google Contacts, no duplicates: lib/google-contacts.cjs)
+//     "email_source": where an address not yet in Google Contacts was found (the source
+//     `gmail-action recipient-source <address>` reports); saved with it as "Email source"
 //   contact-lookup find "Jon Barr"
 //   contact-lookup get --name "Jon Barr"
 //   contact-lookup get --id 1
@@ -71,6 +73,7 @@ Commands:
   search --name <name> [--company X] [--domain X] [--title X]   Search Apollo for a person
   enrich --name <name> --domain <domain> [--email X]             Enrich via Apollo match
   save --data '<json>' [--no-google]                              Save/update a contact locally AND in Google Contacts
+                                                                  ("email_source": where an address not in Contacts was found)
   find <query>                                                    Search local contacts (FTS5)
   get --name <name> | --id <id>                                   Get a specific contact
   list                                                            List all contacts
@@ -226,7 +229,9 @@ Commands:
         apolloId: data.apollo_id,
         notes: data.notes,
         tags: data.tags,
-        metadata: data.address ? { ...(data.metadata || {}), address: data.address } : data.metadata,
+        metadata: (data.address || data.email_source)
+          ? { ...(data.metadata || {}), ...(data.address ? { address: data.address } : {}), ...(data.email_source ? { email_source: data.email_source } : {}) }
+          : data.metadata,
       });
       const saved = contacts.get({ id });
       console.log(`Saved contact #${id}:`);
@@ -240,7 +245,7 @@ Commands:
         let meta = {};
         try { meta = JSON.parse(saved.metadata_json || "{}"); } catch {}
         const g = googleContacts();
-        console.log(g ? g.describe(g.syncToGoogle({ ...saved, address: meta.address || "" })) : "Google Contacts: skipped (not set up on this installation)");
+        console.log(g ? g.describe(g.syncToGoogle({ ...saved, address: meta.address || "", email_source: data.email_source || "" })) : "Google Contacts: skipped (not set up on this installation)");
       }
       break;
     }

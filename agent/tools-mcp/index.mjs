@@ -130,10 +130,11 @@ const DEFAULT_INSTRUCTIONS = `${ASSISTANT}'s built-in tools. Keep responses shor
 - repl_run — persistent JS sandbox for bulk read + compute over memory
 
 ### Gmail actions
-- gmail_label / gmail_mark_read / gmail_label_read / gmail_draft_reply / gmail_labels
+- gmail_label / gmail_mark_read / gmail_label_read / gmail_draft_reply / gmail_draft_update / gmail_labels
   (triage never archives: P3 filing is gmail_label_read — labelled, read, still in the inbox)
+  (every draft, new or updated, is checked: the user's identity, the writing rules, and where each address came from)
 
-### Contacts (Google Contacts via \`gog\`)
+### Contacts (Google Contacts via \`gog\`, then the user's own correspondence)
 - contacts_search / contacts_get / contacts_list
 
 ### Email triage memory
@@ -292,9 +293,48 @@ const TOOLS = [
   },
   {
     name: "gmail_draft_reply",
-    description: "Create a draft reply to a Gmail message",
-    schema: { type: "object", properties: { message_id: { type: "string" }, body: { type: "string" } }, required: ["message_id", "body"] },
-    run: (a) => run("node", [`${BIN}/gmail-action`, "draft-reply", a.message_id, a.body]),
+    description: "Create a draft reply in a Gmail message's own thread (never sends). Goes to its Reply-To, else From; `to` replaces the recipients, `cc` adds, `reply_all` copies the original To and Cc. Every third-party address must come from Google Contacts or " + OWNER + "'s own correspondence (or `to_authorized`: " + OWNER + "'s own words naming it); a draft that breaks a rule is refused and nothing is written.",
+    schema: {
+      type: "object",
+      properties: {
+        message_id: { type: "string" },
+        body: { type: "string" },
+        to: { type: "array", items: { type: "string" }, description: "Replace the recipients (optional)" },
+        cc: { type: "array", items: { type: "string" }, description: "Add Cc recipients (optional)" },
+        reply_all: { type: "boolean", description: "Also copy the original To and Cc (optional)" },
+        to_authorized: { type: "string", description: OWNER + "'s own words naming an address that is in neither Contacts nor their mail (optional)" },
+      },
+      required: ["message_id", "body"],
+    },
+    run: (a) => run("node", [`${BIN}/gmail-action`, "draft-reply", a.message_id, "--body", a.body,
+      ...(a.to || []).flatMap((x) => ["--to", x]),
+      ...(a.cc || []).flatMap((x) => ["--cc", x]),
+      ...(a.reply_all ? ["--reply-all"] : []),
+      ...(a.to_authorized ? ["--to-authorized", a.to_authorized] : []),
+    ]),
+  },
+  {
+    name: "gmail_draft_update",
+    description: "Change an existing Gmail draft (never sends): its recipients, subject or body. Only what you pass changes; with no new body, its body and attachments stay exactly as they were (a new body is refused on a draft with attachments). The draft as it will stand is checked exactly as a new one (identity, writing rules, where every address came from); a refused change writes nothing.",
+    schema: {
+      type: "object",
+      properties: {
+        draft_id: { type: "string" },
+        to: { type: "array", items: { type: "string" }, description: "Replace the To recipients (optional)" },
+        cc: { type: "array", items: { type: "string" }, description: "Replace the Cc recipients (optional; an empty array clears Cc)" },
+        subject: { type: "string", description: "New subject (optional)" },
+        body: { type: "string", description: "New body, replacing the old one (optional)" },
+        to_authorized: { type: "string", description: OWNER + "'s own words naming an address that is in neither Contacts nor their mail (optional)" },
+      },
+      required: ["draft_id"],
+    },
+    run: (a) => run("node", [`${BIN}/gmail-action`, "update-draft", a.draft_id,
+      ...(a.to || []).flatMap((x) => ["--to", x]),
+      ...(Array.isArray(a.cc) ? (a.cc.length ? a.cc.flatMap((x) => ["--cc", x]) : ["--no-cc"]) : []),
+      ...(a.subject != null ? ["--subject", a.subject] : []),
+      ...(a.body != null ? ["--body", a.body] : []),
+      ...(a.to_authorized ? ["--to-authorized", a.to_authorized] : []),
+    ]),
   },
   {
     name: "gmail_labels",
@@ -306,7 +346,7 @@ const TOOLS = [
   // ── Google Contacts (source of truth for the user's contacts) ──
   {
     name: "contacts_search",
-    description: "Search " + OWNER + "'s Google Contacts by name, email, or phone. Use this whenever a phone number or email address is needed for anyone " + OWNER + " knows — Google Contacts is the canonical source. Returns JSON.",
+    description: "Search " + OWNER + "'s Google Contacts by name, email, or phone. Use this first whenever a phone number or email address is needed for anyone " + OWNER + " knows: Google Contacts is authoritative for anyone it has. An email address it lacks may come from " + OWNER + "'s own correspondence (a thread they sent to or replied in, or the person's signature in their reply; check it with `gmail-action recipient-source <address>`), then save it with contact_save and its `email_source` when the check says it is saveable. Phone numbers come from Contacts only. Returns JSON.",
     schema: { type: "object", properties: { query: { type: "string", description: "Name, email, or phone fragment" } }, required: ["query"] },
     run: (a) => run("gog", ["contacts", "search", a.query, "-j"]),
   },
