@@ -76,6 +76,7 @@
 //      the dated change; claude-sonnet-5 stays $0.20).
 
 const fs = require('fs');
+const { isChatGPTOnly } = require('../lib/fork-cost-ledger.cjs');
 const os = require('os');
 const path = require('path');
 const { estimateFloor } = require(path.join(__dirname, '../lib/context-floor.cjs'));
@@ -297,6 +298,7 @@ if (!JOB_COSTS_FILES.some(f => fs.existsSync(f))) {
 }
 
 const rows = [];
+const excluded = { dispatches: 0, input_tokens: 0, output_tokens: 0 };
 for (const line of ledgerLines()) {
   const t = line.trim();
   if (!t) continue;
@@ -304,11 +306,20 @@ for (const line of ledgerLines()) {
     const row = JSON.parse(t);
     if (new Date(row.ts) < SINCE) continue;
     if (JOB_FILTER && row.source !== JOB_FILTER && jobFamily(row.source || '(unknown)') !== JOB_FILTER) continue;
+    if (isChatGPTOnly(row)) {
+      excluded.dispatches++;
+      excluded.input_tokens += Number(row.input_tokens) || 0;
+      excluded.output_tokens += Number(row.output_tokens) || 0;
+      continue;
+    }
     rows.push(row);
   } catch { /* skip bad lines */ }
 }
 
-if (rows.length === 0) {
+if (excluded.dispatches && !ASJSON) {
+  console.error(`Excluded ${excluded.dispatches} ChatGPT dispatches from Claude usage.`);
+}
+if (!rows.length && (!excluded.dispatches || PUSH)) {
   console.error(`no job-cost rows since ${SINCE.toISOString()}${JOB_FILTER ? ` for job=${JOB_FILTER}` : ''}`);
   process.exit(0);
 }
@@ -514,6 +525,7 @@ function loadWindow(startMs, endMs) {
     const t = line.trim(); if (!t) continue;
     try {
       const row = JSON.parse(t);
+      if (isChatGPTOnly(row)) continue;
       const ts = new Date(row.ts).getTime();
       if (ts < startMs || ts >= endMs) continue;
       const src = jobFamily(row.source || '(unknown)');
@@ -652,6 +664,7 @@ const tierSummary = ['opus', 'sonnet', 'haiku', 'local'].map((t) => ({
 // disclaimed; on a window where it is 0, it is (3).
 const LEDGER_BLIND_TIERS = ['local']; // opus left this list 2026-10-06 — forks now write rows
 const COVERAGE = {
+  excluded_chatgpt: excluded,
   source: `job-costs.ndjson ledgers: supervisors (ops, ops-light, ops-haiku) + ephemeral-forks (Opus launchd forks, web-read${COST_CFG.extra_fork_sources} — since 2026-10-06)`,
   blind_tiers: LEDGER_BLIND_TIERS,
   blind_reason: {
@@ -706,7 +719,7 @@ if (flag('--efficiency')) {
     for (const line of fs.readFileSync(costFile, 'utf8').split('\n')) {
       if (!line.trim()) continue;
       let row; try { row = JSON.parse(line); } catch { continue; }
-      if (new Date(row.ts) < SINCE) continue;
+      if (isChatGPTOnly(row) || new Date(row.ts) < SINCE) continue;
       disp++;
       if (row.source === 'session-handoff') handoffs++;
       // A session's floor is only readable from its TRUE first dispatch. Taking

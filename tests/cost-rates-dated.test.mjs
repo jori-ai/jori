@@ -53,7 +53,7 @@ test("jori-cost-report: Sonnet 5.5 cache reads are $0.10 from 2026-10-07, Haiku 
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, "job-costs.ndjson"), ROWS.map((r) => JSON.stringify(r)).join("\n") + "\n");
     const out = JSON.parse(execFileSync("node", [path.join(ROOT, "bin/jori-cost-report"), "--since", "2026-10-01", "--json"],
-      { env: { ...process.env, HOME: home }, encoding: "utf8" }));
+      { env: { ...process.env, HOME: home, JORI_HOME: g }, encoding: "utf8" }));
     const job = (s) => out.jobs.find((j) => j.source === s).weighted_cost_usd;
     // $2 in / $10 out / $2.50 5m write either side; only the cache read moved.
     const rest = (1000 * 2 + 10_000 * 10 + 100_000 * 2.5) / 1e6;
@@ -169,4 +169,48 @@ test("jori-allowance-coverage counts a transcript it cannot read instead of drop
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
+});
+
+test("ChatGPT usage is visible separately and never priced as Claude", () => {
+  const { home, g } = fakeHome();
+  try {
+    const env = { ...process.env, HOME: home, JORI_HOME: g };
+    const run = (bin, ...args) => execFileSync("node", [path.join(ROOT, "bin", bin), ...args], { env, encoding: "utf8" });
+    const read = (bin, ...args) => JSON.parse(run(bin, "--since", "24h", "--json", ...args));
+    const write = (tier, rows) => {
+      const dir = path.join(g, "agent/logs", tier);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, "job-costs.ndjson"), rows.map(r => JSON.stringify(r)).join("\n"));
+    };
+    const base = { ...ROWS[1], ts: new Date(Date.now() - 60_000).toISOString(), source: "hum",
+      input_tokens: 1_000_000, output_tokens: 0, cache_creation_tokens: 0, cache_read_tokens: 0 };
+    const other = { ...base, models: ["chatgpt"], total_cost_usd: 0, num_turns: 40 };
+    write("supervisor-ops", [base, other]);
+    write("ephemeral-forks", [{ ...other, source: "fork" }]);
+    const report = read("jori-cost-report", "--efficiency");
+    assert.equal(report.dispatches, 1);
+    assert.equal(report.weighted_cost_usd, 2);
+    assert.equal(report.top_jobs[0].runs, 1);
+    assert.equal(report.turns_per_dispatch, 3);
+    assert.equal(report.supervisors.find(x => x.supervisor === "ops").dispatches, 1);
+    assert.deepEqual(report.coverage.excluded_chatgpt, { dispatches: 2, input_tokens: 2_000_000, output_tokens: 0 });
+    const input = path.join(g, "data/report.json"), output = path.join(g, "data/derived.json");
+    fs.writeFileSync(input, JSON.stringify(report));
+    run("cost-review-prefetch.mjs", input, input, output);
+    const d = JSON.parse(fs.readFileSync(output, "utf8"));
+    assert.deepEqual(d.errors, []);
+    assert.equal(d.ledger.totals.current.runs, 1);
+    assert.equal(d.lane_activity.running_rates.hum.usd_per_run, 1);
+    assert.equal(d.job_cost_index.hum.runs, 1);
+    const coverage = read("jori-allowance-coverage");
+    assert.equal(coverage.ledger_tokens, 1_000_000);
+    assert.equal(coverage.excluded_chatgpt_rows, 2);
+    write("supervisor-ops", [other]);
+    const only = read("jori-cost-report", "--efficiency");
+    assert.equal(only.dispatches, 0);
+    assert.equal(only.coverage.excluded_chatgpt.dispatches, 2);
+    assert.deepEqual(only.top_jobs, []);
+    write("supervisor-ops", [[], ["unknown"], ["chatgpt", "unknown"]].map(models => ({ ...base, models })));
+    assert.equal(read("jori-cost-report").jobs[0].weighted_cost_usd, 15);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
 });

@@ -74,7 +74,7 @@ export function usageTokens(usage) {
  * prices a row by its tokens, so a row with dollars only weighs nothing there
  * (and drops out of the headline, the per-job table and the tier split).
  */
-export function ledgerRow({ messageId, dry, mode, ms, cost, usage, ok, ts = new Date().toISOString() }) {
+export function ledgerRow({ messageId, dry, mode, ms, cost, usage, ok, provider = null, ts = new Date().toISOString() }) {
   const t = usageTokens(usage);
   const counted = t && [t.input, t.output, t.cache_read, t.cache_write].some((v) => v !== null);
   return {
@@ -82,7 +82,9 @@ export function ledgerRow({ messageId, dry, mode, ms, cost, usage, ok, ts = new 
     source: dry ? `email-triage-${mode}:${messageId}` : `gmail:${messageId}`, duration_ms: ms,
     total_cost_usd: cost ?? 0,
     ...(counted ? { input_tokens: t.input || 0, output_tokens: t.output || 0, cache_read_tokens: t.cache_read || 0, cache_creation_tokens: t.cache_write || 0 } : {}),
-    models: [MODELS.sonnet], terminal_reason: ok ? "completed" : "fallback", runner: "email-triage-oneshot",
+    // A run the subscription fallback served is labelled by its provider, never as Sonnet:
+    // the cost report prices a Sonnet row by its tokens and a ChatGPT row is not Claude spend.
+    models: [provider === "chatgpt" ? "chatgpt" : MODELS.sonnet], terminal_reason: ok ? "completed" : "fallback", runner: "email-triage-oneshot",
   };
 }
 
@@ -163,7 +165,7 @@ async function main() {
   for (const k of Object.keys(process.env)) if (!(k in env)) delete process.env[k];
   Object.assign(process.env, env);
 
-  let text = "", usage = null, costUsd = null, err = null;
+  let text = "", usage = null, costUsd = null, provider = null, err = null;
   try {
     const run = makeStatelessExecutor({
       model: MODELS.sonnet,
@@ -175,7 +177,7 @@ async function main() {
       allowedTools: TOOL_NAMES.map((t) => `mcp__email-triage__${t}`),
       timeoutMs: TIMEOUT_MS,
     });
-    ({ text, usage, cost_usd: costUsd = null } = await run({ system: systemPrompt(), messages: [{ role: "user", content: p.content }] }));
+    ({ text, usage, cost_usd: costUsd = null, provider = null } = await run({ system: systemPrompt(), messages: [{ role: "user", content: p.content }] }));
   } catch (e) { err = e; }
   const st = readState(stateFile);
   fs.rmSync(tmp, { recursive: true, force: true });
@@ -193,7 +195,7 @@ async function main() {
     // what a dry run would have done, in code's words, for bin/email-triage-report
     ...(DRY ? { summaries: st.actions.map((a) => a.summary || a.tool), intake_p1: intakeP1(p.content) } : {}),
   });
-  append(COSTS, ledgerRow({ messageId: p.messageId, dry: DRY, mode: MODE, ms, cost, usage, ok: verdict.ok }));
+  append(COSTS, ledgerRow({ messageId: p.messageId, dry: DRY, mode: MODE, ms, cost, usage, ok: verdict.ok, provider }));
   console.log(JSON.stringify(out));
   process.exit(verdict.ok ? 0 : 3);
 }

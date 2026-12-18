@@ -87,7 +87,12 @@ export function parseClaudeJson(stdout) {
     const usage = obj.usage || (obj.total_cost_usd != null ? { total_cost_usd: obj.total_cost_usd } : null);
     // The run's cost is top-level in the envelope, not inside usage; callers that
     // keep a cost ledger read it here (added only when present).
-    return obj.total_cost_usd != null ? { text: text.trim(), usage, cost_usd: obj.total_cost_usd } : { text: text.trim(), usage };
+    const out = { text: text.trim(), usage };
+    if (obj.total_cost_usd != null) out.cost_usd = obj.total_cost_usd;
+    // The subscription fallback's envelope names the provider that served the run
+    // (`chatgpt`); a ledger writer needs it to label the row (added only when present).
+    if (typeof obj.provider === "string" && obj.provider) out.provider = obj.provider;
+    return out;
   } catch {
     return { text: raw, usage: null };
   }

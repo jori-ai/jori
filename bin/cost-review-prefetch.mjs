@@ -33,6 +33,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 
+const { isChatGPTOnly } = createRequire(import.meta.url)('../lib/fork-cost-ledger.cjs');
 const HOME = os.homedir();
 const ROOT = createRequire(import.meta.url)('../lib/root.cjs').installRoot();
 // Claude Code names a session's transcript dir after its cwd, with every
@@ -87,6 +88,7 @@ function rollup() {
     for (const line of content.split('\n')) {
       if (!line.trim()) continue;
       let r; try { r = JSON.parse(line); } catch { continue; }
+      if (isChatGPTOnly(r)) continue;
       const ts = Date.parse(r.ts || 0); if (!ts) continue;
       const inCur = ts >= SINCE;
       const inPrev = ts >= SINCE - WINDOW_MS && ts < SINCE;
@@ -719,6 +721,7 @@ guard('job_cost_index', () => {
     for (const line of content.split('\n')) {
       if (!line.trim()) continue;
       let r; try { r = JSON.parse(line); } catch { continue; }
+      if (isChatGPTOnly(r)) continue;
       const src = fold(r.source || '');
       if (!wanted.has(src)) continue;
       const d = (r.ts || '').slice(0, 10);
@@ -849,21 +852,25 @@ guard('lane_activity', () => {
       const ts = Date.parse(r.ts || 0); if (!ts || ts < now - LOOKBACK_MS) continue;
       const raw = r.source || '(none)';
       const job = raw.startsWith('gmail:') ? 'gmail:*' : raw;
-      const l = lanes[job] || (lanes[job] = { runs: 0, usd: 0, last: 0, days: new Set() });
-      l.runs++; l.usd += (r.total_cost_usd || 0);
+      const l = lanes[job] || (lanes[job] = { runs: 0, excluded: 0, usd: 0, last: 0, days: new Set() });
+      // Activity includes the fallback. Only Claude rows contribute to rates.
       if (ts > l.last) l.last = ts;
+      if (isChatGPTOnly(r)) { l.excluded++; continue; }
+      l.runs++; l.usd += (r.total_cost_usd || 0);
       l.days.add((r.ts || '').slice(0, 10));
     }
   }
   const dark = [], rates = {};
   for (const [job, l] of Object.entries(lanes)) {
     const silent = (now - l.last) / 86400000;
-    if (l.runs >= MIN_RUNS_30D && silent > DARK_AFTER_DAYS) {
-      dark.push({ job, last_run: new Date(l.last).toISOString(), days_silent: +silent.toFixed(1), runs_30d: l.runs });
+    if (l.runs + l.excluded >= MIN_RUNS_30D && silent > DARK_AFTER_DAYS) {
+      dark.push({ job, last_run: new Date(l.last).toISOString(), days_silent: +silent.toFixed(1), runs_30d: l.runs + l.excluded });
     }
     // The rate a lane costs on a day it ACTUALLY RAN. Never divide by the
     // calendar — that is the understatement this field exists to prevent.
+    if (!l.runs) continue;
     rates[job] = {
+      excluded_chatgpt: l.excluded,
       runs_30d: l.runs, usd_30d: +l.usd.toFixed(2), running_days: l.days.size,
       running_usd_per_day: +(l.usd / l.days.size).toFixed(2),
       usd_per_run: +(l.usd / l.runs).toFixed(3),
@@ -872,7 +879,7 @@ guard('lane_activity', () => {
   dark.sort((a, b) => b.days_silent - a.days_silent);
   const top = Object.entries(rates).sort((a, b) => b[1].usd_30d - a[1].usd_30d).slice(0, 15);
   return {
-    note: 'running_usd_per_day divides by days the lane RAN, not calendar days. dark_lanes is report-only — a deliberate retirement and a silent failure look identical here.',
+    note: 'Rates count Claude runs and active Claude days. Silence checks include ChatGPT. dark_lanes is report-only — a deliberate retirement and a silent failure look identical here.',
     dark_after_days: DARK_AFTER_DAYS, lookback_days: 30,
     dark_lanes: dark,
     running_rates: Object.fromEntries(top),
@@ -1082,6 +1089,7 @@ guard('rotation_overhead', () => {
     for (const line of content.split('\n')) {
       if (!line.trim()) continue;
       let r; try { r = JSON.parse(line); } catch { continue; }
+      if (isChatGPTOnly(r)) continue;
       const d = (r.ts || '').slice(0, 10);
       if (!d || d < firstDay) continue;
       const b = byDay[d] || (byDay[d] = { all_usd: 0, rot_usd: 0, handoffs: 0, handoff_usd: 0, handoff_cw: 0, work_runs: 0 });
@@ -1320,6 +1328,7 @@ guard('fork_ledger', () => {
   for (const line of content.split('\n')) {
     if (!line) continue;
     let r; try { r = JSON.parse(line); } catch { continue; }
+    if (isChatGPTOnly(r)) continue;
     const ts = Date.parse(r.ts || 0);
     if (!(ts >= START && ts < END)) continue;
     const s = forkSourceFamily(String(r.source || '(none)'));

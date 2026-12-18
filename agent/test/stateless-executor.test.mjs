@@ -72,6 +72,13 @@ describe("stateless-executor: json parsing", () => {
   it("empty stdout → empty text", () => {
     assert.deepEqual(parseClaudeJson(""), { text: "", usage: null });
   });
+  it("keeps the provider the fallback envelope names, and adds nothing when it names none", () => {
+    const fb = parseClaudeJson(JSON.stringify({ result: "ok", usage: { input_tokens: 5, output_tokens: 2 }, total_cost_usd: 0, provider: "chatgpt" }));
+    assert.equal(fb.provider, "chatgpt");
+    assert.equal(fb.cost_usd, 0);
+    const claude = parseClaudeJson(JSON.stringify({ result: "ok", usage: { input_tokens: 5 }, total_cost_usd: 0.01 }));
+    assert.ok(!("provider" in claude));
+  });
 });
 
 describe("stateless-executor: the executor loop (fake spawn)", () => {

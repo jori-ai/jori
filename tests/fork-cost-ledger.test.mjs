@@ -119,7 +119,7 @@ test("jori-cost-report counts the fork ledger and prices Opus 5.5 at its own rat
     const row = rowFromResult({ job: "nightly-review", result: ENVELOPE, model: "claude-opus-5-5", now: new Date() });
     fs.writeFileSync(path.join(dir, "job-costs.ndjson"), JSON.stringify(row) + "\n");
     const out = JSON.parse(execFileSync("node", [path.join(ROOT, "bin/jori-cost-report"), "--since", "7d", "--json"],
-      { env: { ...process.env, HOME: home }, encoding: "utf8" }));
+      { env: { ...process.env, HOME: home, JORI_HOME: g }, encoding: "utf8" }));
     const opus = out.by_tier.find((t) => t.tier === "opus");
     assert.equal(opus.dispatches, 1, "the Opus fork must show up as an opus dispatch");
     // $4/$20/$0.20/$5 per Mtok, not Opus 5's $5/$25/$0.50/$6.25.
@@ -143,7 +143,7 @@ test("run-ephemeral-opus.sh runs the pinned model with JSON output, records a ro
     const md = path.join(home, "job.md");
     fs.writeFileSync(md, "# test job\n");
     execFileSync("/bin/bash", [path.join(ROOT, "agent/scripts/lib/run-ephemeral-opus.sh"), "fork-test", md],
-      { env: { ...process.env, HOME: home, CLAUDE_BIN: fake }, encoding: "utf8" });
+      { env: { ...process.env, HOME: home, JORI_HOME: g, CLAUDE_BIN: fake }, encoding: "utf8" });
 
     const args = fs.readFileSync(argsFile, "utf8");
     const { MODELS } = require("../lib/models.cjs");

@@ -43,6 +43,7 @@
 
 'use strict';
 const fs = require('fs');
+const { isChatGPTOnly } = require('../lib/fork-cost-ledger.cjs');
 const os = require('os');
 const path = require('path');
 const { installRoot } = require("../lib/root.cjs");
@@ -110,6 +111,7 @@ function rateFor(model, ts, prompt) {
 const LEDGER_TIERS = ['supervisor-ops', 'supervisor-ops-light', 'supervisor-ops-haiku', 'ephemeral-forks'];
 let ledgerTokens = 0;
 let ledgerRows = 0;
+let excludedChatGPT = 0;
 const forkSourcesOnLedger = new Set(); // workloads the fork ledger has rows for, this window
 for (const tier of LEDGER_TIERS) {
   const f = path.join(JORI, 'agent/logs', tier, 'job-costs.ndjson');
@@ -118,6 +120,7 @@ for (const tier of LEDGER_TIERS) {
     if (!line.trim()) continue;
     let r; try { r = JSON.parse(line); } catch { continue; }
     if (!r.ts || new Date(r.ts) < SINCE) continue;
+    if (isChatGPTOnly(r)) { excludedChatGPT++; continue; }
     ledgerRows++;
     if (tier === 'ephemeral-forks' && r.source) forkSourcesOnLedger.add(r.source);
     ledgerTokens += (r.input_tokens || 0) + (r.output_tokens || 0)
@@ -301,6 +304,7 @@ const out = {
   since: SINCE.toISOString(),
   transcripts_readable: sawAnyTranscript,
   ledger_rows: ledgerRows,
+  excluded_chatgpt_rows: excludedChatGPT,
   ledger_tokens: ledgerTokens,
   account_tokens: totalTokens,
   ledger_coverage_pct: coveragePct === null ? null : +coveragePct.toFixed(1),

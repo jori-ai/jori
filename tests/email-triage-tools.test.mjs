@@ -125,6 +125,12 @@ test("the ledger row carries the four token counters the cost report prices by, 
   assert.ok(!("input_tokens" in dry));
   const costOnly = ledgerRow({ messageId: "msg123456789", dry: false, mode: "live", ms: 1, cost: 0.17, usage: { total_cost_usd: 0.17 }, ok: true });
   assert.ok(!("input_tokens" in costOnly));
+  // A run the subscription fallback served is labelled chatgpt; every other run keeps the Sonnet label.
+  const fb = ledgerRow({ messageId: "msg123456789", dry: false, mode: "live", ms: 9, cost: 0, usage: { input_tokens: 170000, output_tokens: 600 }, ok: true, provider: "chatgpt" });
+  assert.deepEqual(fb.models, ["chatgpt"]);
+  assert.deepEqual([fb.input_tokens, fb.cache_read_tokens], [170000, 0]);
+  assert.notDeepEqual(live.models, ["chatgpt"]);
+  assert.deepEqual(ledgerRow({ messageId: "msg123456789", dry: false, mode: "live", ms: 1, cost: 0.1, usage: null, ok: true, provider: null }).models, live.models);
 });
 
 test("a failed call is recorded as failed, never as done, and an escalation lists only what succeeded", async () => {
