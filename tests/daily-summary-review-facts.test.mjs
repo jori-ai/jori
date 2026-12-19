@@ -235,13 +235,23 @@ test("the conversation summaries list phone chats first, then work channels that
 });
 
 test("the conversation summaries stop at a fixed length", () => {
-  const conversations = Array.from({ length: 60 }, (_, i) => ({ channel: "imessage", chat: `Chat ${i}`, is_group: false, messages: 60 - i,
-    summary: "x".repeat(300) }));
+  const conversations = Array.from({ length: 200 }, (_, i) => ({ channel: "imessage", chat: `Chat ${i}`, is_group: false, messages: 200 - i,
+    summary: "x".repeat(600) }));
   const text = pack({ harvest: { message_digest: { conversations } } });
   const shown = text.split("\n").filter((l) => /^- imessage Chat \d+:/.test(l));
-  assert.ok(shown.length > 10 && shown.length < 60, `shown ${shown.length}`);
-  assert.ok(shown.reduce((n, l) => n + l.length, 0) < 8200);
-  assert.ok(text.includes("- imessage Chat 0:") && !text.includes("- imessage Chat 59:"));
+  assert.ok(shown.length > 40 && shown.length < 200, `shown ${shown.length}`);
+  assert.ok(shown.reduce((n, l) => n + l.length, 0) < 30500);
+  assert.ok(text.includes("- imessage Chat 0:") && !text.includes("- imessage Chat 199:"));
+});
+
+test("on a busy day a quiet work channel's summary still reaches the reviewer, whole", () => {
+  const busy = Array.from({ length: 53 }, (_, i) => ({ channel: "slack", chat: `#busy-${i}`, is_group: true, messages: 100 - i,
+    summary: "A routine day of orders and pricing questions, with a few follow-ups left for tomorrow. ".repeat(3), needs_you: false }));
+  const quiet = { channel: "slack", chat: "#quiet-channel", is_group: true, messages: 3, needs_you: false,
+    summary: `A customer's security team sent back questions. ${"Detail. ".repeat(60)}The last words matter.` };
+  const text = pack({ harvest: { message_digest: { conversations: [...busy, quiet] } } });
+  assert.ok(text.includes("- slack #quiet-channel (group): A customer's security team sent back questions."), "listed");
+  assert.ok(text.includes("The last words matter."), "not cut short");
 });
 
 test("JORI_REVIEW_PHONE_MESSAGES=0 leaves the phone chats and the summaries out", () => {
