@@ -40,8 +40,10 @@ How a device is judged, by site kind:
           table only after the device's own MAC, its last good address and
           its roster `ip` all came up empty.
           A device with no lease record is looked for in the router's ARP
-          table, then at its last good address (kept in the state file). There
-          only an answer from its own MAC or an alt MAC counts: a ping says
+          table, then at its roster `ip` AND its last good address (kept in the
+          state file): either may be the stale one. There
+          only an answer from its own MAC or an alt MAC counts (its own MAC
+          wins when both addresses answer): a ping says
           something answers, not what, so a ping with no MAC to show is
           "couldn't check", and another MAC means the address moved on. A
           device found nowhere is "no DHCP lease" (a miss), unless the lease
@@ -49,7 +51,11 @@ How a device is judged, by site kind:
           devices that aren't already DOWN, and at least 2 of them, as after a
           DHCP restart; a device already DOWN says nothing about the list):
           then it is "couldn't check", not judged, so a failed lease list
-          can't call the LAN offline. A device that has an address and doesn't answer there is a
+          can't call the LAN offline. A no-lease device still not found is
+          searched for once by its own MAC: the router pings every address
+          beside its own (scan_lan), at most once per SCAN_EVERY_MIN per site,
+          so a device whose address changed while it was quiet is found again.
+          A device that has an address and doesn't answer there is a
           miss as always, however many fail in the same sweep.
   remote  a site with no box of ours on its LAN, reached over a routed tunnel
           (a subnet route through a device there). Devices are keyed by IP and
@@ -211,6 +217,7 @@ OUTAGES = os.path.join(INSTALL_TOOLS, "data", "home-devices-outages.jsonl")
 EMAIL_SEND = os.environ.get("HOME_DEVICES_EMAIL_SEND") or os.path.join(TOOLS, "bin", "email-send")
 DOWN_AFTER = 3  # consecutive failed sweeps; at a 2-min cadence ~6 min
 NOT_CONFIGURED = "no home devices configured (agent/local/config/home-devices.json)"
+SCAN_EVERY_MIN = 30  # a router site's LAN is scanned for a lost device at most this often
 SWEEP_LOCK = STATE + ".lock"
 SWEEP_STALE_MIN = 20  # a sweep this old is wedged, not slow: the next one runs anyway
 
@@ -347,6 +354,27 @@ rm -rf "$D"
 """
 
 
+# Runs on a router site's router: pings every address of the /24 around the
+# router's own address on each interface in $IFACES, so the neighbour table
+# fills with whatever is there now, then prints that table. In batches, so a
+# small router isn't asked to run 254 pings at once.
+SCAN = r"""
+for dev in $IFACES; do
+  for addr in $(ip -4 addr show dev "$dev" | awk '/inet /{sub("/.*", "", $2); print $2}'); do
+    net=${addr%.*}
+    n=1
+    while [ $n -le 254 ]; do
+      [ "$net.$n" = "$addr" ] || ping -c1 -W1 "$net.$n" >/dev/null 2>&1 &
+      [ $((n % 64)) -eq 0 ] && wait
+      n=$((n + 1))
+    done
+    wait
+  done
+  ip neigh show dev "$dev"
+done
+"""
+
+
 def router_ssh(site, cmd, stdin=None, timeout=60):
     return subprocess.run(
         ["ssh", "-o", "ConnectTimeout=5", "-o", "BatchMode=yes", site["router_ssh"], cmd],
@@ -390,10 +418,15 @@ def neighbors(site):
         return {}, set()
     if r.returncode != 0:
         return {}, set()
+    return parse_neighbors(r.stdout)
+
+
+def parse_neighbors(text):
+    """`ip neigh` lines -> what neighbors() returns."""
     rank = {"REACHABLE": 0, "DELAY": 1, "PROBE": 1, "PERMANENT": 1, "STALE": 2}
     best = {}
     addrs = {}
-    for line in r.stdout.splitlines():
+    for line in text.splitlines():
         parts = line.split()
         if len(parts) < 4 or "lladdr" not in parts or ":" in parts[0]:
             continue
@@ -405,6 +438,27 @@ def neighbors(site):
         if mac not in best or rank[state] < best[mac][0]:
             best[mac] = (rank[state], parts[0])
     return {mac: ip for mac, (_, ip) in best.items()}, {m for m, a in addrs.items() if len(a) > 1}
+
+
+def scan_lan(site):
+    """MAC -> IPv4 of everything that answers on the router's LAN(s) now.
+    Best effort: {} when the scan fails, and the sweep judges without it."""
+    ifaces = lan_ifaces(site)
+    try:
+        r = router_ssh(site, f"IFACES='{' '.join(ifaces)}'\n" + SCAN, timeout=30 + 30 * len(ifaces))
+    except Exception:
+        return {}
+    return parse_neighbors(r.stdout)[0] if r.returncode == 0 else {}
+
+
+def scan_due(scans, key, t):
+    """May this site's LAN be scanned at `t` (ISO)? Says yes at most once per
+    SCAN_EVERY_MIN, and records the yes in `scans` (site key -> time)."""
+    last = scans.get(key)
+    if last and dt.timedelta(0) <= dt.datetime.fromisoformat(t) - dt.datetime.fromisoformat(last) < dt.timedelta(minutes=SCAN_EVERY_MIN):
+        return False
+    scans[key] = t
+    return True
 
 
 def probe(site, ips):
@@ -609,10 +663,28 @@ def at_last_address(d, ip, p):
     return f"its last address {ip} now answers with another MAC {p[1]}"
 
 
-def check_router_site(cfg, site, devs, last_ip=None, addrs=None, down=()):
+def at_known_addresses(d, ips, got):
+    """(verdict, ip) for a device looked for at each of its known addresses
+    (roster `ip`, last good one). Its own MAC anywhere wins, then an alt MAC,
+    then "couldn't check", then a miss; when every address now belongs to
+    something else, at_last_address's note."""
+    tried = [(at_last_address(d, ip, got.get(ip)), ip) for ip in ips]
+
+    def rank(t):
+        v, ip = t
+        if not isinstance(v, tuple):
+            return 4
+        if v[0]:
+            return 0 if got[ip][1].lower() == d["mac"].lower() else 1
+        return 2 if v[0] is None else 3
+    return min(tried, key=rank)  # the first of equals: the roster's address
+
+
+def check_router_site(cfg, site, devs, last_ip=None, addrs=None, down=(), may_scan=None):
     """`last_ip`: name -> a LAN device's last good address; `down`: names already
     DOWN; `addrs`, when given, gets name -> the address each LAN device is
-    judged up at."""
+    judged up at; `may_scan()`, asked only when a no-lease device was not found,
+    says whether the LAN may be scanned for it now (none = never)."""
     results = {}
     last_ip = last_ip or {}
     try:
@@ -650,26 +722,25 @@ def check_router_site(cfg, site, devs, last_ip=None, addrs=None, down=()):
     missing = sum(1 for d in expected if d["mac"] in no_lease)
     suspect = missing >= 2 and 2 * missing >= len(expected)
     unsure = (None, f"couldn't check: the router's lease list is missing {missing} of {len(expected)} devices (DHCP restart?)")
-    remembered = set()
+    remembered = {}  # MAC -> the known addresses to try
     if no_lease:
         seen, shared = neighbors(site)
         for d in lan:
             if d["mac"] not in no_lease:
                 continue
-            # 1. Its own MAC in the ARP table. 2. Its last good address, else
-            # the roster's `ip` (a known fixed address), checked like any
-            # remembered address: only its own MAC or an alt MAC counts there.
+            # 1. Its own MAC in the ARP table. 2. The roster's `ip` and its
+            # last good address: only its own MAC or an alt MAC counts there.
             # 3. Only then an alt MAC in the ARP table. An alt MAC is usually a
             # Wi-Fi extender's, which answers for EVERY device behind it, so
             # its ARP entry may well be another device's address.
             if seen.get(d["mac"]):
                 ip_of[d["mac"]] = seen[d["mac"]]
                 continue
-            # A roster `ip` is a fixed (reserved) address and wins over memory.
-            hint = d.get("ip") or last_ip.get(d["name"])
-            if hint:
-                ip_of[d["mac"]] = hint
-                remembered.add(d["mac"])
+            # Both are tried: the roster's goes stale when the device is given
+            # another address, the remembered one when it goes back.
+            known = [ip for ip in dict.fromkeys((d.get("ip"), last_ip.get(d["name"]))) if ip]
+            if known:
+                remembered[d["mac"]] = known
                 continue
             # An alt MAC seen at several addresses is an extender answering for
             # several devices: which one is this device's is anybody's guess,
@@ -678,7 +749,7 @@ def check_router_site(cfg, site, devs, last_ip=None, addrs=None, down=()):
                 if seen.get(m.lower()) and m.lower() not in shared:
                     ip_of[d["mac"]] = seen[m.lower()]
                     break
-    got = probe(site, sorted({ip for ip in ip_of.values() if ip}))
+    got = probe(site, sorted({ip for ip in ip_of.values() if ip} | {ip for ips in remembered.values() for ip in ips}))
 
     for d in devs:
         kind = d.get("check", "lan")
@@ -690,7 +761,7 @@ def check_router_site(cfg, site, devs, last_ip=None, addrs=None, down=()):
             ip = ip_of[d["mac"]]
             moved = None
             if d["mac"] in remembered:
-                v = at_last_address(d, ip, got.get(ip))
+                v, ip = at_known_addresses(d, remembered[d["mac"]], got)
                 if isinstance(v, tuple):
                     results[d["name"]] = v
                     if v[0] and addrs is not None:
@@ -715,6 +786,21 @@ def check_router_site(cfg, site, devs, last_ip=None, addrs=None, down=()):
                 results[d["name"]] = (False, f"{ip} no ping, no ARP{via}")
             if results[d["name"]][0] and addrs is not None:
                 addrs[d["name"]] = ip
+    # A no-lease device found at none of those may have moved while it was too
+    # quiet for the ARP table: look for its own MAC over the whole LAN. An alt
+    # MAC proves nothing here (an extender answers at many addresses).
+    lost = [d for d in lan if d["mac"] in no_lease and not results[d["name"]][0]]
+    if lost and may_scan and may_scan():
+        seen = scan_lan(site)
+        found = {d["name"]: seen[d["mac"].lower()] for d in lost if seen.get(d["mac"].lower())}
+        got = probe(site, sorted(set(found.values())))
+        for d in lost:
+            ip = found.get(d["name"])
+            p = got.get(ip) or []
+            if len(p) > 1 and p[0] in ("ping", "arp") and p[1].lower() == d["mac"].lower():
+                results[d["name"]] = (True, f"{ip} {'ping' if p[0] == 'ping' else 'ARP'} (no lease record, found by a LAN scan)")
+                if addrs is not None:
+                    addrs[d["name"]] = ip
     return results
 
 
@@ -895,7 +981,10 @@ def check_all(cfg, state=None, addrs=None):
         if not devs:
             continue
         if site.get("kind") == "router":
-            results.update(check_router_site(cfg, site, devs, last_ip, addrs, down))
+            # Without a state to keep the time in, nothing limits the scans: none.
+            may_scan = None if state is None else (
+                lambda key=key: scan_due(state.setdefault("lan_scans", {}), key, now_iso()))
+            results.update(check_router_site(cfg, site, devs, last_ip, addrs, down, may_scan))
         else:
             results.update(check_remote_site(cfg, devs))
     for d in rest:

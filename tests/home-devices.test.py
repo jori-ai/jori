@@ -5,7 +5,8 @@ device is touched, no mail is sent).
 Covers: off when no roster; DOWN only after DOWN_AFTER failed sweeps and UP on
 the first good one; the down_after_min hold; a temporary down_after that lapses; ARP proof by the device's own or
 an alt MAC; a device with no lease record found in the ARP table or at its last
-good address (own MAC only), and "couldn't check" rather than DOWN when the
+good address (own MAC only), or at its roster address, whichever is current, or
+by a rate-limited scan of the LAN, and "couldn't check" rather than DOWN when the
 lease list itself is broken, while several devices failing at their addresses
 still go DOWN together; a remote site's anchor gating the rest; camera
 connection matched case-insensitively and the low-battery / recharged pair;
@@ -77,6 +78,8 @@ class Fake:
         self.lan = {ip: "ping" for ip in LEASES.values()}  # ip -> "ping" | "arp <mac>" | "none"
         self.leases = dict(LEASES)  # what the router's lease file holds
         self.neigh = []  # the router's `ip neigh` lines: "<ip> dev br-lan lladdr <mac> <STATE>"
+        self.scan = []  # the neighbour table after a LAN scan, same line shape
+        self.scans = 0
         self.remote_up = {"198.51.100.5": True, "198.51.100.36": True}
         self.ring = {"CB Porch": {"conn": "online", "battery": 80}}
         self.lock = True
@@ -102,8 +105,13 @@ class Fake:
                 out = "".join(f"1700000000 {m} {ip} host{i} *\n" for i, (m, ip) in enumerate(self.leases.items()))
             elif cmd.startswith("ip neigh show dev"):
                 out = "".join(line + "\n" for line in self.neigh)
+            elif cmd.startswith("IFACES="):
+                self.scans += 1
+                if self.scan is None:
+                    return Res(1, "", "scan failed")
+                out = "".join(line + "\n" for line in self.scan)
             else:
-                out = "".join(f"{ip} {self.lan[ip]}\n" for ip in (input or "").split())
+                out = "".join(f"{ip} {self.lan.get(ip, 'none')}\n" for ip in (input or "").split())
         elif exe == "ping":
             rc = 0 if self.remote_up.get(argv[-1], argv[-1] == "192.0.2.1") else 1
         elif exe == "nc":
@@ -507,6 +515,111 @@ class HomeDevicesTest(unittest.TestCase):
         self.fake.lan["192.0.2.11"] = "none"
         self.assertEqual(mod.check_all(mod.roster_cfg(), self.state())["Test lamp"],
                          (False, "192.0.2.11 no ping, no ARP (no lease record, at its last good address)"))
+
+    def fixed_lamp(self, **extra):
+        """The roster with the lamp on a fixed address this router never leases."""
+        devs = [{**d, "ip": "192.0.2.11", "lease": False, **extra} if d["name"] == "Test lamp" else d for d in ROSTER["devices"]]
+        self.write("config/home-devices.json", {**ROSTER, "devices": devs})
+
+    def lamp(self):
+        return self.state()["devices"]["Test lamp"]
+
+    def test_a_stale_roster_address_falls_back_to_the_last_good_one(self):
+        self.fixed_lamp()
+        mod = self.load()
+        # Seen at its new address through the ARP table, then quiet there.
+        self.fake.neigh = ["192.0.2.61 dev br-lan lladdr 02:00:00:00:00:01 REACHABLE"]
+        self.fake.lan["192.0.2.61"] = "ping 02:00:00:00:00:01"
+        self.sweep(mod)
+        self.assertEqual(self.lamp()["ip"], "192.0.2.61")
+        self.fake.neigh = []
+        for old in ("none", "ping 02:00:00:00:00:77", "ping"):  # silent, another device's, no MAC shown
+            self.fake.lan["192.0.2.11"] = old
+            for _ in range(4):
+                self.sweep(mod)
+            self.assertEqual((self.lamp()["status"], self.lamp()["fails"], self.lamp()["detail"]),
+                             ("up", 0, "192.0.2.61 ping (no lease record, at its last good address)"), old)
+        self.assertEqual(self.fake.emails, [])
+        self.assertEqual(self.fake.scans, 0)  # found without one
+
+    def test_a_stale_last_good_address_does_not_hide_the_roster_one(self):
+        self.fixed_lamp()
+        mod = self.load()
+        self.fake.lan["192.0.2.11"] = "arp 02:00:00:00:00:01"
+        self.fake.lan["192.0.2.61"] = "ping 02:00:00:00:00:77"
+        state = {"devices": {"Test lamp": {"status": "up", "ip": "192.0.2.61"}}}
+        self.assertEqual(mod.check_all(mod.roster_cfg(), state)["Test lamp"],
+                         (True, "192.0.2.11 ARP (no lease record, at its last good address)"))
+
+    def test_own_mac_beats_an_extender_answering_at_the_other_address(self):
+        self.fixed_lamp(alt_macs=["02:00:00:00:00:a2"])
+        mod = self.load()
+        self.fake.lan["192.0.2.11"] = "arp 02:00:00:00:00:a2"
+        self.fake.lan["192.0.2.61"] = "ping 02:00:00:00:00:01"
+        addrs = {}
+        state = {"devices": {"Test lamp": {"status": "up", "ip": "192.0.2.61"}}}
+        self.assertTrue(mod.check_all(mod.roster_cfg(), state, addrs)["Test lamp"][0])
+        self.assertEqual(addrs["Test lamp"], "192.0.2.61")
+
+    def test_another_mac_at_both_addresses_is_a_miss(self):
+        self.fixed_lamp()
+        mod = self.load()
+        self.fake.lan["192.0.2.11"] = self.fake.lan["192.0.2.61"] = "ping 02:00:00:00:00:77"
+        state = {"devices": {"Test lamp": {"status": "up", "ip": "192.0.2.61"}}}
+        ok, detail = mod.check_all(mod.roster_cfg(), state)["Test lamp"]
+        self.assertIs(ok, False)
+        self.assertIn("now answers with another MAC", detail)
+
+    def test_a_scan_finds_a_device_that_moved_while_quiet(self):
+        self.fixed_lamp()
+        mod = self.load()
+        self.fake.lan["192.0.2.11"] = "none"
+        self.fake.lan["192.0.2.62"] = "ping 02:00:00:00:00:01"
+        self.fake.scan = ["192.0.2.62 dev br-lan lladdr 02:00:00:00:00:01 REACHABLE"]
+        for _ in range(5):
+            self.sweep(mod)
+        self.assertEqual(self.fake.emails, [])
+        self.assertEqual((self.lamp()["status"], self.lamp()["ip"]), ("up", "192.0.2.62"))
+        self.assertEqual(self.fake.scans, 1)  # remembered from then on
+
+    def test_a_scan_is_rate_limited_and_a_real_outage_still_alerts(self):
+        self.fixed_lamp()
+        mod = self.load()
+        self.fake.lan["192.0.2.11"] = "none"
+        for _ in range(3):
+            self.sweep(mod)
+        self.assertEqual(self.subjects(), ["Offline: Home Test lamp"])
+        for _ in range(12):  # sweeps at 0..28 min: still the first scan
+            self.sweep(mod)
+        self.assertEqual(self.fake.scans, 1)
+        self.sweep(mod)  # 30 min after it
+        self.assertEqual(self.fake.scans, 2)
+
+    def test_a_scan_takes_only_the_devices_own_mac(self):
+        self.fixed_lamp(alt_macs=["02:00:00:00:00:a2"])
+        mod = self.load()
+        self.fake.lan["192.0.2.11"] = "none"
+        self.fake.lan["192.0.2.62"] = "arp 02:00:00:00:00:a2"
+        self.fake.scan = ["192.0.2.62 dev br-lan lladdr 02:00:00:00:00:a2 REACHABLE"]
+        self.assertIs(mod.check_all(mod.roster_cfg(), {"devices": {}})["Test lamp"][0], False)
+        # In the table but gone by the time it is probed: no proof either.
+        self.fake.scan = ["192.0.2.63 dev br-lan lladdr 02:00:00:00:00:01 STALE"]
+        self.assertIs(mod.check_all(mod.roster_cfg(), {"devices": {}})["Test lamp"][0], False)
+        self.assertEqual(self.fake.scans, 2)
+
+    def test_a_failed_scan_leaves_the_verdict_alone(self):
+        self.fixed_lamp()
+        mod = self.load()
+        self.fake.lan["192.0.2.11"] = "none"
+        self.fake.scan = None
+        self.assertEqual(mod.check_all(mod.roster_cfg(), {"devices": {}})["Test lamp"],
+                         (False, "192.0.2.11 no ping, no ARP (no lease record, at its last good address)"))
+
+    def test_a_leased_device_that_is_silent_is_not_scanned_for(self):
+        mod = self.load()
+        self.fake.lan["192.0.2.11"] = "none"
+        self.sweep(mod)
+        self.assertEqual(self.fake.scans, 0)
 
     def test_router_unreachable_judges_nothing_behind_it(self):
         mod = self.load()
