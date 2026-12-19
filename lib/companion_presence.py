@@ -55,6 +55,7 @@ MAX_MPS = 40.0
 VISIT_UNC_MIN_M, VISIT_UNC_MAX_M = 20, 150
 VISIT_CHECK_MS = 10 * MIN          # a fix this close to the reading ...
 VISIT_CONTRADICT_M = 200           # ... and this far from the visit row: the row doesn't place the user
+PRECISE_FIX_M = 50                 # two fixes this good inside a visit can overrule the row's point
 
 TOGETHER_MIN_M = 100               # together within max(100 m, combined uncertainty) ...
 TOGETHER_MAX_M = 200               # ... capped at 200 m (the next café is not "together")
@@ -179,15 +180,33 @@ def user_at(t, fixes, spans, _times=None):
     covering = [s for s in spans if s["t0"] <= t <= s["t1"]
                 and not any(haversine_m(s["lat"], s["lon"], f["lat"], f["lon"]) > VISIT_CONTRADICT_M + f["acc"]
                             for f in nearby)]
+    still = _still_between(a, b)
     if covering:
         s = min(covering, key=lambda s: s["t1"] - s["t0"])
+        if still and _row_point_is_off(s, a, b):
+            return still
         return {"lat": s["lat"], "lon": s["lon"], "unc_m": s["unc"], "basis": "visit"}
-    if a and b and b["t"] - a["t"] <= STILL_GAP_MS:
-        d = haversine_m(a["lat"], a["lon"], b["lat"], b["lon"])
-        if d <= STILL_SPREAD_M:
-            return {"lat": (a["lat"] + b["lat"]) / 2, "lon": (a["lon"] + b["lon"]) / 2,
-                    "unc_m": max(a["acc"], b["acc"]) + d / 2 + 20, "basis": "still"}
-    return None
+    return still
+
+
+def _still_between(a, b):
+    """Where the user stayed between two fixes that agree with each other, or None."""
+    if not (a and b) or b["t"] - a["t"] > STILL_GAP_MS:
+        return None
+    d = haversine_m(a["lat"], a["lon"], b["lat"], b["lon"])
+    if d > STILL_SPREAD_M:
+        return None
+    return {"lat": (a["lat"] + b["lat"]) / 2, "lon": (a["lon"] + b["lon"]) / 2,
+            "unc_m": max(a["acc"], b["acc"]) + d / 2 + 20, "basis": "still"}
+
+
+def _row_point_is_off(s, a, b):
+    """A visit row's point can sit well over a building away from where the phone
+    was (the phone's visit detector places it coarsely). Two precise fixes taken
+    during that same visit, both that far from the point, say so."""
+    return all(s["t0"] - ROW_EDGE_MS <= f["t"] <= s["t1"] + ROW_EDGE_MS and f["acc"] <= PRECISE_FIX_M
+               and haversine_m(s["lat"], s["lon"], f["lat"], f["lon"]) > TOGETHER_MIN_M
+               for f in (a, b))
 
 
 # ── one reading ──────────────────────────────────────────────────────────────

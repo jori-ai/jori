@@ -242,6 +242,21 @@ class Trail(unittest.TestCase):
         self.assertNotEqual(readings[0].get("basis"), "visit")
         self.assertNotEqual(readings[0]["verdict"], "together")
 
+    def test_precise_fixes_inside_a_visit_overrule_a_point_that_is_off(self):
+        # The row's point is 150 m from where both fixes during the visit were.
+        rows = [visit("cafe", 0, 60, offset(FLAT, 150)), fix(4, FLAT), fix(53, offset(FLAT, 40))]
+        readings, adds = run(rows, [reading(m, FLAT) for m in (11, 31, 41)])
+        self.assertEqual({(r["verdict"], r["basis"]) for r in readings}, {("together", "still")})
+        self.assertEqual([(a["id"], a["person"]) for a in adds], [("cafe", "Sam")])
+
+    def test_the_row_point_stands_unless_two_precise_fixes_of_that_visit_say_otherwise(self):
+        row = offset(FLAT, 150)
+        for fixes in ([fix(4, FLAT, acc=90), fix(53, FLAT)],          # one fix too vague
+                      [fix(-30, FLAT), fix(53, FLAT)],                # one from before the visit
+                      [fix(4, offset(FLAT, 100)), fix(53, FLAT)]):    # one close to the row's point
+            readings, _ = run([visit("cafe", 0, 60, row)] + fixes, [reading(31, row)])
+            self.assertEqual(readings[0]["basis"], "visit", fixes)
+
     def test_a_reading_the_users_trail_cannot_place_yet_decides_nothing(self):
         # Deferred upload: the user's fixes after the reading have not arrived.
         rows = [fix(0, FLAT)]
