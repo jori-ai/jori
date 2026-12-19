@@ -88,11 +88,15 @@ function readDayStatements(date, tz) {
   }
 }
 
-// True when the resolved day on disk was written before the user's words were read.
-function resolvedOlderThanWords(date, p) {
-  try {
-    return fs.statSync(path.join(TMP, `day-statements-${date}.json`)).mtimeMs > fs.statSync(p).mtimeMs;
-  } catch { return false; }
+// True when the resolved day on disk was written before the user's words: the
+// reading of their chat, or a correction recorded since (`day-correction add`),
+// which comes with changes to the day's records. Without the second, a rebuild
+// after a correction printed the old stops again.
+function resolvedOlderThanWords(date, p, correctionsDir = require("../lib/daily-summary-harvest.js").DAY_CORRECTIONS_DIR) {
+  const mtime = (f) => { try { return fs.statSync(f).mtimeMs; } catch { return 0; } };
+  const built = mtime(p);
+  return built > 0 && [path.join(TMP, `day-statements-${date}.json`), path.join(correctionsDir, `${date}.jsonl`)]
+    .some((f) => mtime(f) > built);
 }
 
 function loadResolved(date, override, { withWords = false } = {}) {
@@ -854,4 +858,4 @@ function main() {
 
 // Run as the CLI; a test requires the file for its pure helpers.
 if (require.main === module) Promise.resolve().then(main).catch((e) => die((e && e.stack) || String(e)));
-else module.exports = { confirmVenueRows };
+else module.exports = { confirmVenueRows, resolvedOlderThanWords };

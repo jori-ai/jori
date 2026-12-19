@@ -465,3 +465,24 @@ test("the travel line says Drove only for a certain drive, so the changed leg re
   assert.match(line(before), /Drove/);
   assert.ok(!/Drove/.test(line(after)), line(after));
 });
+
+// A correction recorded after the build counts as the user's words: without this,
+// a rebuild reused the resolved day and printed a stop the user had just denied.
+test("a resolved day is kept until a newer correction is recorded", async (t) => {
+  const fs = require("node:fs");
+  const dir = fs.mkdtempSync(path.join(require("node:os").tmpdir(), "resolved-stale-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const { resolvedOlderThanWords } = require(path.join(ROOT, "bin/daily-summary-build"));
+  const DATE = "2000-01-01"; // a date with no statements file of its own
+  const resolved = path.join(dir, "resolved.json");
+  const corrections = path.join(dir, `${DATE}.jsonl`);
+  const at = (file, when) => { fs.writeFileSync(file, "{}\n"); fs.utimesSync(file, new Date(when), new Date(when)); };
+  const older = () => resolvedOlderThanWords(DATE, resolved, dir);
+  assert.equal(older(), false, "nothing built yet");
+  at(resolved, "2000-01-02T04:00:00Z");
+  assert.equal(older(), false, "no correction");
+  at(corrections, "2000-01-02T03:00:00Z");
+  assert.equal(older(), false, "a correction the build already had");
+  at(corrections, "2000-01-02T09:00:00Z");
+  assert.equal(older(), true, "a correction made after the build");
+});
