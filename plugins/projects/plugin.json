@@ -1,0 +1,62 @@
+{
+  "name": "projects",
+  "title": "Chief of Staff",
+  "description": "Your chief of staff: keeps track of every project you're working on and holds everyone accountable. A page per project, from a trip you're planning to something you're building, with its goal, what you might need, and a task list. Your tasks go on your Google Tasks list with a date, and it follows up when one slips, with a review every Sunday. Tasks Jori can do itself (code, documents, research) it does overnight and brings to you for review. Kept current every night from your memory, calendar and tasks, and corrected by the dream.",
+  "version": "1.1.1",
+  "default": "disabled",
+  "requires": {
+    "plugins": [],
+    "bins": [
+      "bin/wiki",
+      "bin/wiki-people",
+      "bin/hum-ideas-append",
+      "bin/digest-deliver"
+    ],
+    "commands": [
+      "gog",
+      "git"
+    ],
+    "env": []
+  },
+  "self_status": "lib/self-status.mjs",
+  "config": {
+    "name": "projects",
+    "schedules": true
+  },
+  "settings": [],
+  "schedules": [
+    {
+      "label": "projects",
+      "cron": "51 4 * * *",
+      "run": "bin/projects-trigger",
+      "log": "agent/logs/projects.log"
+    },
+    {
+      "label": "projects-task-sync",
+      "cron": "*/10 * * * *",
+      "run": "bin/projects-task-sync",
+      "log": "agent/logs/projects-task-sync.log"
+    }
+  ],
+  "provides_bins": [
+    "projects"
+  ],
+  "jobs": {
+    "projects": {
+      "routing": {
+        "target": "ops-light",
+        "model": "sonnet",
+        "effort": "high"
+      },
+      "task": {
+        "description": "Nightly: keep a wiki page and a task list for each project the user is working on (goal, what they might need, tasks, coming up, lately) from memory, calendar and tasks; follow up on slipped tasks; pick the work Jori can do."
+      }
+    }
+  },
+  "launchd": [
+    {
+      "label": "ai.claude.project-work",
+      "file": "ai.claude.project-work.plist"
+    }
+  ]
+}

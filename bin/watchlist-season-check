@@ -1,0 +1,102 @@
+#!/usr/bin/env node
+// watchlist-season-check — daily, deterministic, no LLM.
+//
+// Refreshes watch_seasons from TMDB for every show on the list (new seasons,
+// episode counts, premiere/finale dates, fully_dropped). This is the single
+// owner of airing truth: next-show, the hum harvester and the weekly digest all
+// read `fully_dropped` from here instead of guessing.
+//
+// When a season of a show the user has already watched becomes fully dropped,
+// that's the most valuable recommendation the system makes (2026-09-02 rule),
+// The hum's watchlist lane brings it up and the weekly shows email lists it (2026-12-20; this
+// job used to send its own phone message). Silent otherwise.
+//
+//   watchlist-season-check            dry run (prints what changed, no pointer)
+//   DROP=1 watchlist-season-check     commit (logs the seasons that became ready)
+//
+// Writes go through watch-db syncShowSeasons, which only touches air facts —
+// viewing state (watched / watching) is never changed by this job.
+//
+// Two rating refreshes ride along (2026-11-09, no LLM either):
+//   - per-season IMDb ratings (OMDb season listings) for the seasons a next season's
+//     assumed rating is averaged from (watch-db refreshSeasonRatings → season-ratings.json;
+//     watch-rank assumedSeasonRating). A new season is never held for its own rating.
+//   - a show added before IMDb had a settled rating (watch-discover's review check stores
+//     the rating it judged the show at) gets IMDb's own from IMDb's dataset once it has
+//     MIN_SHOW_VOTES votes; so does any show from this year or last, and any with none.
+
+import {
+  loadAll, syncShowSeasons, watchedThrough, todayEt, hasTmdb, patchTitle,
+  refreshSeasonRatings, readSeasonRatings, imdbRatings, MIN_SHOW_VOTES,
+} from "../lib/watch-db.mjs";
+import { assumedSeasonRating } from "../lib/watch-rank.mjs";
+
+const COMMIT = process.env.DROP === "1";
+const today = todayEt();
+if (!hasTmdb()) { console.error("TMDB_API_KEY missing"); process.exit(1); }
+
+const { titles } = await loadAll();
+// Rejected/dropped shows don't need air facts; everything else does (queued
+// shows need S1's fully_dropped so next-show never offers a still-airing debut).
+const shows = titles.filter((t) => t.kind === "show" && t.tmdb_id && !["rejected", "dropped"].includes(t.status));
+
+let changed = 0, errors = 0;
+const nowReady = [];
+if (!COMMIT) {
+  console.log(`dry run: would refresh ${shows.length} shows from TMDB (set DROP=1 to commit)`);
+  process.exit(0);
+}
+for (const t of shows) {
+  try {
+    const { added, nowDropped } = await syncShowSeasons(t, today);
+    if (added.length || nowDropped.length) changed++;
+    const through = watchedThrough(t);
+    const following = through > 0 && t.track_seasons;
+    for (const n of nowDropped) if (following && n === through + 1) nowReady.push({ t, n });
+    if (added.length || nowDropped.length) console.log(`${t.name}: added S${added.join(",S") || "-"}; fully dropped S${nowDropped.join(",S") || "-"}`);
+  } catch (e) {
+    errors++;
+    console.error(`${t.name}: ${e.message}`);
+  }
+}
+
+// Per-season ratings for the next seasons' assumed ratings (capped OMDb calls; the rest next
+// run). Read after the sync, so a season it just added counts.
+let seasonRatingsLine = "season-ratings=skipped";
+try {
+  const { titles: synced } = await loadAll();
+  const r = await refreshSeasonRatings(synced.filter((t) => t.kind === "show" && t.tmdb_id && !["rejected", "dropped"].includes(t.status)));
+  seasonRatingsLine = `season-ratings needed=${r.needed} fetched=${r.calls} updated=${r.updated}`;
+} catch (e) { seasonRatingsLine = `season-ratings error: ${e.message}`; }
+
+// IMDb ratings for shows with none on file and for recent shows (their ratings move most in
+// the first weeks; a show discovery added on its reviews carries an assumed rating until
+// IMDb settles). Only a rating on MIN_SHOW_VOTES votes replaces what is stored.
+let ratingsUpdated = 0;
+try {
+  const thisYear = parseInt(today.slice(0, 4), 10);
+  const DISCOVERED = new Set(["screen", "monthly-discover", "manual-discover"]); // watch-discover's --source values
+  const fresh = shows.filter((t) => t.imdb_id && (t.imdb_rating == null || (t.year_start || 0) >= thisYear - 1
+    || (t.status === "queued" && DISCOVERED.has(t.source))));
+  const got = fresh.length ? await imdbRatings(fresh.map((t) => t.imdb_id)) : null;
+  for (const t of fresh) {
+    const r = got?.get(t.imdb_id);
+    if (!r || r.votes < MIN_SHOW_VOTES || (t.imdb_rating != null && Math.abs(r.rating - Number(t.imdb_rating)) < 0.05)) continue;
+    await patchTitle(t.id, { imdb_rating: r.rating });
+    ratingsUpdated++;
+  }
+} catch (e) { console.error(`imdb rating refresh: ${e.message}`); }
+
+console.log(`${new Date().toISOString()} checked=${shows.length} changed=${changed} ready=${nowReady.length} errors=${errors} ${seasonRatingsLine} imdb-ratings-updated=${ratingsUpdated}`);
+
+// The phone message that used to name a season that just became ready is gone (2026-12-20): the
+// hum's watchlist lane now brings up the next season of a watched show once it is fully out
+// (readyNextSeasons in lib/watch-intro.mjs), and the weekly shows email lists every new season
+// on the together and solo lists. The run log still names them.
+if (nowReady.length) {
+  const store = readSeasonRatings();
+  console.log(`ready (the hum brings these up): ${nowReady.map(({ t, n }) => {
+    const a = assumedSeasonRating(t, n, store);
+    return `${t.name} S${n}${a.basis === "past_seasons" ? ` (assumed ${a.rating})` : ""}`;
+  }).join(", ")}`);
+}

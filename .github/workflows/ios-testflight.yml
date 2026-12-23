@@ -1,0 +1,217 @@
+name: Jori Companion - iOS TestFlight
+
+on:
+  workflow_dispatch:
+
+# Allow multiple Jori builds to queue (don't cancel the earlier one).
+# Cross-repo parallelism is naturally supported: each repo's runner agent
+# picks jobs independently, and this workflow now uses per-job ephemeral
+# state (keychain in $RUNNER_TEMP, profiles auto-fetched by Xcode via ASC
+# API) so it does not collide with concurrent builds from other repos.
+concurrency:
+  group: jori-companion-ios-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: [self-hosted, macos, ios]
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: apps/companion
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          clean: true
+
+      - name: Verify Xcode
+        run: xcodebuild -version
+
+      - name: Setup ephemeral signing keychain
+        env:
+          IOS_CERTIFICATE_P12: ${{ secrets.IOS_CERTIFICATE_P12 }}
+          IOS_CERTIFICATE_PASSWORD: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/build.keychain-db"
+          KEYCHAIN_PW="$(openssl rand -hex 16)"
+
+          security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN"
+
+          # Prepend this keychain to the user search list, under the HOST-WIDE
+          # mutex shared by every signing repo on the host. This used to use /tmp/jori-ci-keychain.lock — a per-repo lock,
+          # which serialized this repo against itself but NOT against the other
+          # signing repos sharing this runner, all of which mutate the same global
+          # user search list on this host. A lock nobody else contends for is
+          # not a lock. The shared helper is also crash-safe (trap release + stale
+          # breaking); the old bare mkdir leaked the lock forever on SIGKILL.
+          source "$GITHUB_WORKSPACE/.github/scripts/ci-keychain-lock.sh"
+          kc_lock_acquire
+          kc_prepend "$KEYCHAIN"
+          kc_lock_release
+
+          CERT="$RUNNER_TEMP/cert.p12"
+          printf '%s' "$IOS_CERTIFICATE_P12" | base64 --decode > "$CERT"
+
+          # Tolerate per-item import errors; require identity to land.
+          set +e
+          security import "$CERT" -P "$IOS_CERTIFICATE_PASSWORD" -A -k "$KEYCHAIN" \
+            > "$RUNNER_TEMP/import.log" 2>&1
+          set -e
+          cat "$RUNNER_TEMP/import.log"
+          if ! grep -q "identity imported" "$RUNNER_TEMP/import.log"; then
+            echo "ERROR: no identity imported"; exit 1
+          fi
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PW" "$KEYCHAIN" >/dev/null
+          rm "$CERT" "$RUNNER_TEMP/import.log"
+
+          echo "KEYCHAIN=$KEYCHAIN" >> "$GITHUB_ENV"
+          echo "KEYCHAIN_PW=$KEYCHAIN_PW" >> "$GITHUB_ENV"
+
+      - name: Stage ASC API key
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_PRIVATE_KEY: ${{ secrets.ASC_PRIVATE_KEY }}
+        run: |
+          ASC_DIR="$RUNNER_TEMP/asc"
+          mkdir -p "$ASC_DIR"
+          printf '%s' "$ASC_PRIVATE_KEY" > "$ASC_DIR/AuthKey_${ASC_KEY_ID}.p8"
+          echo "ASC_DIR=$ASC_DIR" >> "$GITHUB_ENV"
+
+          # altool ignores --authenticationKeyPath and only searches its
+          # hardcoded list (~/private_keys, ~/.private_keys,
+          # ~/.appstoreconnect/private_keys). Mirror the key there so the
+          # Upload step can find it; cleanup step removes it after.
+          ALTOOL_KEY_DIR="$HOME/.appstoreconnect/private_keys"
+          mkdir -p "$ALTOOL_KEY_DIR"
+          cp "$ASC_DIR/AuthKey_${ASC_KEY_ID}.p8" "$ALTOOL_KEY_DIR/"
+          chmod 600 "$ALTOOL_KEY_DIR/AuthKey_${ASC_KEY_ID}.p8"
+          echo "ALTOOL_KEY_PATH=$ALTOOL_KEY_DIR/AuthKey_${ASC_KEY_ID}.p8" >> "$GITHUB_ENV"
+
+      - name: Update build number
+        run: |
+          BUILD_NUMBER=${{ github.run_number }}
+          sed -i '' -E "s/CURRENT_PROJECT_VERSION = [0-9]+;/CURRENT_PROJECT_VERSION = $BUILD_NUMBER;/g" Jori.xcodeproj/project.pbxproj
+
+      - name: Clean per-job DerivedData
+        run: rm -rf "$RUNNER_TEMP/DerivedData"
+
+      - name: Resolve packages
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project Jori.xcodeproj \
+            -scheme Jori \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData"
+
+      # This build's identity (bundle id, team, backend, …) is
+      # Config/Installation.xcconfig: a fork either commits it (remove it from
+      # apps/companion/.gitignore) or stores it in the JORI_INSTALLATION_XCCONFIG
+      # secret. Without it the public defaults in Config/Jori.xcconfig apply.
+      - name: Installation build configuration
+        env:
+          JORI_INSTALLATION_XCCONFIG: ${{ secrets.JORI_INSTALLATION_XCCONFIG }}
+          JORI_ASSISTANT_NAME: ${{ vars.JORI_ASSISTANT_NAME }}
+        run: |
+          if [ -n "$JORI_INSTALLATION_XCCONFIG" ]; then
+            printf '%s\n' "$JORI_INSTALLATION_XCCONFIG" > Config/Installation.xcconfig
+          fi
+          # The app is called what the assistant is called: the repository
+          # variable JORI_ASSISTANT_NAME (instance.json assistant_name), when set.
+          if [ -n "$JORI_ASSISTANT_NAME" ]; then printf '\nJORI_DISPLAY_NAME = %s\n' "$JORI_ASSISTANT_NAME" >> Config/Installation.xcconfig; fi
+          TEAM=$(sed -n 's/^JORI_TEAM_ID *= *//p' Config/Jori.xcconfig Config/Installation.xcconfig 2>/dev/null | tail -1)
+          echo "JORI_TEAM_ID=$TEAM" >> "$GITHUB_ENV"
+
+      - name: Archive iOS (manual signing, JIT profile fetch)
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          xcodebuild archive \
+            -project Jori.xcodeproj \
+            -scheme Jori \
+            -configuration Release \
+            -archivePath "$RUNNER_TEMP/Jori-iOS.xcarchive" \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_DIR/AuthKey_${ASC_KEY_ID}.p8" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID" \
+            DEVELOPMENT_TEAM="$JORI_TEAM_ID" \
+            JORI_CODE_SIGN_STYLE=Manual \
+            JORI_CODE_SIGN_IDENTITY="Apple Distribution" \
+            JORI_PROFILE_APP="Jori AppStore" \
+            JORI_PROFILE_NOTIFICATION_SERVICE="Jori NotificationService AppStore" \
+            JORI_PROFILE_SHARE="Jori Share AppStore" \
+            JORI_PROFILE_INTENTS="Jori Intents AppStore" \
+            JORI_PROFILE_USAGE_MONITOR="Jori UsageMonitor AppStore" \
+            OTHER_CODE_SIGN_FLAGS="--keychain $KEYCHAIN"
+
+      - name: Export iOS IPA
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          xcodebuild -exportArchive \
+            -archivePath "$RUNNER_TEMP/Jori-iOS.xcarchive" \
+            -exportPath "$RUNNER_TEMP/export-ios" \
+            -exportOptionsPlist ExportOptions.plist \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_DIR/AuthKey_${ASC_KEY_ID}.p8" \
+            -authenticationKeyID "$ASC_KEY_ID" \
+            -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+
+      - name: Upload iOS to TestFlight
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          IPA_PATH=$(find "$RUNNER_TEMP/export-ios" -name "*.ipa" | head -1)
+          set -o pipefail
+          xcrun altool --upload-app \
+            --type ios \
+            --file "$IPA_PATH" \
+            --apiKey "$ASC_KEY_ID" \
+            --apiIssuer "$ASC_ISSUER_ID" \
+            --show-progress 2>&1 | tee "$RUNNER_TEMP/altool.log"
+          if grep -q "UPLOAD FAILED\|Validation failed\|ERROR:" "$RUNNER_TEMP/altool.log"; then
+            echo "::error::altool reported failure despite exit 0"
+            exit 1
+          fi
+
+      - name: Cleanup
+        if: always()
+        run: |
+          # Remove this job's keychain from the user search list (flock-
+          # serialized against concurrent jobs) and delete the keychain.
+          if [ -n "$KEYCHAIN" ] && [ -e "$KEYCHAIN" ]; then
+            # $REMAINING could come back EMPTY (our keychain the only entry), and
+            # `list-keychains -s` with no arguments SETS an empty list rather than
+            # doing nothing — evicting login.keychain-db and taking a Jori agent
+            # on this host auth-down. kc_remove guarantees login survives. It also
+            # matches the path literally (grep -vxF); "^$KEYCHAIN$" treated the dots
+            # in the path as regex wildcards.
+            source "$GITHUB_WORKSPACE/.github/scripts/ci-keychain-lock.sh"
+            kc_lock_acquire
+            kc_remove "$KEYCHAIN"
+            kc_lock_release
+            security delete-keychain "$KEYCHAIN" 2>/dev/null || true
+          fi
+          # ASC key p8 lives in $RUNNER_TEMP/asc and is auto-cleaned by runner.
+          # The mirrored copy in ~/.appstoreconnect/private_keys persists across
+          # jobs on a self-hosted runner — remove it explicitly.
+          if [ -n "$ALTOOL_KEY_PATH" ] && [ -e "$ALTOOL_KEY_PATH" ]; then
+            rm -f "$ALTOOL_KEY_PATH"
+          fi
+          # We do NOT touch ~/Library/MobileDevice/Provisioning Profiles —
+          # Xcode manages its own JIT provisioning cache.
+
+      - name: Upload artifacts
+        if: success()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: jori-companion-ios-ipa
+          path: ${{ runner.temp }}/export-ios/*.ipa
+          retention-days: 3

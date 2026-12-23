@@ -1,0 +1,872 @@
+#!/usr/bin/env node
+// projects — project pages (plugins/projects, jobs/projects.md).
+//
+// Usage:
+//   projects gather [--out <file>] [--deep-all]   Calendar + Google Tasks + wiki + repo activity
+//                                        → one bundle (default data/projects/bundle.json).
+//                                        Prints the counts. Network: run it un-sandboxed.
+//   projects list [--json]               Every project page (entity: project) and the
+//                                        type:project pages that are not one yet.
+//   projects topics                      JSON names of the live projects moving most
+//                                        this week (the hum's week topics)
+//   projects show <id>                   The page's managed block (empty when it has none).
+//   projects write-section --wiki <id> --section @<file> --status <active|upcoming|paused|done>
+//                          [--by <who>]  Replace (or append) the managed block on an
+//                                        existing page and mark it a project page.
+//   projects create --id project_<x> --name "<Name>" --description "<one line>"
+//                   --intro @<file> --section @<file> --status <…> [--scope <area>] [--by <who>]
+//                                        A new project page. Refuses an id that exists.
+//
+//   projects reviewed <id>               Record tonight's deep review of a project (the rotation).
+//
+// Tasks (lib/project-tasks.js; the ledger is data/projects/tasks.json):
+//   projects task list [--project <id>] [--all] [--json]
+//   projects task add --project <id> --title "<task, naming the project>" --owner user|jori|other
+//                     [--due YYYY-MM-DD] [--who "<name>"] --why "<evidence>"
+//                     [--jori no|autonomous|needs_ok] [--size small|medium|large] [--plan "<how>"] [--by <who>]
+//                                        A task for the user needs --due (it goes on their task list).
+//                     [--asked] [--rationale "<why, in detail>"] [--due-why "<why this date>"]
+//                                        A task for the user is PROPOSED unless --asked (the user
+//                                        asked for this task in their own words): it waits off their
+//                                        list until they answer the card (`proposals send`), and
+//                                        --rationale (required then) is what the card tells them.
+//   projects task accept <pt-id> [--due YYYY-MM-DD] [--title "<their wording>"] --note "<their words>" [--by]
+//   projects task decline <pt-id> --note "<their words, or that they tapped Don't add>" [--by]
+//                                        The user's answer to a proposal: on their list, or not.
+//   projects proposals send [--max N]    Code: ask about proposals not yet asked (a card each,
+//                                        through `choice send`). projects-task-sync runs it.
+//   projects proposals list [--all]      Proposals waiting (and, --all, answered) with their state.
+//   projects proposals feedback [--json] What the user's answers say so far, and the lessons.
+//   projects proposals learn --text "<a lasting lesson about what they want on their list>" [--by]
+//   projects task add --type promise|plan-step|waiting --title "<…>" [--project <id>] [--owner user|jori|other]
+//                     [--who "<name>"] (waiting: who owes it; owner defaults to other)
+//                     [--due YYYY-MM-DD] [--parent <pt-id>] [--source-channel chat|email|…]
+//                     [--source-message <id>] [--quote "<the words it came from>"] [--done-check '<json>']
+//                                        A promise Jori made, or one step of a multi-step request:
+//                                        no project needed; owner defaults to jori for a promise;
+//                                        no --due means tomorrow. The nightly projects job, slip
+//                                        follow-ups and project-work leave these alone.
+//   projects edit <id> [--name "<Name>"] [--description "<one line>"] [--status <…>] [--link <wiki id>]… [--by <who>]
+//                                        Rename a project page, change its one line or status, or add
+//                                        links under `## Related`. The block's sections stay write-section's.
+//
+//   projects task update <pt-id> [--title] [--due] [--owner] [--who] [--why] [--jori] [--size] [--plan] [--page-title] [--project <id>] [--by]
+//                                        --project: move the task to another project page (recorded in
+//                                        the task's `moves`; the same item stays on the user's list and
+//                                        its notes are rewritten to name the new project).
+//                                        --owner jori: Jori takes it over and it comes off the user's list at once.
+//                                        Refused for a task they made or asked for, unless --quote "<their
+//                                        words handing it over>".
+//                                        --asked: record that they asked for this task themselves.
+//                                        --page-title: how the task reads on the wiki page when its own title
+//                                        carries an amount or a health detail (the user's list keeps their words).
+//   projects task done <pt-id> --note "<what shows it is done>" [--by]
+//   projects task drop <pt-id> --note "<why>" [--by]
+//   projects task reopen <pt-id> [--due YYYY-MM-DD] [--by]
+//   projects task reason <pt-id> --text "<their words>" [--kind <k>]
+//                                        Keep why they changed a task.
+//   projects task mistaken <pt-id> --note "<what closed it>" [--by]
+//                                        A bug closed it: stays closed, not counted as theirs or done.
+//   projects task log                    Write the closed-task pages (lib/closed-log.js; code, from cron).
+//   projects task adopt --gtask <google task id> --project <id> --why "<evidence>" [--by]
+//                                        Link one of the user's own tasks to a project (no duplicate).
+//   projects task watch <pt-id> --at <ISO time> --do "<what to check, and what to do on each outcome>" --why "<one sentence>"
+//                       [--when "<the moment it stands for>"] [--title "<…>"] [--pages <wiki id,…>] [--told "<chat | the email>"] [--by]
+//   projects task watch <pt-id> --file <spec.json> --why "<…>"     an event or anchor watch (system/watch.md)
+//   projects task watch <pt-id> --link <watch id>                  a watch that already covers it
+//                                        Jori's own watch on this task (system/watch.md § Jori's own watches):
+//                                        it acts when the date or event comes, and the overnight lane leaves
+//                                        the task alone until then. Works on a task of the user's too (a check
+//                                        that helps them); that one stays on their list.
+//   projects task nudged <pt-id>         A follow-up about this slipped task went out.
+//   projects task approve <pt-id> --quote "<the user's words>"   The user said yes to Jori doing it.
+//   projects task work-queue [--json]    What Jori may work on now (jobs/project-work.md).
+//   projects task work-start <pt-id>
+//   projects task work-result <pt-id> --kind code|pr|doc|note|research --summary "<…>" [--link <url>] [--failed]
+//   projects task work-budget [--json]   The project-work lane's share of the week so far.
+//   projects task sync [--dry-run]       Two-way sync with Google Tasks. Network: un-sandboxed only.
+//                                        The user's own ticks, deletions and re-dates are queued for
+//                                        the task-change turn (lib/change-asks.js), never asked at once.
+//
+// The task-change turn (jobs/projects.md § The task-change turn):
+//   projects change-asks claim           Code: claim what is due. Exit 0 some (dispatch the turn), 3 none.
+//   projects change-asks release         Put claimed items back (the dispatch failed).
+//   projects change-asks items           The claimed items (JSON) for the turn to check.
+//   projects change-asks settle <ref> --as done|dropped|reason --note "<what shows it>"
+//                                        The records answer it: recorded on the task, not asked.
+//   projects change-asks skip <ref> --note "<why>"    Not worth asking, nothing to record.
+//   projects change-asks send <ref> --text "<the question>"   Asked in the turn's words, with the
+//                                        code's options, through `choice send` and its gates.
+//   projects change-asks list            The latest items and what became of them.
+//
+// Outside updates (a tracker the project keeps elsewhere, e.g. a quotes board):
+//   projects update add --project <id> --text "<what changed>" [--source "<tracker>"]
+//                       [--subject "<who or what>"] [--ref <key>] [--at <ISO>] [--by <who>]
+//                                        Record it in the ledger, queue the page for the nightly
+//                                        refresh, and show it under `## Just in` now. --ref makes
+//                                        it idempotent (the same change recorded twice is kept once).
+//   projects update list [--project <id>] [--all] [--json]   Pending updates (--all: folded too) and the queue.
+//   projects update fold --project <id> [--through <ISO>] [--by <who>]   The page has caught up: mark its
+//                                        updates folded (with --through, only those recorded by then: the
+//                                        bundle's generated_at), take them off the queue and `## Just in`.
+//
+// The block holds `## Goal` and `## What you might need` (both required) and
+// whatever else the playbook asks for; `## Tasks` and `## Just in` are always
+// written by code from the ledger. Everything outside the block is left as it is.
+
+"use strict";
+
+const fs = require("node:fs");
+const path = require("node:path");
+const LIB = path.join(__dirname, "..", "..", "..", "lib");
+const { installTools } = require(path.join(LIB, "root.cjs"));
+const pr = require(path.join(__dirname, "..", "lib", "projects.js"));
+const pt = require(path.join(__dirname, "..", "lib", "project-tasks.js"));
+
+// A standing-rule check before a job's task goes on the user's list (bin/delegated-ops,
+// a model judgment; fail-open). Returns the refusal line, or null.
+function delegatedRefusal(text) {
+  if (process.env.DELEGATED_OPS_OFF === "1" || !String(text || "").trim()) return null;
+  const { spawnSync } = require("node:child_process");
+  const r = spawnSync(process.execPath, [process.env.DELEGATED_OPS_BIN || path.join(LIB, "..", "bin", "delegated-ops"), "check", "--caller", "projects-task-add", "--text", text],
+    { encoding: "utf8", timeout: 90000 });
+  if (r.status !== 3) return null;
+  try { const j = JSON.parse(r.stdout); return Object.values(j.refusals || {})[0] || null; } catch { return null; }
+}
+
+// gog reads the user's Google login from a keyring that needs this password.
+// The cron jobs source it (script-job-env.sh); an agent's shell may not have
+// it, and a task change now reaches Google right away from wherever it is
+// made. Only this one key is read, never the rest of .env.
+if (!process.env.GOG_KEYRING_PASSWORD) {
+  try {
+    const line = fs.readFileSync(installTools(".env"), "utf8").split("\n").find((l) => l.startsWith("GOG_KEYRING_PASSWORD="));
+    if (line) process.env.GOG_KEYRING_PASSWORD = line.slice("GOG_KEYRING_PASSWORD=".length).trim();
+  } catch { /* no .env: the half-hourly sync still has it */ }
+}
+
+const args = process.argv.slice(2);
+const cmd = args[0];
+
+function flag(name, def = undefined) {
+  const i = args.indexOf(`--${name}`);
+  if (i === -1) return def;
+  const next = args[i + 1];
+  if (next === undefined || next.startsWith("--")) return true;
+  return next;
+}
+
+function readArg(v, what) {
+  if (typeof v !== "string") throw new Error(`${what} is required`);
+  return v.startsWith("@") ? fs.readFileSync(v.slice(1), "utf8") : v;
+}
+
+function die(msg, code = 1) {
+  console.error(`projects: ${msg}`);
+  process.exit(code);
+}
+
+function ws() {
+  return require(path.join(LIB, "wiki-store.js"));
+}
+
+function str(name) {
+  const v = flag(name);
+  return typeof v === "string" ? v : undefined;
+}
+
+// After a task changes, rewrite that project's `## Tasks` section (best effort:
+// the nightly write-section renders it anyway).
+function refresh(projectIds) {
+  if (flag("no-refresh")) return [];
+  const ids = new Set(projectIds.filter(Boolean)); // a promise or plan step may have no project page
+  if (!ids.size) return [];
+  const ledger = pt.load();
+  const done = [];
+  for (const id of ids) {
+    try { if (pr.refreshPageTasks(id, { ws: ws(), ledger, by: str("by") || "projects:tasks" })) done.push(id); }
+    catch (e) { console.error(`projects: could not refresh ${id}: ${e.message}`); }
+  }
+  return done;
+}
+
+function brief(t) {
+  return { id: t.id, type: t.type || "task", project: t.project, title: t.title, owner: t.owner, due: t.due, status: t.status, jori: t.jori.mode, state: t.jori.state, ...((t.watches || []).length ? { watches: t.watches } : {}) };
+}
+
+const WATCH_BIN = process.env.JORI_WATCH_BIN || path.join(LIB, "..", "bin", "watch");
+function runWatch(argv) {
+  return require("node:child_process").spawnSync(process.execPath, [WATCH_BIN, ...argv], {
+    // An event watch carries every item it ever checked: the default 1 MB cut one off.
+    encoding: "utf8", timeout: 60000, maxBuffer: 256 * 1024 * 1024,
+  });
+}
+
+// The watches still armed, or null when they cannot be read (a linked task then waits).
+function armedWatches() {
+  const r = runWatch(["list", "--json"]);
+  if (r.status !== 0) { console.error(`projects: could not read the watches: ${String(r.stderr || r.error || "").trim().slice(0, 200)}`); return null; }
+  try { return new Set(JSON.parse(r.stdout).filter((w) => w.status === "active").map((w) => w.id)); } catch { return null; }
+}
+
+// Make the user's task list and the ledger agree, now.
+function syncNow({ dryRun = false } = {}) {
+  const cfg = pr.settings();
+  const names = {};
+  try { for (const p of pr.listProjects(ws()).projects) names[p.id] = p.name; } catch { /* names are a nicety */ }
+  const report = pt.withLock((l) => pt.syncGoogle(l, pt.gogTasksAdapter(pr.gogJson), {
+    list: cfg.tasks_list || "@default", projectNames: names, dryRun,
+  }));
+  const changed = new Set();
+  const l = pt.load();
+  for (const k of ["closed_by_user", "reopened_by_user", "adopted_edits"]) for (const tid of report[k]) if (l.tasks[tid]) changed.add(l.tasks[tid].project);
+  const refreshed = dryRun ? [] : refresh([...changed]);
+  // The user's own changes on their list are messages to the chief of staff
+  // (the user, 2026-11-10: ticking a task off means "I finished this" or "I
+  // don't need to do this", so ask which; a new date matters, so ask why). One
+  // question card per change, in the coordinator's conversation; the answer
+  // comes back to the chat agent, which acts on it (agent/chat-agent/CLAUDE.md
+  // § Project task changes). Renames and reopens are only recorded.
+  if (!dryRun && report.changes.length) askAboutChanges(report.changes, names);
+  const counts = Object.fromEntries(Object.entries(report).map(([k, v]) => [k, v.length]));
+  return { report, counts, errors: report.errors, refreshed };
+}
+
+const fmtDay = (d) => { try { return new Date(`${d}T12:00:00Z`).toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric", timeZone: "UTC" }); } catch { return d; } };
+
+// The user's own task changes are queued, not asked at once (lib/change-asks.js):
+// the task-change turn checks each against the records, settles what they answer
+// and writes the question for the rest (jobs/projects.md § The task-change turn).
+// projects-task-sync dispatches that turn when something is waiting.
+function askAboutChanges(changes, names) {
+  const ca = require(path.join(__dirname, "..", "lib", "change-asks.js"));
+  const s = ca.load();
+  const r = ca.queue(s, changes, names);
+  ca.save(s);
+  for (const k of r.known) console.error(`projects: not asking again about ${k.ref}: ${k.why}`);
+  return r;
+}
+
+// `projects change-asks …` — the task-change turn's commands.
+function changeAsksCmd(sub) {
+  const ca = require(path.join(__dirname, "..", "lib", "change-asks.js"));
+  const ref = args[2] && !args[2].startsWith("--") ? args[2] : null;
+  if (sub === "claim") {
+    // Code: claim what is due for one turn. Exit 0 = some claimed (dispatch the turn), 3 = none.
+    const s = ca.load(); const items = ca.claim(s); ca.save(s);
+    console.log(JSON.stringify({ claimed: items.length }));
+    return items.length ? 0 : 3;
+  }
+  if (sub === "release") {
+    const s = ca.load(); const n = ca.release(s); ca.save(s);
+    console.log(JSON.stringify({ released: n }));
+    return 0;
+  }
+  if (sub === "items") {
+    const items = Object.values(ca.load().items).filter((it) => it.status === "claimed").map(ca.brief);
+    console.log(JSON.stringify(items, null, 1));
+    return 0;
+  }
+  if (sub === "list") {
+    for (const it of Object.values(ca.load().items).sort((a, b) => String(b.updated_at).localeCompare(String(a.updated_at))).slice(0, 40)) {
+      console.log(`${String(it.updated_at).slice(0, 16)}  ${it.status.padEnd(8)} ${it.ref.padEnd(28)} ${it.title}${it.note ? `  — ${it.note}` : ""}`.slice(0, 200));
+    }
+    return 0;
+  }
+  if (sub === "settle") {
+    // The records answer it: record that on the task (the same writes the chat agent makes
+    // for a tapped answer), and close the item. --as done|dropped|reason
+    const how = str("as"); const note = str("note");
+    if (!ref || !["done", "dropped", "reason"].includes(how) || !note) die("change-asks settle <ref> --as done|dropped|reason --note \"<what shows it, and when>\"");
+    const it = ca.load().items[ref];
+    if (!it || it.status !== "claimed") die(`${ref} is not waiting for this turn`);
+    // A re-date only gets its reason; a tick or deletion is done or dropped. Never close a task the user just moved.
+    if (it.kind === "rescheduled" ? how !== "reason" : how === "reason") die(`a ${it.kind} change is settled with --as ${it.kind === "rescheduled" ? "reason" : "done or dropped"}`);
+    const { spawnSync } = require("node:child_process");
+    const self = path.join(__dirname, "projects");
+    const sub2 = how === "done" ? ["task", "done", it.id, "--note", note] : how === "dropped" ? ["task", "drop", it.id, "--note", note] : ["task", "reason", it.id, "--kind", it.kind, "--text", note];
+    const r = spawnSync(process.execPath, [self, ...sub2, "--by", "change-asks"], { encoding: "utf8", timeout: 120000 });
+    if (r.status !== 0) die(`could not record it on the task: ${String(r.stderr || r.stdout).slice(0, 300)}`);
+    // Re-read after the child: the sync it ran may have queued other changes meanwhile.
+    const fresh = ca.load(); if (fresh.items[ref]) ca.mark(fresh.items[ref], "settled", { settled_as: how, note: note.slice(0, 300) });
+    ca.save(fresh);
+    console.log(JSON.stringify({ settled: ref, as: how }));
+    return 0;
+  }
+  if (sub === "skip") {
+    // Nothing worth asking and nothing to record (a routine one-day move).
+    const note = str("note");
+    if (!ref || !note) die("change-asks skip <ref> --note \"<why it is not worth asking>\"");
+    const s = ca.load(); const it = s.items[ref];
+    if (!it || it.status !== "claimed") die(`${ref} is not waiting for this turn`);
+    ca.mark(it, "skipped", { note: note.slice(0, 300) }); ca.save(s);
+    console.log(JSON.stringify({ skipped: ref }));
+    return 0;
+  }
+  if (sub === "send") {
+    // Ask it: the turn's own words, the code's options, the card's footer. Through `choice send`,
+    // so the question hold and the speak gate still judge it.
+    const text = str("text");
+    if (!ref || !text) die("change-asks send <ref> --text \"<the question, in your words>\"");
+    const it = ca.load().items[ref];
+    if (!it || it.status !== "claimed") die(`${ref} is not waiting for this turn`);
+    const { spawnSync } = require("node:child_process");
+    const choice = installTools("bin", "choice");
+    const argv = [choice, "send", "--kind", "project_task_change", "--ref", ref,
+      "--prompt", text, "--text", `${text}\n${ca.footer(it)}`,
+      "--channel", "questions", "--no-push", "--expires-h", String(30 * 24)];
+    for (const o of ca.optionsFor(it.kind)) argv.push("--option", o);
+    // Under the playbook's 600 s Bash limit, so the outcome is always written.
+    const r = spawnSync("python3", argv, { encoding: "utf8", timeout: 540000 });
+    if (r.status !== 0) die(`not sent: ${String(r.stderr || "").slice(-300)}`);
+    let out = {};
+    try { out = JSON.parse(String(r.stdout || "").trim() || "{}"); } catch { out = {}; }
+    const fresh = ca.load(); const cur = fresh.items[ref] || it; fresh.items[ref] = cur;
+    if (out.held) ca.mark(cur, "held", { held_by: out.by || null, verdict: out.verdict || null, note: String(out.reason || "").slice(0, 300) });
+    else ca.mark(cur, "asked", { message_id: out.message_id || null });
+    ca.save(fresh);
+    console.log(JSON.stringify({ ref, status: cur.status, ...(out.held ? { held_by: out.by, verdict: out.verdict, reason: out.reason } : { message_id: out.message_id || null }) }));
+    return 0;
+  }
+  die("usage: projects change-asks claim|release|items|list|settle <ref> --as done|dropped|reason --note …|skip <ref> --note …|send <ref> --text …");
+  return 1;
+}
+
+// `projects proposals …` — asking the user before a task goes on their list.
+// The card is composed by code from what the proposing turn wrote (title,
+// rationale, date and why that date): one card per task, the options fixed, so
+// a tap is filed by code (lib/choice-reply.mjs, kind project_task_proposal) and
+// a typed answer reaches the chat agent with the footer.
+const PROPOSAL_OPTIONS = ["Add this for me", "Don't add", "Say something=__other__|type it"];
+const proposalFooter = (t) => `(project task · ${t.id} · proposed)`;
+
+function proposalCard(t, projectName) {
+  const p = t.proposal;
+  const lines = [
+    `Should I add this to your to-do list?`,
+    ``,
+    `${t.title}${projectName ? ` (${projectName})` : ""}`,
+    ``,
+    `Why: ${p.rationale}`,
+    ``,
+    `Proposed date: ${fmtDay(t.due)}${p.due_why ? `. ${p.due_why}` : ""}`,
+  ];
+  return lines.join("\n");
+}
+
+function proposalsCmd(sub) {
+  if (sub === "send") {
+    // One sender at a time: a card can wait minutes in the gates.
+    const lock = installTools("data", "projects", "proposals-send.lock");
+    try {
+      fs.mkdirSync(path.dirname(lock), { recursive: true });
+      try { if (Date.now() - fs.statSync(lock).mtimeMs > 3600e3) fs.rmSync(lock, { force: true }); } catch { /* none */ }
+      fs.writeFileSync(lock, String(process.pid), { flag: "wx" });
+    } catch { console.log(JSON.stringify({ sent: 0, busy: true })); return 0; }
+    try {
+      const max = Number(str("max")) > 0 ? Number(str("max")) : 3;
+      const names = {};
+      try { for (const p of pr.listProjects(ws()).projects) names[p.id] = p.name; } catch { /* names are a nicety */ }
+      const todo = pt.proposalsToAsk(pt.load()).slice(0, max);
+      const { spawnSync } = require("node:child_process");
+      const choice = installTools("bin", "choice");
+      const out = [];
+      for (const t of todo) {
+        const text = proposalCard(t, names[t.project]);
+        const argv = [choice, "send", "--kind", "project_task_proposal", "--ref", t.id,
+          "--prompt", text, "--text", `${text}\n${proposalFooter(t)}`,
+          "--channel", "questions", "--no-push", "--expires-h", String(30 * 24)];
+        for (const o of PROPOSAL_OPTIONS) argv.push("--option", o);
+        const r = spawnSync("python3", argv, { encoding: "utf8", timeout: 540000 });
+        if (r.status !== 0) { out.push({ id: t.id, error: String(r.stderr || "").slice(-300) }); continue; }
+        let res = {};
+        try { res = JSON.parse(String(r.stdout || "").trim() || "{}"); } catch { res = {}; }
+        pt.withLock((l) => {
+          const x = l.tasks[t.id]; if (!x || !x.proposal) return;
+          if (res.held) x.proposal.held = { at: new Date().toISOString(), by: res.by || null, verdict: res.verdict || null, reason: String(res.reason || "").slice(0, 300) };
+          else { x.proposal.asked_at = new Date().toISOString(); x.proposal.message_id = res.message_id || null; }
+        });
+        out.push({ id: t.id, ...(res.held ? { held: true, reason: res.reason || null } : { asked: true, message_id: res.message_id || null }) });
+      }
+      console.log(JSON.stringify({ sent: out.filter((x) => x.asked).length, results: out }));
+      return out.some((x) => x.error) ? 1 : 0;
+    } finally { fs.rmSync(lock, { force: true }); }
+  }
+  if (sub === "list") {
+    const rows = Object.values(pt.load().tasks).filter((t) => t.proposal && (flag("all") || t.status === "proposed"))
+      .sort((a, b) => String(b.proposal.proposed_at).localeCompare(String(a.proposal.proposed_at)));
+    if (flag("json")) { console.log(JSON.stringify(rows, null, 1)); return 0; }
+    for (const t of rows) {
+      const p = t.proposal;
+      const state = p.answer || (p.held ? "held" : p.asked_at ? "asked" : "to ask");
+      console.log(`${t.id}  ${state.padEnd(8)} ${t.due}  ${String(t.project || "").padEnd(32)} ${t.title}${p.answer_note ? `  — "${p.answer_note}"` : ""}`.slice(0, 220));
+    }
+    return 0;
+  }
+  if (sub === "feedback") {
+    const f = pt.proposalFeedback(pt.load());
+    if (flag("json")) { console.log(JSON.stringify(f, null, 1)); return 0; }
+    console.log(`last ${f.days} days: ${f.added} added, ${f.declined} declined, ${f.waiting} waiting; date changed on ${f.date_changed}`);
+    for (const x of f.lessons) console.log(`lesson: ${x}`);
+    for (const a of f.answers) console.log(`${a.answer.padEnd(8)} ${a.title}${a.their_words ? `  — "${a.their_words}"` : ""}`);
+    return 0;
+  }
+  if (sub === "learn") {
+    const lessons = pt.withLock((l) => pt.addProposalLesson(l, str("text"), { by: str("by") }));
+    console.log(JSON.stringify({ lessons: lessons.length }));
+    return 0;
+  }
+  die("usage: projects proposals send [--max N]|list [--all] [--json]|feedback [--json]|learn --text \"…\"");
+  return 1;
+}
+
+// A change to one of the user's tasks reaches their task list right away,
+// like an email that is sent, not queued (the user wants task management to
+// work like email, done right away; a task dropped in chat sat on their list
+// until the half-hourly sync). The cron sync stays as
+// the backstop: if this push fails (no network, no keychain), it says so and
+// the next sync catches up. --no-sync skips it for batch callers that sync once
+// at the end.
+function pushNow(t) {
+  // Jori's task is not on their list, unless it was just taken over and is still there.
+  if (flag("no-sync") || !t || (t.owner !== "user" && !(t.gtask && !t.gtask.detached))) return undefined;
+  try {
+    const r = syncNow();
+    if (r.errors.length) return { pending: true, error: String(r.errors[0].error || "").slice(0, 160) };
+    const done = Object.entries(r.counts).filter(([, n]) => n).map(([k, n]) => `${k} ${n}`).join(", ");
+    return { synced: true, ...(done ? { changes: done } : {}) };
+  } catch (e) {
+    return { pending: true, error: `${String(e.message || e).slice(0, 160)} (the half-hourly sync will retry)` };
+  }
+}
+
+function taskCmd(sub) {
+  const id = args[2] && !args[2].startsWith("--") ? args[2] : null;
+  const by = str("by");
+  const cfg = pr.settings();
+
+  if (sub === "list") {
+    const l = pt.load();
+    const rows = Object.values(l.tasks).filter((t) => (flag("all") || t.status === "open") && (!str("project") || t.project === str("project")))
+      .sort((a, b) => String(a.project || "").localeCompare(String(b.project || "")) || String(a.due || "9999").localeCompare(String(b.due || "9999")));
+    if (flag("json")) { console.log(JSON.stringify(rows, null, 1)); return 0; }
+    for (const t of rows) console.log(`${t.id}  ${t.status.padEnd(7)} ${t.owner.padEnd(5)} ${(t.due || "").padEnd(10)}  ${String(t.project || `(${t.type || "task"})`).padEnd(36)} ${t.title}${t.jori.mode !== "no" ? `  [jori: ${t.jori.mode}/${t.jori.state}]` : ""}${(t.watches || []).length ? `  [watch: ${t.watches.join(", ")}]` : ""}`);
+    return 0;
+  }
+
+  if (sub === "add") {
+    const project = str("project");
+    const type = str("type") || "task";
+    // A promise or a plan step needs no project; when one is named it must be real.
+    if (project || type === "task") {
+      const row = project && ws().getPage(project);
+      if (!row) die(`no wiki page ${project}`);
+      if (pr.frontmatterOf(row).entity !== "project") die(`${project} is not a project page`);
+    }
+    const source = (str("source-channel") || str("source-message") || str("quote"))
+      ? { channel: str("source-channel"), message_id: str("source-message"), quote: str("quote") } : null;
+    // The user's standing "someone else's job" rules (lib/delegated-ops.mjs): a task
+    // or a wait they did not ask for is refused when a rule hands it to someone else.
+    // A promise or a plan step comes from their own conversation and is left alone.
+    if ((type === "task" || type === "waiting") && !flag("asked")) {
+      const d = delegatedRefusal([str("title"), str("why"), str("rationale"), str("plan")].filter(Boolean).join("\n"));
+      if (d) die(`not added: ${d} (Pass --asked only if the user asked for this task in their own words.)`);
+    }
+    // The user's rule (2026-12-20): a task a job thought of is asked about, not added.
+    // Only a task the user asked for in their own words (--asked) goes straight on.
+    const t = pt.withLock((l) => pt.addTask(l, {
+      type, project, title: str("title"), owner: str("owner"), due: str("due"), who: str("who"), why: str("why"),
+      jori: str("jori"), size: str("size"), plan: str("plan"), page_title: str("page-title"), by,
+      parent: str("parent"), source, done_check: str("done-check"),
+      propose: !flag("asked"), asked: !!flag("asked"), rationale: str("rationale"), due_why: str("due-why"),
+    }));
+    if (t.status === "proposed") {
+      console.log(JSON.stringify({ ...brief(t), proposed: true, note: "not on the user's list: a card will ask them (projects proposals send); their answer adds it or not" }));
+      return 0;
+    }
+    console.log(JSON.stringify({ ...brief(t), refreshed: refresh([project]), google: pushNow(t) }));
+    return 0;
+  }
+
+  if (sub === "accept") {
+    if (!id) die("task accept needs a task id");
+    const t = pt.withLock((l) => pt.acceptProposal(l, id, { due: str("due"), title: str("title"), note: str("note"), by }));
+    console.log(JSON.stringify({ ...brief(t), refreshed: refresh([t.project]), google: pushNow(t) }));
+    return 0;
+  }
+
+  if (sub === "decline") {
+    if (!id) die("task decline needs a task id");
+    const t = pt.withLock((l) => pt.declineProposal(l, id, { note: str("note"), by }));
+    console.log(JSON.stringify({ ...brief(t), declined: true }));
+    return 0;
+  }
+
+  if (sub === "update") {
+    if (!id) die("task update needs a task id");
+    const f = { title: str("title"), owner: str("owner"), who: str("who"), why: str("why"), jori: str("jori"), size: str("size"), plan: str("plan"), page_title: str("page-title"), project: str("project"), quote: str("quote"), asked: !!flag("asked"), by };
+    if (str("due")) f.due = str("due");
+    for (const k of Object.keys(f)) if (f[k] === undefined) delete f[k];
+    if (f.project) {
+      // Moving a task to another project: the target must be a real project page.
+      const row = ws().getPage(f.project);
+      if (!row) die(`no wiki page ${f.project}`);
+      if (pr.frontmatterOf(row).entity !== "project") die(`${f.project} is not a project page`);
+    }
+    const from = f.project ? (pt.load().tasks[id] || {}).project : null;
+    const t = pt.withLock((l) => pt.updateTask(l, id, f));
+    console.log(JSON.stringify({ ...brief(t), ...(from && from !== t.project ? { moved_from: from } : {}), refreshed: refresh([from, t.project]), google: pushNow(t) }));
+    return 0;
+  }
+
+  if (sub === "done" || sub === "drop") {
+    if (!id) die(`task ${sub} needs a task id`);
+    const t = pt.withLock((l) => pt.closeTask(l, id, { status: sub === "done" ? "done" : "dropped", note: str("note"), by }));
+    console.log(JSON.stringify({ ...brief(t), refreshed: refresh([t.project]), google: pushNow(t) }));
+    return 0;
+  }
+
+  if (sub === "reason") {
+    // Why the user changed a task (the answer to a task-change question), kept on the task.
+    if (!id || !str("text")) die("task reason needs a task id and --text");
+    const t = pt.withLock((l) => pt.addReason(l, id, { text: str("text"), kind: str("kind") }));
+    console.log(JSON.stringify({ ...brief(t), reasons: t.change_reasons.length }));
+    return 0;
+  }
+
+  if (sub === "mistaken") {
+    // A bug closed it: it stays closed, but not as the user's doing or as done.
+    if (!id) die("task mistaken needs a task id");
+    const t = pt.withLock((l) => pt.markMistaken(l, id, { note: str("note"), by }));
+    console.log(JSON.stringify({ ...brief(t), refreshed: refresh([t.project]) }));
+    return 0;
+  }
+
+  if (sub === "log") {
+    // The permanent record of closed tasks and why (lib/closed-log.js).
+    const log = require(path.join(__dirname, "..", "lib", "closed-log.js"));
+    console.log(JSON.stringify({ written: log.writeLog(pt.load(), ws()) }));
+    return 0;
+  }
+
+  if (sub === "reopen") {
+    if (!id) die("task reopen needs a task id");
+    const t = pt.withLock((l) => pt.reopenTask(l, id, { by, due: str("due") }));
+    console.log(JSON.stringify({ ...brief(t), refreshed: refresh([t.project]), google: pushNow(t) }));
+    return 0;
+  }
+
+  if (sub === "adopt") {
+    // One of the user's own tasks belongs to a project: link it, never copy it.
+    // Its title and date come from tonight's bundle (this command makes no network call).
+    const gid = str("gtask");
+    const project = str("project");
+    if (!gid || !project) die("task adopt needs --gtask and --project");
+    const row = ws().getPage(project);
+    if (!row || pr.frontmatterOf(row).entity !== "project") die(`${project} is not a project page`);
+    let bundle;
+    try { bundle = JSON.parse(fs.readFileSync(installTools("data", "projects", "bundle.json"), "utf8")); } catch { die("no bundle: adopt reads the task from data/projects/bundle.json"); }
+    const g = ((bundle.tasks && bundle.tasks.tasks) || []).find((x) => x.id === gid);
+    if (!g) die(`Google task ${gid} is not in tonight's bundle (only open tasks can be adopted)`);
+    const t = pt.withLock((l) => {
+      if (Object.values(l.tasks).some((x) => x.gtask && x.gtask.id === gid)) throw new Error(`Google task ${gid} is already linked`);
+      const due = g.due || pt.today();
+      const nt = pt.addTask(l, { project, title: g.title, owner: "user", due, why: str("why"), page_title: str("page-title"), by: by || "projects" });
+      nt.gtask = { id: gid, list: g.list_id || cfg.tasks_list, synced: { title: g.title, due: g.due || null, status: "needsAction" }, synced_at: new Date().toISOString(), detached: false, adopted: true };
+      // A task with no date gets one on the next sync (every project task has a date).
+      if (!g.due) nt.gtask.synced.due = null;
+      return nt;
+    });
+    console.log(JSON.stringify({ ...brief(t), adopted: gid, refreshed: refresh([project]) }));
+    return 0;
+  }
+
+  if (sub === "watch") {
+    if (!id) die("task watch needs a task id");
+    const t0 = pt.load().tasks[id];
+    if (!t0) die(`no task ${id}`);
+    if (t0.status !== "open") die(`${id} is ${t0.status}: nothing to watch for`);
+    let watchId = str("link");
+    if (watchId) {
+      const r = runWatch(["list", "--all", "--json"]);
+      if (r.status !== 0) die(`could not read the watches: ${String(r.stderr || r.error || "").trim().slice(0, 200)}`);
+      const w = JSON.parse(r.stdout).find((x) => x.id === watchId);
+      if (!w) die(`no watch ${watchId}`);
+      if (w.status !== "active") die(`${watchId} is ${w.status}: it will not fire`);
+    } else {
+      if (!str("why")) die("task watch needs --why: what Jori will do when it fires, and why");
+      let spec;
+      if (str("file")) {
+        try { spec = JSON.parse(fs.readFileSync(str("file"), "utf8")); } catch (e) { die(`--file: ${e.message}`); }
+      } else {
+        if (!str("at") || !str("do")) die("task watch needs --at and --do, or --file, or --link");
+        spec = {
+          title: str("title") || t0.title,
+          trigger: { kind: "at", at: str("at"), ...(str("when") ? { when: str("when") } : {}) },
+          action: { agent: str("do") },
+          context_pages: [...new Set([...(str("pages") || "").split(",").map((x) => x.trim()).filter(Boolean), ...(t0.project ? [t0.project] : [])])],
+        };
+      }
+      // One id per look: a second watch on the same task is its own watch.
+      const n = (t0.watches || []).length;
+      spec.id = spec.id || `own-${id}${n ? `-${n + 1}` : ""}`;
+      const file = path.join(require("node:os").tmpdir(), `own-watch-${process.pid}-${Date.now()}.json`);
+      fs.writeFileSync(file, JSON.stringify(spec));
+      const r = runWatch(["add", "--file", file, "--own", str("why"), "--for-task", id, "--by", by || "projects", ...(str("told") ? ["--told", str("told")] : [])]);
+      fs.rmSync(file, { force: true });
+      if (r.status !== 0) die(String(r.stderr || r.error || "watch add failed").trim().split("\n")[0]);
+      watchId = spec.id;
+    }
+    const t = pt.withLock((l) => pt.linkWatch(l, id, watchId, { by }));
+    console.log(JSON.stringify({ ...brief(t), watch: watchId, ...(str("link") || str("told") ? {} : { told: false, note: "the user has not been told: say so in this reply or email, then `watch told`" }), refreshed: refresh([t.project]) }));
+    return 0;
+  }
+
+  if (sub === "nudged") {
+    if (!id) die("task nudged needs a task id");
+    const t = pt.withLock((l) => pt.markNudged(l, id));
+    console.log(JSON.stringify({ id: t.id, last_nudged_at: t.last_nudged_at }));
+    return 0;
+  }
+
+  if (sub === "approve") {
+    if (!id) die("task approve needs a task id");
+    const t = pt.withLock((l) => pt.approveWork(l, id, { quote: str("quote"), by }));
+    console.log(JSON.stringify({ ...brief(t), approved_at: t.jori.approved_at }));
+    return 0;
+  }
+
+  if (sub === "work-queue") {
+    const l = pt.load();
+    const armed = Object.values(l.tasks).some((t) => t.status === "open" && (t.watches || []).length) ? armedWatches() : new Set();
+    const q = pt.workQueue(l, { armed });
+    const budget = pt.workBudget({ cap: cfg.work_weekly_share });
+    const out = { budget, per_night: cfg.work_tasks_per_night, queue: q.map((t) => ({ ...brief(t), why: t.why, size: t.jori.size, plan: t.jori.plan, approved_quote: t.jori.approved_quote, attempts: t.jori.attempts })) };
+    if (flag("json")) { console.log(JSON.stringify(out, null, 1)); return 0; }
+    console.log(`budget: ${(budget.share * 100).toFixed(1)}% of the week used of ${(budget.cap * 100).toFixed(0)}% (${budget.runs} runs)`);
+    for (const t of out.queue) console.log(`${t.id}  ${(t.size || "?").padEnd(6)} ${t.project.padEnd(36)} ${t.title}`);
+    return 0;
+  }
+
+  if (sub === "work-start") {
+    if (!id) die("task work-start needs a task id");
+    const t = pt.withLock((l) => pt.startWork(l, id));
+    console.log(JSON.stringify({ ...brief(t), attempts: t.jori.attempts }));
+    return 0;
+  }
+
+  if (sub === "work-result") {
+    if (!id) die("task work-result needs a task id");
+    const t = pt.withLock((l) => pt.recordWork(l, id, { kind: str("kind"), link: str("link"), summary: str("summary"), failed: !!flag("failed"), by }));
+    console.log(JSON.stringify({ ...brief(t), result: t.jori.result, refreshed: refresh([t.project]) }));
+    return 0;
+  }
+
+  if (sub === "work-budget") {
+    const b = pt.workBudget({ cap: cfg.work_weekly_share });
+    console.log(JSON.stringify(b));
+    return 0;
+  }
+
+  if (sub === "sync") {
+    const r = syncNow({ dryRun: !!flag("dry-run") });
+    console.log(JSON.stringify({ ...r.counts, errors: r.errors, refreshed: r.refreshed, ...(flag("verbose") ? { report: r.report } : {}) }));
+    return r.errors.length ? 1 : 0;
+  }
+
+  console.error("usage: projects task list|add|accept|decline|update|done|drop|reopen|reason|adopt|watch|nudged|approve|work-queue|work-start|work-result|work-budget|sync");
+  return 1;
+}
+
+// Outside updates (lib/project-tasks.js § outside updates): a tracker the
+// project keeps elsewhere records its changes here, the page shows them under
+// `## Just in` at once, and the nightly turn folds them in.
+function updateCmd(sub) {
+  const project = str("project");
+  if (sub === "add") {
+    if (!project) die("update add needs --project <page id>");
+    const row = ws().getPage(project);
+    if (!row) die(`no wiki page ${project}`, 3);
+    if (pr.frontmatterOf(row).entity !== "project") die(`${project} is not a project page`, 3);
+    const r = pt.withLock((l) => pt.addUpdate(l, {
+      project, text: str("text"), source: str("source"), subject: str("subject"), ref: str("ref"), at: str("at"), by: str("by"),
+    }));
+    const refreshed = r.duplicate ? [] : refresh([project]);
+    console.log(JSON.stringify({ id: r.update.id, project, duplicate: r.duplicate, queued: !r.duplicate, refreshed }));
+    return 0;
+  }
+  if (sub === "list") {
+    const l = pt.load();
+    const rows = (l.updates || []).filter((u) => (flag("all") || !u.folded_at) && (!project || u.project === project))
+      .sort((a, b) => b.at.localeCompare(a.at));
+    if (flag("json")) { console.log(JSON.stringify({ updates: rows, queue: pt.refreshQueue(l) }, null, 1)); return 0; }
+    for (const u of rows) console.log(`${u.id}  ${u.at.slice(0, 16)}  ${u.folded_at ? "folded " : "pending"}  ${u.project.padEnd(36)} ${u.source}${u.subject ? ` · ${u.subject}` : ""}: ${u.text}`);
+    return 0;
+  }
+  if (sub === "fold") {
+    if (!project) die("update fold needs --project <page id>");
+    const n = pt.withLock((l) => pt.foldUpdates(l, project, { by: str("by"), through: str("through") }));
+    console.log(JSON.stringify({ project, folded: n, refreshed: n ? refresh([project]) : [] }));
+    return 0;
+  }
+  console.error("usage: projects update add|list|fold (see the header of this file)");
+  return 1;
+}
+
+function main() {
+  if (cmd === "update") return updateCmd(args[1]);
+
+  if (cmd === "gather") {
+    const out = flag("out") || path.join(installTools(), "data", "projects", "bundle.json");
+    const b = pr.gather({ deepAll: !!flag("deep-all") });
+    fs.mkdirSync(path.dirname(out), { recursive: true });
+    const tmp = `${out}.tmp.${process.pid}`;
+    fs.writeFileSync(tmp, JSON.stringify(b) + "\n"); // compact: one turn reads it whole
+    fs.renameSync(tmp, out);
+    console.log(JSON.stringify({
+      out,
+      events: b.calendar ? b.calendar.events.length : null,
+      tasks: b.tasks ? b.tasks.tasks.length : null,
+      project_pages: b.wiki ? b.wiki.projects.length : null,
+      repos: b.repos ? b.repos.repos.length : null,
+      errors: Object.keys(b.errors),
+    }));
+    // Exit 2 when every source failed: nothing to work from tonight.
+    const sources = ["calendar", "tasks", "wiki", "repos"];
+    return sources.every((s) => b[s] == null) ? 2 : 0;
+  }
+
+  if (cmd === "list") {
+    const r = pr.listProjects();
+    if (flag("json")) { console.log(JSON.stringify(r, null, 1)); return 0; }
+    for (const p of r.projects) console.log(`${(p.project_status || "?").padEnd(9)} ${p.has_block ? "■" : "□"} ${p.id.padEnd(44)} ${p.name}`);
+    if (r.candidates.length) {
+      console.log(`\nNot yet project pages (type: project): ${r.candidates.length}`);
+      for (const p of r.candidates) console.log(`          ${p.id.padEnd(44)} ${p.name}`);
+    }
+    return 0;
+  }
+
+  if (cmd === "show") {
+    const id = args[1];
+    if (!id) die("show needs a page id");
+    const row = ws().getPage(id);
+    if (!row) die(`no wiki page ${id}`);
+    const block = pr.currentBlock(row.raw_md);
+    if (block) console.log(block);
+    return 0;
+  }
+
+  if (cmd === "write-section") {
+    const id = flag("wiki");
+    const status = flag("status");
+    const section = readArg(flag("section"), "--section");
+    if (typeof id !== "string") die("write-section needs --wiki <id>");
+    const store = ws();
+    const row = store.getPage(id);
+    if (!row) die(`no wiki page ${id}`);
+    if (row.pin_locked) die(`${id} is pin_locked; ask through the hum instead`, 3);
+    if (["day", "week", "month"].includes(row.type)) die(`${id} is an episodic page`, 3);
+    const withTasks = pt.injectCode(section, pt.load(), id);
+    const withBlock = pr.renderBlock(row.raw_md, { section: withTasks, status });
+    const { frontmatterText, body } = store.splitFrontmatter(withBlock);
+    const fm = { ...store.parseFrontmatterText(frontmatterText), entity: "project", project_status: status };
+    const next = store.renderFrontmatter(fm) + body;
+    const out = store.savePage(row.basename, next, { editedBy: flag("by") || "projects" });
+    console.log(JSON.stringify({ wiki_id: id, rev: out.rev, changed: out.changed, status }));
+    return 0;
+  }
+
+  if (cmd === "create") {
+    const id = flag("id");
+    const store = ws();
+    if (typeof id !== "string") die("create needs --id project_<x>");
+    if (store.getPage(id)) die(`${id} already exists; use write-section`, 3);
+    const raw = pr.newPage({
+      id,
+      name: flag("name"),
+      description: flag("description"),
+      scope: typeof flag("scope") === "string" ? flag("scope") : null,
+      intro: readArg(flag("intro"), "--intro"),
+      section: pt.injectCode(readArg(flag("section"), "--section"), pt.load(), id),
+      status: flag("status"),
+    });
+    const out = store.savePage(id, raw, { editedBy: flag("by") || "projects" });
+    console.log(JSON.stringify({ wiki_id: id, rev: out.rev, created: out.isNew }));
+    return 0;
+  }
+
+  if (cmd === "edit") {
+    // Change a project page's name, one-line description, status or links. The
+    // managed block's sections are write-section's; everything else is kept.
+    const id = args[1] && !args[1].startsWith("--") ? args[1] : null;
+    if (!id) die("edit needs a project id");
+    const store = ws();
+    const row = store.getPage(id);
+    if (!row) die(`no wiki page ${id}`);
+    if (pr.frontmatterOf(row).entity !== "project") die(`${id} is not a project page`, 3);
+    if (row.pin_locked) die(`${id} is pin_locked; ask through the hum instead`, 3);
+    const name = str("name"), description = str("description"), status = str("status");
+    const links = [].concat(...args.map((a, i) => (a === "--link" && args[i + 1] ? [args[i + 1]] : [])));
+    if (!name && !description && !status && !links.length) die("edit needs --name, --description, --status or --link <wiki id>");
+    let raw = row.raw_md;
+    if (status) {
+      const block = pr.currentBlock(raw);
+      if (!block) die(`${id} has no managed block; use write-section`, 3);
+      raw = pr.renderBlock(raw, { section: block, status });
+    }
+    if (name) {
+      // The page's own heading follows the name (the first `# ` line after the frontmatter).
+      const { frontmatterText, body } = store.splitFrontmatter(raw);
+      const lines = body.split("\n");
+      const h = lines.findIndex((l) => l.startsWith("# "));
+      if (h !== -1) lines[h] = `# ${name}`;
+      raw = (frontmatterText ? store.renderFrontmatter(store.parseFrontmatterText(frontmatterText)) : "") + lines.join("\n");
+    }
+    for (const link of links) {
+      if (!store.getPage(link)) die(`no wiki page ${link}`);
+      if (raw.includes(`[[${link}]]`)) continue;
+      const end = raw.indexOf(pr.SECTION_END);
+      const after = end === -1 ? raw : raw.slice(end);
+      const at = after.indexOf("\n## Related\n");
+      if (at !== -1) {
+        const pos = (end === -1 ? 0 : end) + at + "\n## Related\n".length;
+        raw = raw.slice(0, pos) + `- [[${link}]]\n` + raw.slice(pos);
+      } else {
+        raw = `${raw.trimEnd()}\n\n## Related\n- [[${link}]]\n`;
+      }
+    }
+    const { frontmatterText, body } = store.splitFrontmatter(raw);
+    const fm = { ...store.parseFrontmatterText(frontmatterText) };
+    if (name) fm.name = name;
+    if (description) fm.description = description;
+    if (status) fm.project_status = status;
+    const out = store.savePage(row.basename || id, store.renderFrontmatter(fm) + body, { editedBy: str("by") || "projects" });
+    console.log(JSON.stringify({ wiki_id: id, rev: out.rev, changed: out.changed, ...(name ? { name } : {}), ...(description ? { description } : {}), ...(status ? { status } : {}), ...(links.length ? { links } : {}) }));
+    return 0;
+  }
+
+  if (cmd === "topics") {
+    console.log(JSON.stringify(pr.weekTopics(pr.listProjects().projects, pt.load().tasks)));
+    return 0;
+  }
+
+  if (cmd === "reviewed") {
+    const id = args[1];
+    if (!id) die("reviewed needs a project page id");
+    pt.withLock((l) => { l.meta.reviewed[id] = pt.today(); });
+    console.log(JSON.stringify({ reviewed: id, on: pt.today() }));
+    return 0;
+  }
+
+  if (cmd === "task") return taskCmd(args[1]);
+  if (cmd === "change-asks") return changeAsksCmd(args[1]);
+  if (cmd === "proposals") return proposalsCmd(args[1]);
+
+  console.error("usage: projects gather|list|show|write-section|create|edit (see the header of this file)");
+  return 1;
+}
+
+if (require.main === module) {
+  try { process.exit(main()); } catch (e) { die(e.message); }
+}

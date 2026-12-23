@@ -1,0 +1,107 @@
+#!/usr/bin/env node
+// trip-guide-link — link each trip's planned stops to its guide entries
+// (tc_guide_links), so readers can say "this stop is the guide's X" or "that guide
+// pick is already planned Thursday". Code picks candidates by distance; one model
+// call per day decides what they mean (lib/guide-link.mjs). A day is linked again
+// only when its stops or its candidate entries changed (tc_guide_link_state).
+//
+//   trip-guide-link [--trip <id>] [--day YYYY-MM-DD] [--force] [--dry-run] [--json]
+//
+// Default: every trip whose last day is today or later, every day of it.
+// Rows a person confirmed or rejected (status != auto) are never replaced, and a
+// rejected pair is never proposed again. Runs nightly after the guide done-marking
+// pass, and on demand after a plan or guide change.
+// Exit 0 done (even with nothing to do); 1 some day failed (others still written); 2 setup error.
+
+import { createRequire } from "node:module";
+import * as db from "../lib/trip-db.mjs";
+import { guideEntries, candidatesForDay, dayHash, linkPrompt, parseLinks } from "../lib/guide-link.mjs";
+import { runToollessDetailed, parseModelJson } from "../lib/jev-claude.mjs";
+
+const require = createRequire(import.meta.url);
+try { require("../lib/load-env.js").loadEnv(); } catch {}
+const { request, requestAll } = require("../lib/supabase-rest.js");
+const { pullReservoir } = require("../lib/reservoir-store.js");
+const { MODELS } = require("../lib/models.cjs");
+
+const args = process.argv.slice(2);
+const flag = (f) => args.includes(f);
+const opt = (f) => { const i = args.indexOf(f); return i >= 0 ? args[i + 1] : undefined; };
+const DRY = flag("--dry-run");
+const enc = encodeURIComponent;
+
+async function main() {
+  const data = await db.load({ audience: "owner", fresh: true });
+  const today = new Date().toISOString().slice(0, 10);
+  const trips = data.trips.filter((t) => (opt("--trip") ? t.id === opt("--trip") : (t.ends || "") >= today));
+  const report = [];
+  let failed = 0;
+  for (const trip of trips) {
+    const areas = await requestAll(`/rest/v1/tc_trip_guides?trip_id=eq.${enc(trip.id)}&select=area,sort&order=sort`);
+    if (!areas.length) { report.push({ trip: trip.id, skipped: "no guides linked to this trip (tc_trip_guides)" }); continue; }
+    const entries = [];
+    for (const a of areas) {
+      const s = await pullReservoir(a.area);
+      if (s) entries.push(...guideEntries(a.area, s));
+    }
+    const state = new Map((await requestAll(`/rest/v1/tc_guide_link_state?trip_id=eq.${enc(trip.id)}&select=day_id,input_hash`)).map((r) => [r.day_id, r.input_hash]));
+    const kept = await requestAll(`/rest/v1/tc_guide_links?trip_id=eq.${enc(trip.id)}&status=neq.auto&select=item_id,area,entry_id,status`);
+    const keptKey = new Set(kept.map((k) => `${k.item_id}|${k.area}/${k.entry_id}`));
+    const itemIds = new Set();
+    for (const day of data.days.filter((d) => d.trip === trip.id && (!opt("--day") || d.date === opt("--day")))) {
+      for (const s of day.stops) if (!s.leg) itemIds.add(s.id);
+      const cands = candidatesForDay(day, entries);
+      const hash = dayHash(day, cands);
+      if (!flag("--force") && state.get(day.date) === hash) { report.push({ trip: trip.id, day: day.date, unchanged: true }); continue; }
+      let rows = [];
+      let model = null;
+      if (cands.length) {
+        model = MODELS.sonnet;
+        const { out, error } = await runToollessDetailed({ model, prompt: linkPrompt(day, cands), effort: "low", timeoutMs: 120000 });
+        const parsed = error ? null : parseModelJson(out);
+        if (!parsed) { failed++; report.push({ trip: trip.id, day: day.date, error: error ? `${error.kind}: ${error.message}` : "no JSON in the model's answer" }); continue; }
+        rows = parseLinks(parsed, cands).filter((r) => !keptKey.has(`${r.item_id}|${r.area}/${r.entry_id}`));
+      }
+      report.push({ trip: trip.id, day: day.date, candidates: cands.reduce((n, c) => n + c.near.length, 0), links: rows });
+      if (DRY) continue;
+      await request(`/rest/v1/tc_guide_links?trip_id=eq.${enc(trip.id)}&day_id=eq.${enc(day.date)}&status=eq.auto`, { method: "DELETE", prefer: "return=minimal" });
+      if (rows.length) {
+        await request(`/rest/v1/tc_guide_links?on_conflict=trip_id,item_id,area,entry_id`, {
+          method: "POST",
+          body: rows.map((r) => ({ trip_id: trip.id, day_id: day.date, method: "model", status: "auto", updated_at: new Date().toISOString(), ...r })),
+          prefer: "resolution=merge-duplicates,return=minimal",
+        });
+      }
+      await request(`/rest/v1/tc_guide_link_state?on_conflict=trip_id,day_id`, {
+        method: "POST",
+        body: [{ trip_id: trip.id, day_id: day.date, input_hash: hash, links: rows.length, model, linked_at: new Date().toISOString() }],
+        prefer: "resolution=merge-duplicates,return=minimal",
+      });
+    }
+    // Stops deleted from the plan: their automatic links go too (whole-trip runs only).
+    if (!DRY && !opt("--day")) {
+      const all = await requestAll(`/rest/v1/tc_guide_links?trip_id=eq.${enc(trip.id)}&status=eq.auto&select=item_id`);
+      const gone = [...new Set(all.map((r) => r.item_id).filter((id) => !itemIds.has(id)))];
+      for (const id of gone) await request(`/rest/v1/tc_guide_links?trip_id=eq.${enc(trip.id)}&item_id=eq.${enc(id)}&status=eq.auto`, { method: "DELETE", prefer: "return=minimal" });
+      if (gone.length) report.push({ trip: trip.id, removed_links_of_deleted_stops: gone });
+    }
+  }
+  if (flag("--json")) console.log(JSON.stringify({ dry_run: DRY, report }, null, 2));
+  else {
+    for (const r of report) {
+      if (r.skipped) console.log(`${r.trip}: ${r.skipped}`);
+      else if (r.unchanged) continue;
+      else if (r.error) console.log(`${r.trip} ${r.day}: FAILED ${r.error}`);
+      else if (r.removed_links_of_deleted_stops) console.log(`${r.trip}: removed links of deleted stops ${r.removed_links_of_deleted_stops.join(", ")}`);
+      else {
+        console.log(`${r.trip} ${r.day}: ${r.links.length} link(s) from ${r.candidates} candidate(s)${DRY ? " (dry run)" : ""}`);
+        for (const l of r.links) console.log(`    ${l.item_id} ${l.relation} ${l.area}/${l.entry_id} "${l.entry_name}" (${l.distance_m} m, ${l.confidence})`);
+      }
+    }
+    const changed = report.filter((r) => r.links).length;
+    console.log(`${changed} day(s) linked, ${report.filter((r) => r.unchanged).length} unchanged${failed ? `, ${failed} failed` : ""}.`);
+  }
+  process.exit(failed ? 1 : 0);
+}
+
+main().catch((e) => { console.error(`trip-guide-link: ${e.message}`); process.exit(2); });

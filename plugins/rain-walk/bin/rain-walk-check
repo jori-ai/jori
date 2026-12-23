@@ -1,0 +1,223 @@
+#!/usr/bin/env node
+// rain-walk-check — check if rain is expected during one of the user's regular
+// outdoor walk windows (a dog walk, a commute on foot). Pings only if rain
+// (>= the threshold chance) overlaps the window.
+//
+// Windows are per installation: agent/local/config/rain-walk.json
+//   windows_file  private JSON under agent/local/ (so the labels' words are not
+//                 kernel-guard tokens): { "heading": "Rain vs walks today:",
+//                 "order": ["morning", ...],
+//                 "windows": { "morning": { "label": "morning walk", "start_h": 8, "end_h": 9 }, ... } }
+//   threshold     precipitation chance that counts as wet (default 0.3)
+// Off (exits 0, says so) when no window is configured.
+//
+// Usage:
+//   rain-walk-check --window <key> [--prewalk]   # one configured window
+//   rain-walk-check --summary                    # one ping covering every window
+//
+// Intended for cron, one label per line so cron-tz-sync can retarget each
+// independently (data/clock-jobs.json); cron-tz-sync rewrites the crontab
+// MM/HH nightly to match the user's current local time, so each line fires
+// ~30 min before the real local walk, not at a fixed home-zone clock time:
+//   30 6  * * *  --label rain-walk-summary  .../rain-walk-check --summary
+//   30 7  * * *  --label rain-walk-morning  .../rain-walk-check --window morning --prewalk
+//
+// Locating the phone can fail for a moment (Find My sign-in refused, the app's
+// newest message carrying no position): the forecast lookup is tried twice,
+// RAIN_WALK_RETRY_MS apart (default 20 s), then for the app's last GPS fix
+// from whereami (at most RAIN_WALK_FIX_MAX_AGE_MIN old, default 360). No
+// position at all: one log line, exit 0 (nothing to check). A position but no
+// forecast: one log line, exit 1, so a weather-service failure stays visible.
+
+const { execFileSync } = require('child_process');
+const fs = require('fs');
+const path = require('path');
+const { installTools } = require('../../../lib/root.cjs');
+const { localConfig, localDir, instance } = require('../../../lib/instance.cjs');
+
+// cron's PATH may lack node's directory, so execFileSync children that use a
+// `#!/usr/bin/env node` shebang (jori-send-curl, etc.) would die with 127.
+process.env.PATH = `${path.dirname(process.execPath)}:${process.env.PATH || '/usr/bin:/bin'}`;
+
+const CFG = localConfig('rain-walk', { windows_file: '', threshold: 0.3 });
+function loadWindows() {
+  if (!CFG.windows_file) return { heading: '', windows: {}, order: [] };
+  try {
+    const d = JSON.parse(fs.readFileSync(path.join(localDir(), CFG.windows_file), 'utf8'));
+    const windows = {};
+    for (const [k, w] of Object.entries(d.windows || {})) {
+      if (w && Number.isFinite(w.start_h) && Number.isFinite(w.end_h)) {
+        windows[k] = { label: w.label || `${k} walk`, startH: w.start_h, endH: w.end_h };
+      }
+    }
+    const order = (Array.isArray(d.order) ? d.order : Object.keys(windows)).filter((k) => windows[k]);
+    return { heading: d.heading || 'Rain vs walks today:', windows, order };
+  } catch {
+    return { heading: '', windows: {}, order: [] };
+  }
+}
+const { heading: HEADING, windows: WINDOWS, order: ORDER } = loadWindows();
+const THRESHOLD = Number(CFG.threshold) || 0.3;
+
+const RETRY_MS = Number(process.env.RAIN_WALK_RETRY_MS ?? 20000);
+const FIX_MAX_AGE_MIN = Number(process.env.RAIN_WALK_FIX_MAX_AGE_MIN ?? 360);
+
+// The first line a failed child printed, for a one-line log entry.
+function firstLine(err) {
+  const text = String((err && (err.stderr || err.message)) || err || '').trim();
+  return text.split('\n').find((l) => l.trim()) || 'unknown error';
+}
+
+function weather(args) {
+  const out = execFileSync(installTools('bin/apple-weather'), [...args, '--json'], {
+    encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  return JSON.parse(out);
+}
+
+// The app's last GPS fix ({lat, lon}), or null when none is recent enough.
+function lastAppFix() {
+  try {
+    const out = execFileSync(installTools('bin/whereami'), ['--no-calendar', '--no-reverse'], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const loc = JSON.parse(out).location;
+    if (!loc || !Number.isFinite(Number(loc.lat)) || !Number.isFinite(Number(loc.lon))) return null;
+    if (Number.isFinite(Number(loc.age_minutes)) && Number(loc.age_minutes) > FIX_MAX_AGE_MIN) return null;
+    return { lat: Number(loc.lat), lon: Number(loc.lon) };
+  } catch {
+    return null;
+  }
+}
+
+// The zone the phone last reported (fresh within 36 h), the same signal
+// apple-weather trusts for --findme; a forecast fetched by coordinates has none.
+function phoneTz() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(installTools('data/user-timezone.json'), 'utf8'));
+    if (raw && raw.timezone && Date.now() - Date.parse(raw.updated_at) <= 36 * 3600 * 1000) return raw.timezone;
+  } catch {}
+  return null;
+}
+
+function getWeatherJSON() {
+  let lastErr;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RETRY_MS);
+    try {
+      return weather(['--findme']);
+    } catch (err) {
+      lastErr = err;
+      console.error(`rain-walk-check: forecast for the phone's location failed (try ${attempt + 1} of 2): ${firstLine(err)}`);
+    }
+  }
+  const fix = lastAppFix();
+  if (!fix) {
+    console.error(`rain-walk-check: no location to check (the app has no fix from the last ${FIX_MAX_AGE_MIN} min); skipping this run`);
+    process.exit(0);
+  }
+  try {
+    const data = weather([String(fix.lat), String(fix.lon)]);
+    const tz = phoneTz();
+    const hourly = data && data.forecastHourly;
+    if (tz && hourly && hourly.metadata && !hourly.metadata.timezone) hourly.metadata.timezone = tz;
+    console.error(`rain-walk-check: used the app's last location instead (${fix.lat.toFixed(3)}, ${fix.lon.toFixed(3)})`);
+    return data;
+  } catch (err) {
+    console.error(`rain-walk-check: forecast failed for the app's last location too: ${firstLine(err)} (first error: ${firstLine(lastErr)})`);
+    process.exit(1);
+  }
+}
+
+function hourInLocalTZ(iso, tz) {
+  return parseInt(new Intl.DateTimeFormat('en-US', { hour: 'numeric', hour12: false, timeZone: tz }).format(new Date(iso)), 10);
+}
+
+function localDateStr(date, tz) {
+  return new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit' }).format(date);
+}
+
+function formatHour(h) {
+  if (h === 0 || h === 24) return '12am';
+  if (h < 12) return `${h}am`;
+  if (h === 12) return 'noon';
+  return `${h - 12}pm`;
+}
+
+function rainInWindow(hours, tz, todayStr, startH, endH, threshold = THRESHOLD) {
+  // Find the peak precip chance and earliest wet hour inside [startH, endH).
+  let peak = 0;
+  let peakType = null;
+  let firstWetH = null;
+  for (const h of hours) {
+    const localDate = localDateStr(new Date(h.forecastStart), tz);
+    if (localDate !== todayStr) continue;
+    const hr = hourInLocalTZ(h.forecastStart, tz);
+    if (hr < startH || hr >= endH) continue;
+    const p = h.precipitationChance || 0;
+    if (p > peak) { peak = p; peakType = h.precipitationType; }
+    if (p >= threshold && firstWetH === null) firstWetH = hr;
+  }
+  return { peak, peakType, firstWetH, wet: peak >= threshold };
+}
+
+function pingJori(msg) {
+  const bin = installTools('bin/jori-send-curl');
+  execFileSync(bin, [msg], { stdio: 'inherit' });
+}
+
+function main() {
+  const args = process.argv.slice(2);
+  const summary = args.includes('--summary');
+  const prewalk = args.includes('--prewalk');
+  const windowKey = (() => {
+    const i = args.indexOf('--window');
+    return i >= 0 ? args[i + 1] : null;
+  })();
+
+  if (!ORDER.length) {
+    console.error('rain-walk-check: no walk windows configured (agent/local/config/rain-walk.json windows_file) — nothing to check');
+    process.exit(0);
+  }
+
+  const data = getWeatherJSON();
+  const hourly = (data.forecastHourly && data.forecastHourly.hours) || [];
+  const tz = (data.forecastHourly && data.forecastHourly.metadata && data.forecastHourly.metadata.timezone)
+    || instance().tz;
+  const todayStr = localDateStr(new Date(), tz);
+
+  if (summary) {
+    const lines = [];
+    for (const key of ORDER) {
+      const w = WINDOWS[key];
+      const r = rainInWindow(hourly, tz, todayStr, w.startH, w.endH);
+      if (r.wet) {
+        const type = (r.peakType && r.peakType !== 'clear') ? r.peakType.toLowerCase() : 'rain';
+        lines.push(`• ${w.label} (${formatHour(w.startH)}–${formatHour(w.endH)}): ${type} likely, starts ~${formatHour(r.firstWetH)} (peak ${Math.round(r.peak * 100)}%)`);
+      }
+    }
+    if (lines.length === 0) {
+      // Silent when no rain in any window — don't spam.
+      process.exit(0);
+    }
+    pingJori(`${HEADING}\n${lines.join('\n')}`);
+    return;
+  }
+
+  if (!windowKey || !WINDOWS[windowKey]) {
+    console.error(`Usage: rain-walk-check --window <${ORDER.join('|')}> [--prewalk]   OR   rain-walk-check --summary`);
+    process.exit(1);
+  }
+  const w = WINDOWS[windowKey];
+  const r = rainInWindow(hourly, tz, todayStr, w.startH, w.endH);
+  if (!r.wet) {
+    process.exit(0);  // silent
+  }
+  const type = (r.peakType && r.peakType !== 'clear') ? r.peakType.toLowerCase() : 'rain';
+  const msg = prewalk
+    ? `Heads up — ${type} expected during ${w.label} (starts ~${formatHour(r.firstWetH)}, peak ${Math.round(r.peak * 100)}%)`
+    : `${w.label}: ${type} likely, starts ~${formatHour(r.firstWetH)} (peak ${Math.round(r.peak * 100)}%)`;
+  pingJori(msg);
+}
+
+main();

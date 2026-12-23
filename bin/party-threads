@@ -1,0 +1,23 @@
+#!/usr/bin/env node
+// party-threads — what was said with or about a person, company or case:
+// iMessage, WhatsApp and Slack (both directions) and sent mail, last N days.
+// Read-only; the reader is lib/party-threads.mjs (harness W10).
+//
+// Usage: party-threads "<name>" ["<name>" ...] [--days 60]
+//   Up to 3 names. Prints the newest matching rows per name, or why nothing.
+
+import { partyThreads, PARTY } from "../lib/party-threads.mjs";
+
+const args = process.argv.slice(2);
+const i = args.indexOf("--days");
+const days = i >= 0 ? Math.max(1, Math.min(365, Number(args[i + 1]) || PARTY.days)) : PARTY.days;
+const people = args.filter((a, k) => !a.startsWith("--") && !(i >= 0 && k === i + 1));
+if (!people.length) { process.stderr.write('usage: party-threads "<name>" [...] [--days 60]\n'); process.exit(2); }
+let owner = "the owner";
+try {
+  const { createRequire } = await import("node:module");
+  const o = createRequire(import.meta.url)("../lib/instance.cjs").instance().owner_name;
+  if (o) owner = o.charAt(0).toUpperCase() + o.slice(1);
+} catch { /* default label */ }
+const r = partyThreads({ people, days, ownerLabel: owner });
+process.stdout.write(`${r.text || r.error}\n`);

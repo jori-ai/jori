@@ -1,0 +1,126 @@
+#!/usr/bin/env node
+// rule-inventory — the rule-file register (harness W8a). Design: lib/rule-inventory.mjs.
+//
+// Usage:
+//   rule-inventory split [--local] [--json]       split the rule files into units (code only)
+//   rule-inventory classify --pass a|b [--model opus|sonnet|fable|<id>] [--limit N] [--local]
+//        pass a: every unit (default model opus); pass b: a second opinion on the
+//        units pass a would act on (enforced, make-code, generalize, retire);
+//        default model JORI_MODEL_FABLE from models.env, else --model is required.
+//        Resumable: units already classified in that pass are skipped.
+//   rule-inventory register [--local]             merge the passes → data/rule-inventory/register.json + summary.md
+//
+// Writes only data/rule-inventory/ (it may hold local rule text: never synced).
+// The allowance brake is asked before a classify pass (job `rule-inventory`).
+
+import fs from "node:fs";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import * as R from "../lib/rule-inventory.mjs";
+
+const require = createRequire(import.meta.url);
+const { installTools } = require("../lib/root.cjs");
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const ROOT = process.env.RULE_INVENTORY_ROOT || installTools("");
+const OUT = process.env.RULE_INVENTORY_OUT || path.join(ROOT, "data", "rule-inventory");
+const args = process.argv.slice(2);
+const cmd = args[0];
+const flag = (k) => args.includes(k);
+const opt = (k, d = null) => { const i = args.indexOf(k); return i >= 0 && args[i + 1] ? args[i + 1] : d; };
+const files = () => [...R.KERNEL_FILES, ...(flag("--local") ? R.LOCAL_FILES : [])];
+const readRows = (f) => { try { return fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+
+function modelId(name) {
+  const { MODELS, parseModelsEnv, MODELS_ENV } = require("../lib/models.cjs");
+  if (!name) return null;
+  if (MODELS[name]) return MODELS[name];
+  if (name === "fable") { try { return parseModelsEnv(fs.readFileSync(MODELS_ENV, "utf8")).JORI_MODEL_FABLE || null; } catch { return null; } }
+  return name; // an explicit model id
+}
+
+async function model(id, prompt) {
+  if (process.env.RULE_INVENTORY_MODEL_FIXTURE) {
+    const f = process.env.RULE_INVENTORY_MODEL_FIXTURE;
+    const list = JSON.parse(fs.readFileSync(f, "utf8"));
+    const next = list.shift();
+    fs.writeFileSync(f, JSON.stringify(list));
+    return typeof next === "function" ? null : next;
+  }
+  const { runToollessDetailed } = await import("../lib/jev-claude.mjs");
+  const { extractJsonObject } = await import("../lib/extract-json.mjs");
+  const { out, error } = await runToollessDetailed({ model: id, prompt, timeoutMs: 600_000, effort: "medium" });
+  if (error) throw new Error(`model ${error.kind}`);
+  return extractJsonObject(out);
+}
+
+async function main() {
+  const units = R.inventory(ROOT, files());
+  if (cmd === "split") {
+    if (flag("--json")) { process.stdout.write(JSON.stringify(units) + "\n"); return; }
+    fs.mkdirSync(OUT, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(OUT, "units.json"), JSON.stringify(units, null, 1) + "\n", { mode: 0o600 });
+    const byFile = {};
+    for (const u of units) { byFile[u.file] = byFile[u.file] || { units: 0, chars: 0 }; byFile[u.file].units++; byFile[u.file].chars += u.chars; }
+    process.stdout.write(`${units.length} units, ${R.batches(units).length} batches\n${Object.entries(byFile).map(([f, v]) => `  ${f}: ${v.units} units, ${v.chars} chars`).join("\n")}\n`);
+    return;
+  }
+  if (cmd === "classify") {
+    const pass = opt("--pass");
+    if (!["a", "b"].includes(pass)) { process.stderr.write("--pass a|b\n"); process.exitCode = 2; return; }
+    let id = modelId(opt("--model", pass === "a" ? "opus" : "fable"));
+    if (!id) { process.stderr.write("no model id: pass --model <id>\n"); process.exitCode = 2; return; }
+    if (process.env.RULE_INVENTORY_NO_BRAKE !== "1") {
+      const fam = ["fable", "opus", "sonnet", "haiku"].find((t) => String(id).toLowerCase().includes(t));
+      const r = spawnSync(path.join(HERE, "allowance-brake"), ["check", "rule-inventory", "--json", ...(fam ? ["--tier", fam] : [])], { encoding: "utf8", timeout: 30_000 });
+      if (r.status === 3) { process.stdout.write(`held by the allowance brake: ${String(r.stdout).trim().slice(0, 200)}\n`); return; }
+      if (r.status === 4) {
+        // Stepped down to a cheaper model: rows record the model they ran on.
+        try { const j = JSON.parse(String(r.stdout).trim().split("\n").pop()); if (j.model) { process.stdout.write(`allowance brake: this pass runs on ${j.model} instead of ${id}\n`); id = j.model; } } catch { /* the usual model */ }
+      }
+    }
+    const file = path.join(OUT, `pass-${pass}.jsonl`);
+    const done = new Set(readRows(file).map((c) => c.id));
+    let todo = units.filter((u) => !done.has(u.id));
+    if (pass === "b") {
+      const acting = new Set(readRows(path.join(OUT, "pass-a.jsonl")).filter((c) => R.ACTING.has(c.kind)).map((c) => c.id));
+      todo = todo.filter((u) => acting.has(u.id));
+    }
+    const limit = Number(opt("--limit", "0")) || Infinity;
+    let n = 0;
+    fs.mkdirSync(OUT, { recursive: true, mode: 0o700 });
+    for (const b of R.batches(todo)) {
+      if (n >= limit) break;
+      const raw = await model(id, R.classifyPrompt(b));
+      const rows = R.validClassifications(raw, b).map((c) => ({ ...c, model: id, at: new Date().toISOString() }));
+      if (rows.length) fs.appendFileSync(file, rows.map((r) => JSON.stringify(r)).join("\n") + "\n", { mode: 0o600 });
+      n++;
+      process.stdout.write(`batch ${n}: ${rows.length}/${b.length} classified\n`);
+    }
+    process.stdout.write(`pass ${pass}: ${done.size + 0} before, ${todo.length} to do, ${n} batches run\n`);
+    return;
+  }
+  if (cmd === "register") {
+    const reg = R.register(units, readRows(path.join(OUT, "pass-a.jsonl")), readRows(path.join(OUT, "pass-b.jsonl")));
+    const s = R.summary(reg);
+    fs.mkdirSync(OUT, { recursive: true, mode: 0o700 });
+    fs.writeFileSync(path.join(OUT, "register.json"), JSON.stringify({ built_at: new Date().toISOString(), summary: s, units: reg }, null, 1) + "\n", { mode: 0o600 });
+    const lines = [`# Rule register (${new Date().toISOString().slice(0, 10)})`, "", `${s.units} units, ${s.chars} characters.`, "", "| Kind | Units | Characters |", "|---|---|---|",
+      ...Object.entries(s.by_kind).sort((x, y) => y[1].chars - x[1].chars).map(([k, v]) => `| ${k} | ${v.units} | ${v.chars} |`), ""];
+    for (const k of ["review", "make-code", "enforced", "generalize", "retire", "load-when-relevant"]) {
+      const rows = reg.filter((r) => r.kind === k);
+      if (!rows.length) continue;
+      lines.push(`## ${k} (${rows.length})`, "");
+      for (const r of rows) lines.push(`- ${r.file}:${r.line} · ${r.section.split(" > ").pop()} · ${k === "review" ? `${r.first.kind} vs ${r.second.kind}: ${r.first.reason} / ${r.second.reason}` : `${r.enforced_by || ""}${r.principle ? ` · principle: ${r.principle}` : ""} · ${r.reason || ""}`}`);
+      lines.push("");
+    }
+    fs.writeFileSync(path.join(OUT, "summary.md"), lines.join("\n"), { mode: 0o600 });
+    process.stdout.write(JSON.stringify(s.by_kind) + "\n");
+    return;
+  }
+  process.stderr.write("usage: rule-inventory split|classify|register (see the header)\n");
+  process.exitCode = 2;
+}
+
+main().catch((e) => { process.stderr.write(`rule-inventory: ${e?.message || e}\n`); process.exitCode = 1; });

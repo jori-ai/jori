@@ -1,0 +1,32 @@
+#!/usr/bin/env node
+// ready-facts — keep the facts a chat turn needs ready on disk (lib/ready-facts.mjs).
+//
+//   ready-facts refresh            bring every fact up to date (cron, every minute; also after `trip` writes)
+//   ready-facts status [--json]    each fact's age; no contents
+//
+// It only reads the database and writes files under data/.cache/ready-facts. It sends nothing.
+// Exit codes: 0 all up to date; 1 bad usage; 2 a fact couldn't be refreshed (the last copy stays).
+
+import { createRequire } from "node:module";
+import { readFact, refreshFact } from "../lib/ready-facts.mjs";
+import { tripFacts } from "../lib/trip-ready.mjs";
+
+const require = createRequire(import.meta.url);
+try { require("../lib/load-env.js").loadEnv(); } catch {}
+
+const FACTS = [...tripFacts("owner")];
+const [cmd, ...rest] = process.argv.slice(2);
+
+if (cmd === "refresh") {
+  const results = await Promise.all(FACTS.map((f) => refreshFact(f)));
+  const failed = results.filter((r) => r.state === "failed");
+  for (const r of failed) console.error(`${new Date().toISOString()} ${r.name}: not refreshed after ${r.ms} ms: ${r.error}`);
+  if (process.stdout.isTTY) for (const r of results) console.log(`${r.name}: ${r.state} (${r.ms} ms)`);
+  process.exit(failed.length ? 2 : 0);
+} else if (cmd === "status") {
+  const rows = FACTS.map((f) => { const r = readFact(f.name, f.person); return { name: f.name, person: f.person, built_at: r?.built_at || null, age_seconds: r ? Math.round(r.age_ms / 1000) : null }; });
+  console.log(rest.includes("--json") ? JSON.stringify(rows) : rows.map((r) => `${r.name} (${r.person}): ${r.built_at ? `current ${r.age_seconds} s ago, built ${r.built_at}` : "no copy yet"}`).join("\n"));
+} else {
+  console.error("usage: ready-facts refresh | status [--json]");
+  process.exit(1);
+}

@@ -1,0 +1,593 @@
+#!/usr/bin/env python3
+"""choice — send a tappable multiple-choice question, and report the unanswered ones.
+
+The server half of the contract the iOS client renders (apps/companion/Jori/
+ChoicePrompt.swift). Generic on purpose: `kind` is a free-form routing tag and
+nothing here knows what a location stop is.
+
+THE TAP IS A PRE-COMPOSED REPLY. Tapping inserts an ordinary `role:user` message
+carrying the option's label with `reply_to` pointing at the question, so
+phone-channel and the chat-agent handle it exactly as typed text. That is why
+this file only has to SEND — there is no answer-side protocol to implement.
+
+A DEFAULT IS A GUESS, NEVER AN ANSWER. `default_id` marks the most likely
+option on the card. `sweep` once posted "(no answer — recorded X)" under every
+expired prompt, but nothing anywhere stored X, and several of those defaults
+sat under stops the user had named differently, once by an unthreaded typed
+reply the sweep never saw. A line saying something was saved when nothing was
+is false (Rule #2).
+
+The requirement now: a default is applied only as a low-confidence guess that
+never names nearby future stops and that any later tap or correction
+overrides. `sweep --apply` hands an expired, unanswered `location_stop`
+card's default to `findme guess <visit_id> <default>`. That writes ONLY the
+card's own visit row, as `place_type='default-applied'` (resolve-day reads it
+at confidence 0.4 for that one stop; the summary says "probably X"), never
+`user-confirmed`, and never confirmed-stops.json, so it cannot name another
+stop. findme refuses a row that already carries a verdict and a window that
+overlaps a row the user answered (the wrong guesses above). Nothing is posted
+in the chat: the card stays as it was, and a late tap still resolves it through
+the normal reply path, replacing the guess. Other kinds of card are still only
+reported. Replies carrying `metadata.choice_default` come only from the old
+sweep line.
+
+A HELD CARD IS NOT BUILT AGAIN (lib/card_holds.py). When the speak gate holds a
+card (resolve / drop / digest), its key (kind + ref) and a fingerprint of what it
+said are kept; the same card is suppressed before the gate while the hold stands
+(resolve 14 days, drop 3, 14 once held twice), and judged afresh once its facts
+change. Suppressions and holds go to data/card-events.jsonl (bin/card-stats).
+
+Usage:
+  choice send --kind location_stop --ref <visit_id> --prompt "Where was this?" \\
+              --option "Cafe One|16m · Restaurant" --option "Cafe Two|23m" \\
+              --default 1 [--expires-h 12] [--channel chat]
+              [--option-image "2=<url>"] [--no-place-photos]
+              (options naming a place with a page near the subject's lat/lon get its
+               cover beside them automatically: bin/photo-repo place-covers)
+              [--facts "<what the question rests on>"]   (see the back-off note above)
+  choice sweep [--apply]     # reports expired prompts; --apply guesses location_stop defaults
+  choice holds               # cards the speak gate held that are kept back
+  choice list
+  choice close --ref <visit_id> --answer "<what he said>"   # a stop answered some other way
+"""
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+import uuid
+from datetime import datetime, timedelta, timezone
+
+# The kernel tree this file runs from (bin/jori-notify, bin/findme sit beside it).
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO, "lib"))
+import supabase_local  # noqa: E402  SUPABASE_URL / instance supabase_project, service key from env or .env
+
+CONTRACT_VERSION = 1
+DEFAULT_EXPIRES_H = 12
+
+
+def key():
+    k = supabase_local.service_key()
+    if k:
+        return k
+    sys.exit("no SUPABASE_SERVICE_ROLE_KEY")
+
+
+def req(path, method="GET", body=None):
+    base = supabase_local.supabase_url()
+    if not base:
+        sys.exit("choice: no Supabase project configured (SUPABASE_URL or instance supabase_project)")
+    k = key()
+    headers = {"apikey": k, "Authorization": f"Bearer {k}", "Accept": "application/json"}
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        headers["Prefer"] = "return=representation"
+        data = json.dumps(body).encode()
+    r = urllib.request.Request(f"{base}/rest/v1/{path}", data=data,
+                               headers=headers, method=method)
+    with urllib.request.urlopen(r, timeout=45) as resp:
+        raw = resp.read()
+        return json.loads(raw) if raw else None
+
+
+def _question_hold(a, body):
+    """Ask bin/question-hold whether to hold this card. The gate's verdict dict
+    when it holds it, else None. Fails open: a missing gate, an error or a
+    timeout sends the card. The release replays this exact `choice send` with
+    JORI_QUESTION_HOLD_RELEASE=1, which skips the gate. Not run inside a test
+    run unless JORI_QUESTION_HOLD_BIN names a stand-in."""
+    if a.channel not in ("chat", "questions") or os.environ.get("JORI_QUESTION_HOLD_RELEASE") == "1":
+        return None
+    gate = os.environ.get("JORI_QUESTION_HOLD_BIN") or os.path.join(REPO, "bin/question-hold")
+    if os.environ.get("NODE_TEST_CONTEXT") and not os.environ.get("JORI_QUESTION_HOLD_BIN"):
+        return None
+    if not os.path.isfile(gate):
+        return None
+    entry = {"sender": "choice", "args": sys.argv[1:], "message": body, "intent": f"choice:{a.kind}",
+             "channel": a.channel, "card_kind": a.kind, "card_ref": a.ref}
+    try:
+        node = (os.environ.get("JORI_NODE") or shutil.which("node")
+                or os.path.expanduser("~/.local/node/bin/node"))
+        out = subprocess.run([node, gate, "gate"], input=json.dumps(entry, ensure_ascii=False),
+                             capture_output=True, text=True, timeout=60, check=False)
+        verdict = json.loads(out.stdout.strip() or "{}")
+    except Exception as e:  # never lose a card to the gate
+        print(f"[choice] question-hold gate unavailable ({e}); sending", file=sys.stderr)
+        return None
+    if verdict.get("action") == "hold":
+        print(f"[choice] held: chat is not reading ({verdict.get('reason')}); it goes out once chat is "
+              "reading again, if still worth asking", file=sys.stderr)
+        return verdict
+    return None
+
+
+def _option_images(a, opts):
+    """A small photo beside each option (ChoicePrompt.swift § option image_url).
+
+    Explicit: --option-image "N=<url>" (1-based). Automatic: when the card is
+    about a point (subject lat/lon), every option whose label is the name of a
+    place the user has a page for nearby gets that place's cover, from the photo
+    repository (bin/photo-repo place-covers: exact folded-name match within
+    400 m, so "Just driving" or a typed protocol word never matches). Without
+    the place-pages plugin nothing matches; any failure sends the card as is.
+    """
+    for spec in getattr(a, "option_image", None) or []:
+        n, _, url = spec.partition("=")
+        try:
+            idx = int(n) - 1
+        except ValueError:
+            continue
+        if 0 <= idx < len(opts) and url.strip().startswith("http"):
+            opts[idx]["image_url"] = url.strip()
+    if getattr(a, "no_place_photos", False) or not getattr(a, "subject_json", None):
+        return
+    try:
+        subj = json.loads(a.subject_json)
+        lat, lon = float(subj["lat"]), float(subj["lon"])
+    except (ValueError, KeyError, TypeError):
+        return
+    want = [o for o in opts if not o.get("image_url")]
+    if not want:
+        return
+    try:
+        node = (os.environ.get("JORI_NODE") or shutil.which("node")
+                or os.path.expanduser("~/.local/node/bin/node"))
+        cmd = [node, os.path.join(REPO, "bin/photo-repo"), "place-covers", "--lat", str(lat), "--lon", str(lon)]
+        for o in want:
+            cmd += ["--name", o.get("value") or o["label"]]
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=20, check=False)
+        covers = json.loads(out.stdout.strip() or "{}") if out.returncode == 0 else {}
+    except Exception as e:  # a photo is a nicety; never lose a card to it
+        print(f"[choice] place photos skipped: {e}", file=sys.stderr)
+        return
+    for o in want:
+        hit = covers.get(o.get("value") or o["label"])
+        if hit and str(hit.get("url", "")).startswith("http"):
+            o["image_url"] = hit["url"]
+
+
+def cmd_send(a):
+    opts = []
+    for i, spec in enumerate(a.option):
+        label, _, sub = spec.partition("|")
+        # "Label=value|sublabel" — `value` is what a handler STORES, `label` is
+        # only what the button reads. Without it, "Yes — the airbnb" was stored
+        # verbatim as a place name. Optional: no `=`, and value follows label.
+        lbl, eq, val = label.partition("=")
+        opt = {"id": f"o{i+1}", "label": lbl.strip() if eq else label.strip()}
+        if eq and val.strip():
+            opt["value"] = val.strip()
+        if sub.strip():
+            opt["sublabel"] = sub.strip()
+        opts.append(opt)
+    if not opts and not getattr(a, "subject_json", None):
+        # A card with a subject may have no buttons: the user answers by typing.
+        sys.exit("need at least one --option (or a --subject-json card)")
+    _option_images(a, opts)
+    default_id = None
+    if a.default:
+        # 1-based so the CLI matches what the list looks like on screen.
+        idx = int(a.default) - 1
+        if not 0 <= idx < len(opts):
+            sys.exit(f"--default {a.default} out of range (1..{len(opts)})")
+        default_id = opts[idx]["id"]
+
+    prompt = {
+        "v": CONTRACT_VERSION,
+        "id": str(uuid.uuid4()),
+        "kind": a.kind,
+        "options": opts,
+        "expires_at": (datetime.now(timezone.utc)
+                       + timedelta(hours=a.expires_h)).isoformat(),
+    }
+    if a.ref:
+        prompt["ref"] = a.ref
+    # The card the client draws (ChoicePrompt.swift § subject): what kind of
+    # thing is asked about, when, where, and the bare question. Optional — a
+    # prompt without it renders exactly as before.
+    if getattr(a, "subject_json", None):
+        try:
+            prompt["subject"] = json.loads(a.subject_json)
+            a.subject_parsed = prompt["subject"]
+        except ValueError:
+            print("choice: ignoring unparseable --subject-json", file=sys.stderr)
+    if a.prompt:
+        prompt["prompt"] = a.prompt
+    if default_id:
+        prompt["default_id"] = default_id
+
+    # The message TEXT must stand on its own: a build that has never heard of
+    # choices renders only this, and it still has to be answerable by typing.
+    body = a.text or a.prompt or "Quick question:"
+    # The picture rides in the BODY, on its own line: the client renders a
+    # standalone image URL as an inline image (MessageContentParser), and an
+    # older build still shows a tappable link. Nothing else to version.
+    if getattr(a, "image_url", None):
+        body = f"{body}\n\n{a.image_url}"
+
+    # BACK-OFF (lib/card_holds.py). A card the speak gate already held (resolved
+    # from the records, or dropped) is not built and judged again while the hold
+    # stands and its facts are unchanged: one stop went to the gate six times in
+    # a row, each a full judge run and a folded "held" line in the chat.
+    fp = None
+    try:
+        import card_holds
+        fp = card_holds.fingerprint(a.prompt or a.text, opts, getattr(a, "subject_parsed", None),
+                                    getattr(a, "facts", None))
+        h = card_holds.standing(a.kind, a.ref, fp) if a.ref else None
+        if h:
+            card_holds.log_event(a.kind, a.ref, "suppressed", "backoff", verdict=h.get("verdict"),
+                                 reason=h.get("reason"))
+            print(json.dumps({"held": True, "by": "card-backoff", "verdict": h.get("verdict"),
+                              "reason": h.get("reason"), "held_at": h.get("held_at"), "message_id": None},
+                             indent=2, ensure_ascii=False))
+            return
+    except Exception as e:  # the ledger is a saving, never a reason to lose a card
+        print(f"[choice] card back-off skipped: {e}", file=sys.stderr)
+
+    # QUESTION HOLD. A card is a question, and a question goes out only while
+    # chat is reading (bin/jori-send-curl § Question hold; lib/question-hold.mjs):
+    # otherwise it is kept and sent again, with these same arguments, once chat
+    # reads again and a model has checked it is still worth asking.
+    held = _question_hold(a, body)
+    if held:
+        print(json.dumps({"held": True, "hold_id": held.get("id"), "reason": held.get("reason"),
+                          "message_id": None}, indent=2, ensure_ascii=False))
+        return
+
+    # THE SPEAK GATE, before the user sees it (system/speak-gate.md § Live;
+    # lib/speak-gate-live.mjs). The card's options are fixed, so the gate is
+    # told them and a rewrite keeps a question they answer. Held → nothing is
+    # written or pushed (the user sees it folded in the conversation). A
+    # location card gets a shorter budget: it must reach the user promptly.
+    # Fails open.
+    gate_review = None
+    gate_bin = os.path.join(REPO, "bin/speak-gate-live")
+    if os.path.exists(gate_bin) and a.channel in ("chat", "questions"):
+        try:
+            env = dict(os.environ)
+            if a.kind.startswith("location") or a.urgent:
+                env["SPEAK_GATE_LIVE_TIMEOUT_S"] = "90"
+            gp = subprocess.run(
+                ["node", gate_bin, "gate"],
+                input=json.dumps({"message": body, "channel": a.channel, "kind": "proactive",
+                                  "intent": f"choice:{a.kind}",
+                                  "fixed_choices": [o["label"] for o in opts]}),
+                capture_output=True, text=True, timeout=420, env=env)
+            g = json.loads((gp.stdout or "").strip().splitlines()[-1])
+            if g.get("deliver") is False:
+                try:
+                    import card_holds
+                    card_holds.log_event(a.kind, a.ref, "held", "speak-gate", verdict=g.get("verdict"),
+                                         reason=g.get("reason"))
+                    if a.ref and fp:
+                        card_holds.record_hold(a.kind, a.ref, fp, g.get("verdict"), g.get("reason"))
+                except Exception as e:
+                    print(f"[choice] card hold not recorded: {e}", file=sys.stderr)
+                print(json.dumps({"held": True, "by": "speak-gate", "verdict": g.get("verdict"),
+                                  "reason": g.get("reason"), "message_id": None}, indent=2, ensure_ascii=False))
+                return
+            if g.get("text"):
+                body = g["text"]
+                # The picture rides behind the words: keep it if a rewrite dropped it.
+                if getattr(a, "image_url", None) and a.image_url not in body:
+                    body = f"{body}\n\n{a.image_url}"
+            gate_review = g.get("review_file")
+        except Exception as e:  # a broken gate never loses a question
+            print(f"[choice] speak gate skipped: {e}", file=sys.stderr)
+
+    row = req("jori_messages", "POST", {
+        "role": "assistant", "content": body, "read": False,
+        "channel": a.channel,
+        "metadata": {"choices": json.dumps(prompt, ensure_ascii=False)},
+    })
+    mid = (row or [{}])[0].get("id")
+    if gate_review and mid:
+        try:
+            subprocess.run(["node", os.path.join(REPO, "bin/speak-gate-live"), "record", gate_review, str(mid)],
+                           timeout=30, check=False, capture_output=True)
+        except Exception:
+            pass
+
+    # PUSH IT. Inserting the row is not sending the message: a question sitting
+    # unseen in the app is not a question. `choice send` originally wrote
+    # straight to jori_messages over REST and fired nothing, so the first
+    # live prompts reached the user silently, found only by opening the app.
+    # `jori-notify` is the right hook rather than a raw APNs call because it goes through sendApnsPush, which carries the MOTION GATE: a
+    # non-urgent ping while the user is walking goes out at once (AirPods/CarPlay
+    # read it aloud) and is re-pinged once when they stop if still unread, because
+    # a push that lands in a pocket is not a quieter push, it is a lost one. --message-id makes the notification deep-link to this exact prompt.
+    #
+    # NOT routed through jori-send-curl, and that is a real gap worth naming:
+    # this skips the outbound precheck. The message is composed from a decision
+    # `stop-identify` already made deterministically, which is the same shape as
+    # the documented location-confirm exemption — but that exemption is written
+    # for an LLM resolver, and this is not one. Revisit if choice prompts ever
+    # start being composed from something less certain than a GPS fix.
+    #
+    # A location card (kind location_*) is always urgent (location questions
+    # must reach the user as soon as they are conceived): a time-sensitive
+    # push, which the motion gate does not park. Decided from the kind, never from the text.
+    if mid and not a.no_push:
+        notify = [os.path.join(REPO, "bin/jori-notify"), "--message-id", str(mid)]
+        if a.kind.startswith("location") or a.urgent:
+            notify.append("--urgent")
+        try:
+            subprocess.run(
+                notify + [a.push or a.prompt or "Quick question"],
+                timeout=30, check=False)
+        except Exception as e:  # a failed push must not lose the message
+            print(f"[choice] push failed (message still in app): {e}", file=sys.stderr)
+
+    print(json.dumps({"message_id": mid, "prompt_id": prompt["id"],
+                      "options": [o["label"] for o in opts],
+                      "default": default_id, "expires_at": prompt["expires_at"]},
+                     indent=2, ensure_ascii=False))
+
+
+def _prompts(since_h=72):
+    since = (datetime.now(timezone.utc) - timedelta(hours=since_h)).isoformat()
+    rows = req("jori_messages?role=eq.assistant"
+               f"&created_at=gte.{urllib.parse.quote(since)}"
+               "&metadata=not.is.null"
+               "&select=id,content,created_at,metadata&order=created_at.desc&limit=200") or []
+    out = []
+    for r in rows:
+        raw = (r.get("metadata") or {}).get("choices")
+        if not raw:
+            continue
+        try:
+            p = json.loads(raw)
+        except ValueError:
+            continue
+        if p.get("v") == CONTRACT_VERSION:
+            out.append((r, p))
+    return out
+
+
+def _replies(message_ids):
+    """Every reply to these prompts — the user's taps AND prior default applications."""
+    if not message_ids:
+        return {}
+    ids = ",".join(message_ids)
+    rows = req(f"jori_messages?reply_to=in.({ids})"
+               "&select=id,role,content,reply_to,metadata,created_at"
+               "&order=created_at.asc&limit=500") or []
+    by = {}
+    for r in rows:
+        by.setdefault(str(r["reply_to"]), []).append(r)
+    return by
+
+
+def _answer_kind(reply, prompt):
+    """How the user answered a card: "tapped" when the reply is one of OUR option labels
+    (or values) verbatim, else "typed" (their own words, threaded to the card). Set
+    membership over our own strings, never a reading of what they meant (Rule #0b).
+    A typed reply is still the card's answer: it was written to THIS card, and the chat
+    agent files it with the card's own command (lib/card-reply-hint.mjs)."""
+    said = (reply.get("content") or "").strip()
+    labels = {o.get("label") for o in prompt.get("options", [])}
+    labels |= {o.get("value") for o in prompt.get("options", []) if o.get("value")}
+    return "tapped" if said in labels else "typed"
+
+
+GUESS_KINDS = {"location_stop"}  # cards whose default `findme guess` knows how to apply
+
+
+def _apply_guess(visit_id, value, message_id):
+    """`findme guess` for one card. Returns (applied, reason)."""
+    try:
+        r = subprocess.run([os.path.join(REPO, "bin/findme"), "guess", visit_id, value,
+                            "--source", message_id, "--json"],
+                           capture_output=True, text=True, timeout=60)
+    except Exception as e:  # a failed guess leaves the card open, as before
+        return False, f"findme guess failed: {e}"
+    try:
+        out = json.loads((r.stdout or "").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        out = {}
+    if r.returncode == 0 and out.get("applied"):
+        return True, None
+    return False, out.get("reason") or (r.stderr or "").strip()[-200:] or f"exit {r.returncode}"
+
+
+def cmd_sweep(a):
+    """Expired, unanswered prompts. Report-only without --apply.
+
+    With --apply, an expired `location_stop` card with a default and a visit
+    ref gets that default applied as a low-confidence guess on its own row
+    (`findme guess`, see the module docstring). Every other card is reported
+    and left open. Nothing is ever posted in the chat: a reply line claiming
+    something was recorded is what this used to get wrong.
+    """
+    items = _prompts()
+    replies = _replies([str(r["id"]) for r, _ in items])
+    now = datetime.now(timezone.utc)
+    # A ref the user answered on ANY card (a re-asked stop is two cards) is answered.
+    answered_refs = {p.get("ref") for row, p in items if p.get("ref")
+                     and any(r.get("role") == "user" for r in replies.get(str(row["id"]), []))}
+    expired, skipped = [], []
+    for row, p in items:
+        mid = str(row["id"])
+        rs = replies.get(mid, [])
+        ans = next((r for r in rs if r.get("role") == "user"), None)
+        if ans:
+            skipped.append((mid, f"answered by {'tap' if _answer_kind(ans, p) == 'tapped' else 'typed reply'}"))
+            continue
+        if any((r.get("metadata") or {}).get("choice_default") for r in rs):
+            skipped.append((mid, "old sweep line (nothing was recorded)"))
+            continue
+        exp = p.get("expires_at")
+        if exp and datetime.fromisoformat(exp.replace("Z", "+00:00")) > now:
+            skipped.append((mid, "not expired yet"))
+            continue
+        dflt = next((o for o in p.get("options", []) if o["id"] == p.get("default_id")), None)
+        expired.append((mid, dflt, p))
+    guessed = 0
+    for mid, dflt, p in expired:
+        guess = dflt["label"] if dflt else None
+        if not (a.apply and dflt and p.get("kind") in GUESS_KINDS and p.get("ref")):
+            hint = f"; best guess was {guess}, not applied" if guess else ""
+            print(f"expired  {mid[:8]}  {p.get('kind')}  left open{hint}")
+            continue
+        if p.get("ref") in answered_refs:
+            print(f"expired  {mid[:8]}  {p.get('kind')}  left open; the user answered another card for this stop")
+            continue
+        ok, why = _apply_guess(str(p["ref"]), dflt.get("value") or dflt["label"], mid)
+        if ok:
+            guessed += 1
+            print(f"guessed  {mid[:8]}  {p.get('kind')}  probably {guess} (low confidence; a tap replaces it)")
+        else:
+            print(f"expired  {mid[:8]}  {p.get('kind')}  left open; not guessed: {why}")
+    for mid, why in skipped:
+        print(f"  skip     {mid[:8]}  {why}")
+    print(f"\n{len(expired)} expired unanswered ({guessed} guessed, the rest left open), "
+          f"{len(skipped)} skipped")
+
+
+def cmd_close(a):
+    """Close every open card about `--ref` in the app: stamp `question_state: answered`
+    (and `question_answer`, what the card then shows) on the message rows.
+
+    A tap or a threaded reply closes a card by being its reply. A stop answered some other
+    way (a typed reply that was not threaded, `findme resolve` run by hand) leaves no reply
+    on the card, so it kept its "waiting for your answer" colour and tray entry and was
+    scrolled past after he had answered. `findme resolve` calls this
+    once the visit is settled. Merges into the row's metadata (the card's `choices` must
+    survive); a card already stamped, or answered by a reply, is left alone. Prints nothing
+    on stdout; exits 0 even when no card is open (the common case)."""
+    items = _prompts()
+    replies = _replies([str(r["id"]) for r, p in items if p.get("ref") == a.ref])
+    closed = 0
+    for row, p in items:
+        if p.get("ref") != a.ref:
+            continue
+        md = row.get("metadata") or {}
+        if md.get("question_state"):
+            continue
+        if any(r.get("role") == "user" for r in replies.get(str(row["id"]), [])):
+            continue
+        md = dict(md)
+        md["question_state"] = "answered"
+        if a.answer:
+            md["question_answer"] = a.answer[:200]
+        req(f"jori_messages?id=eq.{row['id']}", "PATCH", {"metadata": md})
+        closed += 1
+    print(f"closed {closed} card(s) for {a.ref}", file=sys.stderr)
+
+
+def cmd_list(a):
+    items = _prompts()
+    replies = _replies([str(r["id"]) for r, _ in items])
+    for row, p in items:
+        mid = str(row["id"])
+        rs = replies.get(mid, [])
+        ans = next((r for r in rs if r.get("role") == "user"), None)
+        tap = ans["content"] if ans else None
+        how = _answer_kind(ans, p) if ans else None
+        dflt = next(((r.get("metadata") or {}).get("choice_default") for r in rs
+                     if (r.get("metadata") or {}).get("choice_default")), None)
+        state = (f"{how}: {tap}" if tap else
+                 (f"open (old sweep line claimed {dflt}; nothing was recorded)" if dflt else "open"))
+        print(f"{row['created_at'][:19]}  {mid[:8]}  {p.get('kind'):<16} {state}")
+        for o in p["options"]:
+            mark = " ←default" if o["id"] == p.get("default_id") else ""
+            print(f"      [ {o['label']} ]{mark}")
+    print(f"\n{len(items)} prompt(s) in the last 72h")
+
+
+def cmd_holds(a):
+    """Every card the speak gate held whose hold still stands (lib/card_holds.py)."""
+    import card_holds
+    data = card_holds.load()
+    rows = []
+    for h in data.get("holds", {}).values():
+        try:
+            if card_holds.standing(h.get("kind"), h.get("ref"), data=data):
+                rows.append(h)
+        except Exception:  # one bad row never hides the rest
+            continue
+    for h in sorted(rows, key=lambda h: h.get("held_at") or "", reverse=True):
+        print(f"{(h.get('held_at') or '')[:16]}  {h.get('kind'):<20} {str(h.get('ref'))[:40]:<40} "
+              f"{h.get('verdict')} x{h.get('times', 1)} for {card_holds.hold_days(h)}d  {h.get('reason') or ''}"[:220])
+    print(f"\n{len(rows)} card(s) kept back")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("send")
+    s.add_argument("--kind", required=True)
+    s.add_argument("--ref")
+    s.add_argument("--prompt")
+    s.add_argument("--text", help="message body; defaults to --prompt")
+    s.add_argument("--subject-json", dest="subject_json",
+                   help="what the question is ABOUT, for the client card: "
+                        "{kind: place|route|event, mode?, start, end, tz, lat?, lon?, "
+                        "map_url?, context?, question?, title?}")
+    s.add_argument("--image-url", dest="image_url",
+                   help="image shown under the question (e.g. a stop-map PNG)")
+    s.add_argument("--option", action="append", default=[],
+                   help='"Label|sublabel", repeatable')
+    s.add_argument("--option-image", action="append", default=[], dest="option_image",
+                   help='"N=<url>": a photo beside option N (1-based); repeatable. Options naming a '
+                        "place the user has a page for get its cover automatically on a card with a subject lat/lon")
+    s.add_argument("--no-place-photos", action="store_true", dest="no_place_photos",
+                   help="don't look up place covers for the options")
+    s.add_argument("--default", help="1-based index of the default option")
+    s.add_argument("--expires-h", type=float, default=DEFAULT_EXPIRES_H, dest="expires_h")
+    s.add_argument("--channel", default="chat")
+    s.add_argument("--push", help="push body; defaults to --prompt")
+    s.add_argument("--no-push", action="store_true", dest="no_push",
+                   help="insert without notifying (tests, backfills)")
+    s.add_argument("--urgent", action="store_true",
+                   help="time-sensitive push (always on for a location_* kind)")
+    s.add_argument("--facts", default=None,
+                   help="the facts the question rests on (a date, a state), folded into the card's "
+                        "fingerprint: a card the speak gate held is judged again only when they change "
+                        "(lib/card_holds.py)")
+    s.set_defaults(fn=cmd_send)
+    w = sub.add_parser("sweep")
+    w.add_argument("--apply", action="store_true",
+                   help="apply expired location_stop defaults as low-confidence guesses "
+                        "(findme guess); without it the sweep only reports")
+    w.set_defaults(fn=cmd_sweep)
+    l = sub.add_parser("list")
+    l.set_defaults(fn=cmd_list)
+    hd = sub.add_parser("holds", help="cards the speak gate held and that are kept back")
+    hd.set_defaults(fn=cmd_holds)
+    c = sub.add_parser("close")
+    c.add_argument("--ref", required=True, help="the visit id the cards are about")
+    c.add_argument("--answer", default="", help="what the user said, shown on the closed card")
+    c.set_defaults(fn=cmd_close)
+    a = ap.parse_args()
+    a.fn(a)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  waiting-audit — daily shadow capture of what the owner waits on from institutions (harness W9a).
+  Design: lib/waiting-audit.mjs. Writes only data/waiting-audit/; sends nothing.
+
+  launchd, not cron: `bin/waiting-audit` reads Gmail through gog and makes tool-less `claude -p` calls on
+  the Max subscription, and only the GUI session can unlock the keychain that
+  holds that credential (agent/CLAUDE.md § Auth Model). cron-run loads .env,
+  strips any Anthropic API key, and records the run to data/cron-runs.jsonl.
+  The allowance brake is asked first (job `waiting-audit`, list it as optional).
+
+  Install:
+    agent/launch-agents/install.sh ai.claude.waiting-audit
+  Run once, now:
+    launchctl kickstart gui/$(id -u)/ai.claude.waiting-audit
+  Off without uninstalling: touch data/.waiting-audit-off
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>ai.claude.waiting-audit</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__JORI_TOOLS__/bin/cron-run</string>
+        <string>--label</string>
+        <string>waiting-audit</string>
+        <string>--</string>
+        <string>/bin/bash</string>
+        <string>-c</string>
+        <string>__JORI_TOOLS__/bin/waiting-audit run &gt;&gt; __JORI_HOME__/data/logs/waiting-audit.log 2&gt;&amp;1</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>__HOME__</string>
+        <key>PATH</key>
+        <string>__HOME__/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:__JORI_TOOLS__/bin</string>
+        <key>LANG</key>
+        <string>en_US.UTF-8</string>
+    </dict>
+    <key>WorkingDirectory</key>
+    <string>__JORI_HOME__</string>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>KeepAlive</key>
+    <false/>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>2</integer>
+        <key>Minute</key>
+        <integer>40</integer>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>__JORI_HOME__/data/logs/waiting-audit-launchd.log</string>
+    <key>StandardErrorPath</key>
+    <string>__JORI_HOME__/data/logs/waiting-audit-launchd.log</string>
+</dict>
+</plist>

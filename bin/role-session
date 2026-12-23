@@ -1,0 +1,244 @@
+#!/usr/bin/env node
+// role-session — the team roles' own sessions in the app (system/conversations.md).
+//
+// When the user writes in a role's conversation (role:<id>) or mentions roles
+// in a group, phone-channel queues the message here instead of handing it to
+// the coordinator's chat session (data/role-queue/pending/<message id>.json).
+// launchd runs plugins/role-chief-of-staff/bin/role-session-trigger, which,
+// per role, runs jobs/role-session.md as that role on a resumable session of
+// its own, and the role answers with `role-session reply`.
+//
+//   role-session prepare <queue-file> <role-id>
+//       Print the run's opening task: the role's specialization, who the user
+//       is talking to and where, the conversation's recent messages, the new
+//       message. Prints the session to resume (or nothing) on stderr-free
+//       line 1 as `RESUME <id>` when there is one.
+//   role-session done <role-id> <session-id-file>
+//       Record the run: the session id, one more turn, the time.
+//   role-session reply --conversation <id> --role <role-id> [--reply-to <message id>]
+//                      (--text "<…>" | --text-file <file>)
+//       Write the role's answer into the conversation (sender = the role) and
+//       push it, titled with the role's name and title.
+//
+// Sessions: one per role, resumed between messages so a role keeps its own
+// thread, and started fresh after ROTATE_TURNS turns or ROTATE_IDLE_H hours idle
+// (every resumed turn re-reads the whole session, so a long one grows costly);
+// the recent conversation is in every task, so a fresh session loses nothing
+// the user can see.
+"use strict";
+
+const fs = require("node:fs");
+const path = require("node:path");
+const { spawnSync } = require("node:child_process");
+const ROOT = path.join(__dirname, "..");
+const { installTools } = require(path.join(ROOT, "lib", "root.cjs"));
+const org = require(path.join(ROOT, "lib", "org.cjs"));
+try { require(path.join(ROOT, "lib", "load-env.js")).loadEnv(); } catch { /* env may be set */ }
+const rest = require(path.join(ROOT, "lib", "supabase-rest.js"));
+
+const STATE = installTools("data", "role-sessions.json");
+const ROTATE_TURNS = Number(process.env.ROLE_SESSION_ROTATE_TURNS || 30);
+const ROTATE_IDLE_H = Number(process.env.ROLE_SESSION_ROTATE_IDLE_H || 12);
+const HISTORY = 30;
+
+const args = process.argv.slice(2);
+const cmd = args[0];
+const flag = (n) => { const i = args.indexOf(`--${n}`); return i === -1 ? undefined : args[i + 1]; };
+const die = (m, c = 1) => { console.error(`role-session: ${m}`); process.exit(c); };
+
+function state() { try { return JSON.parse(fs.readFileSync(STATE, "utf8")); } catch { return {}; } }
+function saveState(s) { fs.mkdirSync(path.dirname(STATE), { recursive: true }); fs.writeFileSync(STATE, JSON.stringify(s, null, 1) + "\n"); }
+
+function roleById(id, o) { return o.roles.find((r) => r.id === id) || null; }
+
+async function prepare(queueFile, roleId) {
+  const q = JSON.parse(fs.readFileSync(queueFile, "utf8"));
+  const o = org.org();
+  const role = roleById(roleId, o);
+  if (!role) die(`no role ${roleId} on the team`, 3);
+  const conv = q.conversation_id;
+  const rows = await rest.request(`/rest/v1/jori_messages?select=id,role,sender,content,created_at&conversation_id=eq.${encodeURIComponent(conv)}&order=created_at.desc&limit=${HISTORY}`);
+  const names = new Map(o.roles.map((r) => [r.id, `${r.name} (${r.title})`]));
+  const ceo = o.ceo || "the user";
+  const history = (rows || []).reverse().map((m) => {
+    const who = m.role === "user" ? ceo : (names.get(m.sender) || m.sender || "assistant");
+    return `[${m.created_at.slice(0, 16).replace("T", " ")}Z] ${who}: ${String(m.content).slice(0, 1500)}`;
+  }).join("\n");
+  let members = [roleId];
+  const c = await rest.request(`/rest/v1/jori_conversations?select=members,title&id=eq.${encodeURIComponent(conv)}`);
+  if (c && c[0] && Array.isArray(c[0].members) && c[0].members.length) members = [...new Set([...c[0].members, roleId])];
+  const others = members.filter((m) => m !== roleId).map((m) => names.get(m) || m);
+  const brief = org.briefForRole(roleId, o) || "";
+  const s = state()[roleId];
+  const idleH = s && s.last_at ? (Date.now() - Date.parse(s.last_at)) / 36e5 : Infinity;
+  const resume = s && s.session_id && s.turns < ROTATE_TURNS && idleH < ROTATE_IDLE_H ? s.session_id : null;
+  // A role @mentioned into someone else's conversation joins it mid-thread:
+  // say so, so it reads the messages below before it answers.
+  const owner = conv.startsWith("role:") ? conv.slice(5) : null;
+  const where = conv.startsWith("group:")
+    ? `a group conversation (${conv}) with ${others.length ? others.join(", ") + " and " : ""}${ceo}`
+    : owner === roleId
+      ? `your own conversation with ${ceo} (${conv})`
+      : `${names.get(owner) || owner}'s conversation with ${ceo} (${conv}), and brought you into it with an @mention. Read the recent messages below first: you are joining mid-thread, and ${ceo} expects you to pick up from them`;
+  // Answers the speak gate found for this role's own questions (it held each
+  // question instead of letting it through: system/speak-gate.md § Live). The
+  // role records them now and never asks them again. Fails soft.
+  let found = [];
+  try {
+    const { resolvedAnswers, markHandedBack } = await import("../lib/speak-gate-live.mjs");
+    found = await resolvedAnswers({ sender: roleId, notHandedBack: true, since: new Date(Date.now() - 30 * 864e5).toISOString() });
+    if (found.length) await markHandedBack(found.map((r) => r.id));
+  } catch { found = []; }
+  const foundBlock = found.length ? [
+    "",
+    `----- ANSWERS FOUND FOR YOU (you were going to ask ${ceo} these; the review before delivery found the answers, so they were not sent) -----`,
+    ...found.reverse().map((r) => `- [${String(r.judged_at).slice(0, 16).replace("T", " ")}Z] You were going to ask: ${String(r.original || "").slice(0, 400)}\n  The answer found: ${String(r.suggestion).slice(0, 600)}`),
+    `Take each as settled: record it wherever your area keeps such facts, act on it if it needed acting on, and never ask ${ceo} it again. Mention it to ${ceo} only if it changes something they need to know.`,
+  ] : [];
+  // A hum ping can be sent into a member's own conversation (bin/hum-ping →
+  // bin/ping-route → jori-send-curl --as-role). A reply to it here must teach hum
+  // what the same reply in the coordinator's conversation would: the reaction
+  // classifier runs pinned to that ping, and the task carries hum's filing line.
+  let humBlock = [];
+  if (owner === roleId) {
+    try {
+      const { routedPingReply, humRoutingLine } = await import("../lib/hum-reply-target.mjs");
+      const me = await rest.request(`/rest/v1/jori_messages?select=reply_to&id=eq.${encodeURIComponent(q.message_id)}`);
+      const target = routedPingReply({ messageId: q.message_id, replyTo: (me && me[0] && me[0].reply_to) || null, rows: rows || [] });
+      const line = target ? humRoutingLine(target) : "";
+      if (line) {
+        humBlock = [
+          "",
+          "----- HUM -----",
+          `The new message answers a ping that hum (${ceo}'s proactive check-ins) sent into this conversation. Answer it as yourself, as usual. If it reacts to the ping (helpful, more, skip, snooze) or answers what the ping asked, also file that with the command below, so hum learns from it exactly as it would in the coordinator's conversation. Nothing to file when it is simply a new request. (The jori CLI is ${path.join(ROOT, "bin", "jori")}, the watchlist CLI ${path.join(ROOT, "bin", "watchlist")}.)`,
+          line,
+        ];
+        const { spawn } = require("node:child_process");
+        const child = spawn(installTools("bin/suggestion-classify"), ["--message-id", String(q.message_id), "--text", String(q.text || ""), "--reply-to", String(target)], { stdio: "ignore", detached: true });
+        child.on("error", () => { /* the classifier is best effort, as in the coordinator's conversation */ });
+        child.unref();
+      }
+    } catch { humBlock = []; }
+  }
+  // An answer to a question Jori is waiting on (the daily summary's fix questions, hum's open
+  // questions) is filed by code, in whatever conversation it is typed (lib/answer-router.mjs;
+  // phone-channel starts it the moment the message arrives). Done here too, idempotently per
+  // message id, so a role never has to file it and the reply can say so. Fails soft.
+  let answerBlock = [];
+  try {
+    const AR = await import("../lib/answer-router.mjs");
+    let res = await AR.routeAnswer({ messageId: q.message_id, text: q.text, conversationId: conv, history: AR.historyFrom(rows, { ceo, excludeId: q.message_id }) });
+    if (res.status === "already_routed" && !res.previous) res = { status: "already_routed", previous: await AR.waitForOutcome(q.message_id) };
+    const b = AR.routingBlock(res, ceo);
+    if (b) answerBlock = ["", "----- ANSWER FILED -----", b.trim()];
+  } catch { answerBlock = []; }
+  // A typed reply to a waiting card (a decision, a build's question, an installation's own kind)
+  // is filed by whoever reads it, and the coordinator gets the card's filing line with the reply
+  // (phone-channel). A role session gets it from the same function.
+  let cardBlock = [];
+  try {
+    const me = await rest.request(`/rest/v1/jori_messages?select=reply_to&id=eq.${encodeURIComponent(q.message_id)}`);
+    const parentId = me && me[0] && me[0].reply_to;
+    if (parentId) {
+      const par = await rest.request(`/rest/v1/jori_messages?select=id,role,content,metadata&id=eq.${encodeURIComponent(parentId)}`);
+      const { cardReplyHint } = await import("../lib/card-reply-hint.mjs");
+      const { loadHook } = await import("../lib/ext-hooks.mjs");
+      const hints = (await loadHook(path.join(ROOT, "agent", "phone-channel"), "reply-hints"))?.cardHints || {};
+      const hint = par && par[0] ? cardReplyHint(par[0], hints) : "";
+      if (hint) cardBlock = ["", "----- CARD REPLY -----", hint.trim()];
+    }
+  } catch { cardBlock = []; }
+  // The trip plan (lib/trip-plan-turn.mjs), the same block the coordinator's
+  // turn gets: near or during a trip, or a trip date the message names.
+  let tripBlock = [];
+  try {
+    const { tripPlanTurn } = await import("../lib/trip-plan-turn.mjs");
+    const t = await Promise.race([tripPlanTurn({ text: String(q.text || ""), tz: q.tz || null }), new Promise((r) => setTimeout(() => r(""), 5000))]);
+    if (t) tripBlock = ["", t.trim(), `(Trip CLI for this session: ${path.join(ROOT, "bin", "trip")} day <date> | find "<words>" | bookings.)`];
+  } catch { tripBlock = []; }
+  const task = [
+    `ROLE SESSION. You are ${role.name}, ${role.title} on ${ceo}'s team. ${ceo} wrote to you in ${where}.`,
+    `Answer as ${role.name}, then deliver it with exactly one call:`,
+    `  ${path.join(ROOT, "bin", "role-session")} reply --conversation ${conv} --role ${roleId} --reply-to ${q.message_id} --text-file <your file>`,
+    "",
+    brief,
+    ...foundBlock,
+    ...humBlock,
+    ...answerBlock,
+    ...cardBlock,
+    ...tripBlock,
+    "",
+    `----- RECENT CONVERSATION (oldest first; the last line is the new message) -----`,
+    history || "(no earlier messages)",
+    `----- NEW MESSAGE from ${ceo} -----`,
+    String(q.text || ""),
+    `----- END -----`,
+  ].join("\n");
+  process.stdout.write((resume ? `RESUME ${resume}\n` : "") + task + "\n");
+}
+
+function done(roleId, sessionFile) {
+  const s = state();
+  let sid = null;
+  try { sid = fs.readFileSync(sessionFile, "utf8").trim() || null; } catch { /* no id: keep the old */ }
+  const cur = s[roleId] || {};
+  const fresh = sid && sid !== cur.session_id;
+  s[roleId] = { session_id: sid || cur.session_id || null, turns: fresh ? 1 : (cur.turns || 0) + 1, last_at: new Date().toISOString() };
+  saveState(s);
+  console.log(JSON.stringify({ role: roleId, ...s[roleId] }));
+}
+
+async function reply() {
+  const conv = flag("conversation"), roleId = flag("role"), replyTo = flag("reply-to");
+  const text = flag("text") ?? (flag("text-file") ? fs.readFileSync(flag("text-file"), "utf8") : undefined);
+  if (!conv || !roleId || !text || !String(text).trim()) die("reply needs --conversation, --role and --text or --text-file", 64);
+  if (!/^(role|group):[a-z0-9-]+$/.test(conv)) die(`bad conversation id ${conv}`, 64); // lang-regex-ok: id shape
+  const o = org.org();
+  const role = roleById(roleId, o);
+  if (!role) die(`no role ${roleId} on the team`, 3);
+  // The speak gate, before the user sees it (system/speak-gate.md § Live): a
+  // role's answer is a reply, so it is sent as written or as the gate's
+  // correction, never held. Fails open.
+  let body = String(text).trim();
+  let review = null, rewritten = null;
+  try {
+    const { gateOutbound } = await import("../lib/speak-gate-live.mjs");
+    let replyToText = null;
+    try {
+      const q = replyTo
+        ? `/rest/v1/jori_messages?select=content&id=eq.${encodeURIComponent(replyTo)}`
+        : `/rest/v1/jori_messages?select=content&conversation_id=eq.${encodeURIComponent(conv)}&role=eq.user&order=created_at.desc&limit=1`;
+      const p = await rest.request(q);
+      replyToText = p && p[0] ? p[0].content : null;
+    } catch {}
+    // What this role's tools returned this turn, so the gate can see what the answer rests on.
+    let turn = "";
+    try { turn = (await import("../lib/turn-evidence.mjs")).evidenceForSession(); } catch {}
+    const g = await gateOutbound({ message: body, sender: roleId, intent: `role:${roleId}`, channel: "chat", kind: "reply", reply_to_text: replyToText, conversation_id: conv,
+      ...(turn ? { supporting_data: { turn_evidence: turn } } : {}) });
+    if (g.deliver && g.text) body = g.text;
+    if (body !== String(text).trim()) rewritten = String(g.reason || "no reason given");
+    review = g.review;
+  } catch { /* gate unavailable: send as written */ }
+  const row = { role: "assistant", content: body, read: false, conversation_id: conv, sender: roleId, channel: "chat", ...(replyTo ? { reply_to: replyTo } : {}) };
+  const out = await rest.request("/rest/v1/jori_messages", { method: "POST", body: row, prefer: "return=representation" });
+  const id = Array.isArray(out) && out[0] ? out[0].id : null;
+  if (review && id) { const { recordReview } = await import("../lib/speak-gate-live.mjs"); await recordReview(review, id); }
+  // The push names who answered. Fail-open: the message is already in the app.
+  spawnSync(path.join(ROOT, "bin", "jori-notify"), ["--title", org.signature(role), ...(id ? ["--message-id", id] : []), body.slice(0, 300)],
+    { stdio: "ignore", timeout: 30000, env: { ...process.env, JORI_NO_SIGN: "1" } });
+  console.log(JSON.stringify({ id, conversation: conv, sender: roleId }));
+  if (rewritten) {
+    const { rewriteNotice } = await import("../lib/speak-gate-live.mjs");
+    console.log(rewriteNotice(rewritten, body));
+  }
+}
+
+(async () => {
+  try {
+    if (cmd === "prepare") return await prepare(args[1], args[2]);
+    if (cmd === "done") return done(args[1], args[2]);
+    if (cmd === "reply") return await reply();
+    die("usage: role-session prepare|done|reply (see the header)", 64);
+  } catch (e) { die(e.message); }
+})();

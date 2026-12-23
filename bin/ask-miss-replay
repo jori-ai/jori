@@ -1,0 +1,95 @@
+#!/usr/bin/env node
+// ask-miss-replay — nightly baseline for "know before asking" (harness W10f).
+// Design: lib/ask-miss.mjs. Sends nothing; writes data/ask-miss/<date>.jsonl,
+// and each miss becomes an eval case (area asked-question).
+//
+// Usage:
+//   ask-miss-replay run [--n 6] [--hours 36] [--dry]   replay yesterday's questions as of their time
+//   ask-miss-replay stats [--days 7] [--json]          miss rate per asker
+//
+// Must run where `claude -p` can read the Max login (launchd). Asks the
+// allowance brake first (job `ask-miss-replay`). Off: data/.ask-miss-off.
+
+import fs from "node:fs";
+import path from "node:path";
+import { spawn, spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import * as M from "../lib/ask-miss.mjs";
+
+const require = createRequire(import.meta.url);
+const { installTools } = require("../lib/root.cjs");
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const DATA = process.env.ASK_MISS_DATA_DIR || installTools("data");
+const DIR = path.join(DATA, "ask-miss");
+const args = process.argv.slice(2);
+const cmd = args[0] || "stats";
+const opt = (k, d = null) => { const i = args.indexOf(k); return i >= 0 && args[i + 1] ? args[i + 1] : d; };
+const flag = (k) => args.includes(k);
+const readRows = (f) => { try { return fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch { return []; } };
+
+async function messages(sinceIso) {
+  if (process.env.ASK_MISS_MESSAGES_FIXTURE) return JSON.parse(fs.readFileSync(process.env.ASK_MISS_MESSAGES_FIXTURE, "utf8")).filter((r) => r.created_at > sinceIso);
+  try { require("../lib/load-env.js").loadEnv(); } catch { /* env already set */ }
+  const rest = require("../lib/supabase-rest.js");
+  return (await rest.requestAll(`/rest/v1/jori_messages?select=id,role,content,created_at,channel,sender,conversation_id,reply_to,metadata&created_at=gt.${encodeURIComponent(sinceIso)}&order=created_at.asc`)) || [];
+}
+
+function gate(input) {
+  const bin = process.env.ASK_MISS_GATE_BIN || path.join(HERE, "speak-gate.mjs");
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [bin], { env: { ...process.env, SPEAK_GATE_LOG: path.join(DIR, "gate-log.jsonl") } });
+    let so = "";
+    child.stdout.on("data", (d) => { so += d; });
+    child.on("error", () => resolve({ verdict: "error", reason: "spawn" }));
+    child.on("close", () => { try { resolve(JSON.parse(so.trim().split("\n").pop())); } catch { resolve({ verdict: "error", reason: so.slice(0, 200) }); } });
+    child.stdin.end(JSON.stringify(input));
+  });
+}
+
+async function run(nowMs) {
+  if (fs.existsSync(path.join(DATA, ".ask-miss-off"))) return { skipped: "off" };
+  if (process.env.ASK_MISS_NO_BRAKE !== "1") {
+    const r = spawnSync(path.join(HERE, "allowance-brake"), ["check", "ask-miss-replay", "--json"], { encoding: "utf8", timeout: 30_000 });
+    if (r.status === 3) return { held: String(r.stdout || "").trim().slice(0, 200) };
+  }
+  const hours = Number(opt("--hours", String(M.MISS.max_age_h))) || M.MISS.max_age_h;
+  const rows = await messages(new Date(nowMs - hours * 3600e3).toISOString());
+  const already = new Set(fs.existsSync(DIR) ? fs.readdirSync(DIR).filter((n) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(n)).flatMap((n) => readRows(path.join(DIR, n)).map((r) => r.id)) : []);
+  const picked = M.pick(rows.filter((r) => !already.has(r.id) || r.role !== "assistant"), { n: Number(opt("--n", String(M.MISS.per_night))) || M.MISS.per_night });
+  const out = [];
+  for (const c of picked) {
+    const r = await gate(M.gateInput(c));
+    out.push({ id: c.m.id, at: c.m.created_at, asker: c.asker, channel: c.m.channel, sender: c.m.sender, question: String(c.m.content).slice(0, 1500),
+      verdict: r.verdict || "error", research_plan: r.research_plan || null, sources: r.sources || [], reason: String(r.reason || "").slice(0, 300), ms: r.ms || null });
+  }
+  if (!flag("--dry") && out.length) {
+    fs.mkdirSync(DIR, { recursive: true, mode: 0o700 });
+    fs.appendFileSync(path.join(DIR, `${new Date(nowMs).toISOString().slice(0, 10)}.jsonl`), out.map((r) => JSON.stringify(r)).join("\n") + "\n", { mode: 0o600 });
+    try {
+      const { appendCase } = await import("../lib/eval-cases.mjs");
+      for (const r of out.filter(M.isMiss)) {
+        appendCase({ area: "asked-question", source: "ask-miss-replay", input: r.question, jori_did: "asked the owner", right: `answer was on file: ${r.research_plan || r.reason}`, grader: "model", meta: { message_id: r.id, asker: r.asker, at: r.at } });
+      }
+    } catch { /* cases are best-effort */ }
+  }
+  return { candidates: picked.length, replayed: out.length, misses: out.filter(M.isMiss).length, ...(flag("--dry") ? { rows: out } : {}) };
+}
+
+async function main() {
+  const nowMs = Number(process.env.ASK_MISS_NOW_MS) || Date.now();
+  if (cmd === "run") { process.stdout.write(JSON.stringify(await run(nowMs)) + "\n"); return; }
+  if (cmd === "stats") {
+    const days = Number(opt("--days", "7")) || 7;
+    const since = new Date(nowMs - days * 86_400_000).toISOString();
+    const rows = fs.existsSync(DIR) ? fs.readdirSync(DIR).filter((n) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(n)).flatMap((n) => readRows(path.join(DIR, n))).filter((r) => r.at >= since) : [];
+    const s = M.stats(rows);
+    if (flag("--json")) { process.stdout.write(JSON.stringify(s) + "\n"); return; }
+    process.stdout.write(`Know before asking, last ${days} days: ${s.misses} of ${s.replayed} replayed questions were already answered on file (${s.miss_rate ?? "n/a"}%; target under 10%).\n${Object.entries(s.by_asker).map(([k, v]) => `  ${k}: ${v.misses}/${v.replayed}${v.errors ? ` (${v.errors} errors)` : ""}`).join("\n")}\n`);
+    return;
+  }
+  process.stderr.write("usage: ask-miss-replay run|stats\n");
+  process.exitCode = 2;
+}
+
+main().catch((e) => { process.stdout.write(`ask-miss-replay: ${e?.message || e}\n`); });

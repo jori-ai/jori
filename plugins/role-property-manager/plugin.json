@@ -1,0 +1,31 @@
+{
+  "name": "role-property-manager",
+  "title": "Properties (role)",
+  "description": "The Properties role on your team: the homes: stays and leases, property books, locks, devices, maintenance. Owns those jobs, signs what they send, and brings this role's specialty to every one of them.",
+  "version": "1.0.0",
+  "default": "disabled",
+  "requires": {
+    "plugins": [],
+    "bins": [],
+    "commands": [],
+    "env": []
+  },
+  "schedules": [],
+  "launchd": [],
+  "role": {
+    "id": "property-manager",
+    "title": "Properties",
+    "responsibility": "The homes: stays and leases, property books, locks, devices, maintenance.",
+    "jobs": [
+      "stay-calendar",
+      "finance-property-review",
+      "lock-health",
+      "spa-heating-*"
+    ],
+    "intents": [
+      "lock-health",
+      "property"
+    ],
+    "specialization": "specialization.md"
+  }
+}

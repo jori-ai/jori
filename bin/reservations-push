@@ -1,0 +1,73 @@
+#!/usr/bin/env node
+// reservations-push — send the bookings in data/flights.json to the trip app's
+// reservations ingest (lib/reservations-push.mjs). flights-scan-run runs it
+// after every write of flights.json; run it by hand to check what it would do.
+//
+//   reservations-push [--dry-run [--gate]] [--json] [--file <flights.json>] [--sources <id,id>] [--no-review]
+//   (--gate: in a dry run, also ask the speak gate's judge about each chat receipt; nothing is sent)
+//
+// After the push, every incoming plan the ingest created, changed or cancelled
+// something for is reviewed (lib/trip-review.mjs): the trip it went into is
+// checked and one email per plan goes to the user alone. A dry run prints those
+// emails instead. Off unless the config has "review": true (a dry run always
+// prints). --sources limits the review to bookings from those email ids.
+//
+// After a live push that started a trip or created, changed or cancelled a booking,
+// the config's `photos_cmd` (if set) runs once per such trip as `<cmd> --trip <id>`,
+// so the trip's days get their photos. Fail-soft; --no-photos skips it.
+//
+// RESERVATIONS_PUSH_DRY_RUN=1 forces --dry-run (the ingest reports what it
+// would do and writes nothing). Off unless agent/local/config/reservations-push.json
+// has "enabled": true. Exit 0 also when the push failed: the caller is fail-soft;
+// the failure is in the log line (and in --json `ok: false`).
+
+import fs from "node:fs";
+import path from "node:path";
+import { createRequire } from "node:module";
+import { spawnSync } from "node:child_process";
+import { pushReservations, summarize, changedTrips, DEFAULTS } from "../lib/reservations-push.mjs";
+import { reviewAfterPush } from "../lib/trip-review.mjs";
+
+const require = createRequire(import.meta.url);
+const { installRoot } = require("../lib/root.cjs");
+const args = process.argv.slice(2);
+const flag = (f) => args.includes(f);
+const opt = (f) => { const i = args.indexOf(f); return i >= 0 ? args[i + 1] : null; };
+const DRY = flag("--dry-run") || /^(1|true|yes)$/i.test(process.env.RESERVATIONS_PUSH_DRY_RUN || ""); // lang-regex-ok: env flag value
+const FILE = opt("--file") || path.join(installRoot(), "data", "flights.json");
+const log = (m) => console.error(`${new Date().toISOString()} [reservations-push] ${m}`);
+
+let entries = [];
+try { entries = JSON.parse(fs.readFileSync(FILE, "utf8")); } catch (e) { log(`cannot read ${FILE}: ${e.message}`); process.exit(0); }
+
+const out = await pushReservations(entries, { dryRun: DRY, log });
+if (flag("--json")) console.log(JSON.stringify(out, null, 1));
+if (out.skipped && !out.plan) log(out.skipped);
+else if (!out.ok && !out.results) log(`FAILED: ${out.error}`);
+else {
+  const p = out.plan || { send: [], held: [], skipped: [] };
+  log(`${DRY ? "dry run — " : ""}${summarize(out.results)} (${p.send.length} sent, ${p.held.length} held back, ${p.skipped.length} over or cancelled elsewhere)${out.ok ? "" : ` — errors: ${out.error || (out.results || []).filter((r) => !r.ok).map((r) => `${r.title}: ${r.error}`).join("; ")}`}`);
+  for (const t of out.trips_created || []) log(t.error ? `trip not started (${t.id}): ${t.error}` : `${DRY ? "would start" : "started"} trip ${t.id} "${t.name}" ${t.starts} to ${t.ends}, visible to ${(t.visible_to || []).join(", ")}`);
+  for (const [i, r] of (out.results || []).entries()) {
+    if (r.ok && r.action !== "unchanged") log(`  ${r.action}: ${r.id} → ${r.trip_id || "no trip"}${p.send[i]?.trip_id ? "" : " (trip chosen by the ingest)"}`);
+  }
+  if (!flag("--no-review")) {
+    const src = opt("--sources");
+    const judge = DRY && process.argv.includes("--gate") ? (await import("../lib/speak-gate-live.mjs")).judgeDry : null;
+    const mails = await reviewAfterPush(out, { dryRun: DRY, sources: src ? new Set(src.split(",")) : null, log, judge });
+    if (flag("--json")) console.log(JSON.stringify({ reviews: mails }, null, 1));
+  }
+  if (!DRY && !flag("--no-photos")) fillPhotos(changedTrips(out));
+}
+
+function fillPhotos(trips) {
+  const { localConfig } = require("../lib/instance.cjs");
+  const cmd = localConfig("reservations-push", DEFAULTS).photos_cmd;
+  if (!cmd || !trips.length) return;
+  for (const id of trips) {
+    const r = spawnSync(cmd, ["--trip", id], { encoding: "utf8", timeout: 300000 });
+    const lines = `${r.stdout || ""}${r.stderr || ""}`.split("\n").filter((l) => l && !/^(===|from |exit )/.test(l)); // lang-regex-ok: our own wrapper's log lines
+    if (r.error || r.status) log(`photos for ${id} failed: ${r.error?.message || `exit ${r.status}`} ${lines.slice(-2).join(" | ")}`.trim());
+    else log(`photos for ${id}: ${lines.length ? lines.join("; ") : "nothing new"}`);
+  }
+}

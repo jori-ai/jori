@@ -1,0 +1,237 @@
+#!/usr/bin/env node
+// memory-brief — the short, job-scoped slice of long-term memory every
+// background job carries (lib/memory-brief.mjs; system/architecture.md
+// § Memory brief).
+//
+// Usage:
+//   memory-brief build [--force] [--quiet]   rebuild the cache when stale (or always)
+//   memory-brief show <job>                  the block a fresh session would get for <job>
+//   memory-brief render <job>                same, for scripts: prints nothing on any error
+//                                            (agent/scripts/lib/run-ephemeral-opus.sh)
+//   memory-brief ready                       exit 0 when the brief is working (the auto-memory
+//                                            index may be left out), 1 otherwise
+//   memory-brief jobs                        profiles and the jobs they cover
+//   memory-brief stats [--days N] [--json]   injections: how many, how big, how often unchanged
+//   memory-brief audit [--days N] [--json]   how background jobs consulted memory, from the
+//                                            session transcripts: memory tool calls per job,
+//                                            result size, repeats within a day
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  loadConfig, ensureFresh, renderForJob, briefReady, cacheDir, readCache,
+  profileForJob, jobForSource,
+} from "../lib/memory-brief.mjs";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const argv = process.argv.slice(2);
+const cmd = argv[0];
+const flag = (name) => argv.includes(name);
+const opt = (name, dflt) => { const i = argv.indexOf(name); return i >= 0 && argv[i + 1] ? argv[i + 1] : dflt; };
+
+function usage(code = 0) {
+  const text = fs.readFileSync(fileURLToPath(import.meta.url), "utf8").split("\n").filter((l) => l.startsWith("//")).slice(4, 19).map((l) => l.slice(3)).join("\n");
+  (code ? console.error : console.log)(text);
+  process.exit(code);
+}
+
+function readJsonl(file) {
+  try {
+    return fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+  } catch { return []; }
+}
+
+// --- audit: how background sessions consulted memory ------------------------
+// Reads Claude Code's session transcripts for this checkout (every project dir
+// whose name starts with the checkout's), splits each into dispatches (each
+// user text message starts one) and counts the memory tool calls in each.
+// Tool names and CLI names are machine structure, matched as such.
+
+const MEM_MCP = ["recall", "recall_events", "context_search", "episode_search", "episode_get", "episode_list",
+  "wiki_search", "wiki_read", "wiki_associate", "wiki_backlinks", "wiki_list", "wiki_map"];
+const MEM_BIN = ["bin/wiki ", "bin/recall", "bin/episode", "context-search", "work-record find", "work-record show", "memory search", "memory show"];
+
+function projectDirs() {
+  const base = path.join(os.homedir(), ".claude", "projects");
+  const prefix = ROOT.replace(/[/.]/g, "-"); // lang-regex-ok: path → Claude Code project-dir name
+  let names = [];
+  try { names = fs.readdirSync(base); } catch { return []; }
+  return names.filter((n) => n.startsWith(prefix)).map((n) => path.join(base, n));
+}
+
+function jobOfDispatch(text) {
+  // The dispatch text names its playbook path or its job; both are machine
+  // strings the dispatch paths write.
+  const m1 = text.indexOf("jobs/");
+  if (m1 >= 0) {
+    const end = text.indexOf(".md", m1);
+    if (end > m1 && end - m1 < 60) return text.slice(m1 + 5, end).split("/").pop();
+  }
+  const run = text.indexOf("Run the `");
+  if (run >= 0) { const e = text.indexOf("`", run + 9); if (e > run) return text.slice(run + 9, e); }
+  const brief = text.indexOf("<memory-brief job=\"");
+  if (brief >= 0) { const e = text.indexOf("\"", brief + 19); if (e > brief) return text.slice(brief + 19, e); }
+  return "other";
+}
+
+function memKey(block) {
+  const name = String(block.name || "");
+  const short = name.startsWith("mcp__") ? name.split("__").pop() : name;
+  if (name.startsWith("mcp__") && MEM_MCP.includes(short)) return `${short} ${JSON.stringify(block.input || {})}`;
+  if (name === "Bash") {
+    const c = String(block.input?.command || "");
+    if (MEM_BIN.some((b) => c.includes(b))) return `bash ${c.slice(0, 200)}`;
+  }
+  if (name === "Read" && String(block.input?.file_path || "").includes("/memory/")) return `read ${block.input.file_path}`;
+  return null;
+}
+
+function audit(days) {
+  const since = Date.now() - days * 86_400_000;
+  const sinceIso = new Date(since).toISOString();
+  const dispatches = [];
+  for (const dir of projectDirs()) {
+    const tier = dir.includes("ops-light") ? "ops-light" : dir.includes("ops-haiku") ? "ops-haiku" : dir.includes("chat-agent") ? "chat" : dir.includes("ops-agent") ? "ops" : "fork";
+    if (tier === "chat") continue;
+    let files = [];
+    try { files = fs.readdirSync(dir).filter((f) => f.endsWith(".jsonl")).map((f) => path.join(dir, f)); } catch { continue; }
+    for (const f of files) {
+      try { if (fs.statSync(f).mtimeMs < since) continue; } catch { continue; }
+      let cur = null;
+      const pending = new Map();
+      const msgIds = new Set();
+      for (const line of fs.readFileSync(f, "utf8").split("\n")) {
+        if (!line) continue;
+        let o; try { o = JSON.parse(line); } catch { continue; }
+        if ((o.timestamp || "") < sinceIso) continue;
+        if (o.type === "user") {
+          const c = o.message?.content;
+          const blocks = typeof c === "string" ? [{ type: "text", text: c }] : (Array.isArray(c) ? c : []);
+          const texts = [];
+          for (const b of blocks) {
+            if (b.type === "text") texts.push(b.text);
+            if (b.type === "tool_result" && pending.has(b.tool_use_id)) {
+              const cc = b.content;
+              pending.get(b.tool_use_id).chars = typeof cc === "string" ? cc.length : JSON.stringify(cc ?? "").length;
+            }
+          }
+          const t = texts.join("\n");
+          if (t && !o.isMeta && !t.startsWith("<command")) {
+            if (cur) dispatches.push(cur);
+            cur = { tier, job: jobOfDispatch(t), day: (o.timestamp || "").slice(0, 10), calls: [], turns: 0, briefChars: 0 };
+            const bi = t.indexOf("<memory-brief");
+            if (bi >= 0) { const be = t.indexOf("</memory-brief>", bi); cur.briefChars = be > bi ? be - bi : 0; }
+          }
+        } else if (o.type === "assistant" && cur) {
+          const mid = o.message?.id;
+          if (mid && !msgIds.has(mid)) { msgIds.add(mid); cur.turns++; }
+          for (const b of o.message?.content || []) {
+            if (b.type !== "tool_use") continue;
+            const key = memKey(b);
+            if (!key) continue;
+            const rec = { key, tool: key.split(" ")[0], chars: 0 };
+            cur.calls.push(rec);
+            pending.set(b.id, rec);
+          }
+        }
+      }
+      if (cur) dispatches.push(cur);
+    }
+  }
+  const byJob = new Map();
+  const tools = new Map();
+  const perDay = new Map();
+  let calls = 0, chars = 0, brief = 0, briefChars = 0;
+  for (const d of dispatches) {
+    const k = `${d.tier} ${d.job}`;
+    const s = byJob.get(k) || { tier: d.tier, job: d.job, dispatches: 0, with_memory: 0, calls: 0, chars: 0, turns: 0, briefed: 0 };
+    s.dispatches++; s.turns += d.turns;
+    if (d.calls.length) s.with_memory++;
+    if (d.briefChars) { s.briefed++; brief++; briefChars += d.briefChars; }
+    for (const c of d.calls) {
+      s.calls++; s.chars += c.chars; calls++; chars += c.chars;
+      const t = tools.get(c.tool) || { calls: 0, chars: 0 }; t.calls++; t.chars += c.chars; tools.set(c.tool, t);
+      const dk = `${d.day} ${c.key}`;
+      perDay.set(dk, (perDay.get(dk) || { n: 0, chars: c.chars }));
+      perDay.get(dk).n++;
+    }
+    byJob.set(k, s);
+  }
+  let repeats = 0, repeatChars = 0;
+  for (const v of perDay.values()) if (v.n > 1) { repeats += v.n - 1; repeatChars += (v.n - 1) * v.chars; }
+  return {
+    days, dispatches: dispatches.length, memory_calls: calls, result_chars: chars,
+    repeated_same_day: repeats, repeated_chars: repeatChars,
+    briefed_dispatches: brief, brief_chars: briefChars,
+    by_tool: Object.fromEntries([...tools.entries()].sort((a, b) => b[1].chars - a[1].chars)),
+    by_job: [...byJob.values()].sort((a, b) => b.chars - a.chars),
+  };
+}
+
+// --- main -------------------------------------------------------------------
+
+const cfg = loadConfig();
+
+if (!cmd || cmd === "-h" || cmd === "--help") usage(0);
+
+if (cmd === "build") {
+  try {
+    const built = ensureFresh(cfg, { force: flag("--force") });
+    if (!flag("--quiet")) {
+      const profs = Object.keys(built.profiles || {});
+      console.log(`memory brief built ${built.built_at}: answers ${built.shared.answers.length} chars, projects ${built.shared.projects.length} chars, ${profs.length} profiles (${profs.join(", ")}) → ${path.join(cacheDir(), "brief.json")}`);
+    }
+  } catch (e) {
+    if (!flag("--quiet")) console.error(`memory-brief build failed: ${e.message}`);
+    process.exit(1);
+  }
+} else if (cmd === "show" || cmd === "render") {
+  const job = jobForSource(argv[1]);
+  if (!job) { if (cmd === "show") usage(2); process.exit(0); }
+  try {
+    const text = renderForJob(job, { cfg });
+    if (cmd === "show" && !text) console.log(`(no brief for ${job}: profile ${profileForJob(job, cfg) || "none — skipped"})`);
+    else process.stdout.write(text);
+  } catch (e) {
+    if (cmd === "show") { console.error(`memory-brief: ${e.message}`); process.exit(1); }
+  }
+} else if (cmd === "ready") {
+  process.exit(briefReady(cfg) ? 0 : 1);
+} else if (cmd === "jobs") {
+  for (const [name, p] of Object.entries(cfg.profiles || {})) {
+    console.log(`${name}: ${(p.jobs || []).join(", ")}${p.answers === false ? "  (no answers part)" : ""}\n  rules: ids ${(p.ids || []).length}, queries ${(p.queries || []).map((q) => `"${q}"`).join(", ")}`);
+  }
+  console.log(`default (any other job): ${cfg.default_profile}\nskipped: ${(cfg.skip || []).join(", ")}`);
+} else if (cmd === "stats") {
+  const days = Number(opt("--days", 7));
+  const since = Date.now() - days * 86_400_000;
+  const rows = readJsonl(path.join(cacheDir(), "injections.jsonl")).filter((r) => Date.parse(r.ts) >= since);
+  const by = {};
+  for (const r of rows) {
+    const k = r.profile || "?";
+    by[k] ||= { injections: 0, chars: 0, full: 0, unchanged_only: 0 };
+    by[k].injections++; by[k].chars += r.chars || 0;
+    if ((r.sent || []).length) by[k].full++; else by[k].unchanged_only++;
+  }
+  const total = rows.reduce((s, r) => s + (r.chars || 0), 0);
+  const out = { days, injections: rows.length, chars: total, avg_chars: rows.length ? Math.round(total / rows.length) : 0, by_profile: by, built_at: readCache()?.built_at || null };
+  if (flag("--json")) console.log(JSON.stringify(out, null, 2));
+  else {
+    console.log(`last ${days} days: ${out.injections} briefs, ${out.chars} chars (avg ${out.avg_chars}); cache built ${out.built_at || "never"}`);
+    for (const [k, v] of Object.entries(by)) console.log(`  ${k}: ${v.injections} (${v.full} with new parts, ${v.unchanged_only} pointer only), ${v.chars} chars`);
+  }
+} else if (cmd === "audit") {
+  const r = audit(Number(opt("--days", 7)));
+  if (flag("--json")) console.log(JSON.stringify(r, null, 2));
+  else {
+    console.log(`last ${r.days} days, background dispatches: ${r.dispatches}; memory calls ${r.memory_calls}, ${r.result_chars} chars of results (~${Math.round(r.result_chars * 0.3 / 1000)}k tokens); repeated the same day: ${r.repeated_same_day} calls, ${r.repeated_chars} chars; dispatches carrying a brief: ${r.briefed_dispatches} (${r.brief_chars} chars)`);
+    console.log("by tool:");
+    for (const [t, v] of Object.entries(r.by_tool)) console.log(`  ${t.padEnd(16)} ${String(v.calls).padStart(5)} calls ${String(v.chars).padStart(9)} chars`);
+    console.log("by job (most result text first):");
+    for (const s of r.by_job.slice(0, 25)) console.log(`  ${s.tier.padEnd(9)} ${s.job.slice(0, 30).padEnd(30)} dispatches ${String(s.dispatches).padStart(4)}  with memory ${String(s.with_memory).padStart(4)}  calls ${String(s.calls).padStart(4)}  chars ${String(s.chars).padStart(8)}  briefed ${s.briefed}`);
+  }
+} else {
+  usage(2);
+}

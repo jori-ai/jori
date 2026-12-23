@@ -1,0 +1,10 @@
+{
+  "_doc": "lib/headliner.mjs (bin/headliner check) — asked only when a listed artist's name appears as whole words in an event listing that is more than the bare name: is the artist themselves performing? A yes keeps the travel-anywhere exception. Fallback = Haiku with the same instructions.",
+  "threshold": 0.85,
+  "questions": {
+    "in_person": {
+      "type": "boolean",
+      "instructions": "`listing` is the title of a ticketed event, possibly with its performer names, and `artist` is a famous performer whose name appears in it. Is it `artist` themselves performing live at this event? Answer no for a tribute or cover act, a 'music of' or 'songs of' show, a themed party, brunch or club night, a film screening, a lookalike or impersonator, or a different person or thing that only shares the words. A concert or tour title billing the artist is yes."
+    }
+  }
+}

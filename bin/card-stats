@@ -1,0 +1,43 @@
+#!/usr/bin/env node
+// card-stats — the tap-to-answer and decision cards in numbers (lib/card-stats.mjs):
+// per kind, how many were built, kept back before the speak gate, held by the gate,
+// sent to the user and answered. Read-only; for reviews of the cards.
+//
+//   card-stats [--days 14] [--json] [--no-chat]
+//
+// --no-chat skips the jori_messages read (sent/answered then show 0): for a run with
+// no network. Exit 0 always prints something; exit 1 only on a bad argument.
+import { createRequire } from "node:module";
+import { cardStats, formatStats, readJsonl, fetchCards } from "../lib/card-stats.mjs";
+
+const require = createRequire(import.meta.url);
+const { installTools } = require("../lib/root.cjs");
+try { require("../lib/load-env.js").loadEnv(); } catch { /* env may be set */ }
+
+const argv = process.argv.slice(2);
+const arg = (n) => { const i = argv.indexOf(`--${n}`); return i >= 0 ? argv[i + 1] : null; };
+const days = Number(arg("days") || 14);
+if (!Number.isFinite(days) || days <= 0) { console.error("usage: card-stats [--days N] [--json] [--no-chat]"); process.exit(1); }
+
+const until = new Date();
+const since = new Date(until.getTime() - days * 864e5).toISOString();
+// Test seams: JORI_CARD_STATS_GATE_LOG, JORI_CARD_STATS_EVENTS.
+const gateLog = process.env.JORI_CARD_STATS_GATE_LOG || installTools("data", "speak-gate-log.jsonl");
+const eventsLog = process.env.JORI_CARD_STATS_EVENTS || installTools("data", "card-events.jsonl");
+
+let cards = [], replies = [], chatError = null;
+if (!argv.includes("--no-chat")) {
+  try { ({ cards, replies } = await fetchCards(since)); } catch (e) { chatError = String(e?.message || e).slice(0, 200); }
+}
+const s = cardStats({
+  gateRows: readJsonl(gateLog),
+  eventRows: readJsonl(eventsLog),
+  cards, replies, since, until,
+});
+if (chatError) s.chat_error = chatError;
+if (argv.includes("--json")) console.log(JSON.stringify(s, null, 1));
+else {
+  console.log(formatStats(s));
+  if (chatError) console.log(`\n(chat unreadable, sent/answered not counted: ${chatError})`);
+  else if (argv.includes("--no-chat")) console.log("\n(--no-chat: sent/answered not counted)");
+}

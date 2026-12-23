@@ -1,0 +1,48 @@
+#!/bin/sh
+':' //; for n in /opt/homebrew/bin/node /usr/local/bin/node "$(command -v node 2>/dev/null)" "$HOME/.local/bin/node"; do [ -x "$n" ] && exec "$n" "$0" "$@"; done; echo "$0: no node interpreter found" >&2; exit 127
+// monitor-gate — run the model only when a cheap check's output changed (lib/monitor-gate.mjs).
+//
+//   monitor-gate check --key <job> [--timeout 60] -- <command> [args…]
+//       exit 0: run the model (first run, changed, or the command failed: fail open);
+//               prints reason=…, diff=<path>, output=<path>
+//       exit 1: unchanged since the last committed run: skip the model
+//   monitor-gate commit --key <job>     after the job succeeded: the new output becomes the baseline
+//   monitor-gate status --key <job>
+
+import fs from "node:fs";
+import path from "node:path";
+import { createRequire } from "node:module";
+import { check, commit, dirFor, logRun } from "../lib/monitor-gate.mjs";
+
+const require = createRequire(import.meta.url);
+const { installTools } = require("../lib/root.cjs");
+const root = installTools();
+const argv = process.argv.slice(2);
+const sub = argv[0];
+const dd = argv.indexOf("--");
+const opts = dd >= 0 ? argv.slice(1, dd) : argv.slice(1);
+const cmd = dd >= 0 ? argv.slice(dd + 1) : [];
+const flag = (n) => { const i = opts.indexOf(n); return i >= 0 ? opts[i + 1] : null; };
+const key = flag("--key");
+const usage = () => { console.error("usage: monitor-gate check --key <job> [--timeout S] -- <cmd…> | commit --key <job> | status --key <job>"); process.exit(2); };
+if (!key) usage();
+
+if (sub === "check") {
+  if (!cmd.length) usage();
+  const r = check({ root, key, cmd, timeoutS: Number(flag("--timeout")) || 60 });
+  logRun(root, { key, reason: r.reason, error: r.error });
+  console.log(`reason=${r.reason}`);
+  if (r.diff) console.log(`diff=${r.diff}`);
+  if (r.output) console.log(`output=${r.output}`);
+  if (r.error) console.error(`monitor-gate: the check failed (${r.error}); running the job anyway`);
+  process.exitCode = r.run ? 0 : 1;
+} else if (sub === "commit") {
+  const ok = commit({ root, key });
+  logRun(root, { key, committed: ok });
+  console.log(ok ? "committed" : "nothing staged");
+} else if (sub === "status") {
+  const dir = dirFor(root, key);
+  for (const f of ["committed.json", "staged.json"]) {
+    try { console.log(`${f}: ${fs.readFileSync(path.join(dir, f), "utf8").trim()}`); } catch { console.log(`${f}: (none)`); }
+  }
+} else usage();

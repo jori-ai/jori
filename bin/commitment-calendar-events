@@ -1,0 +1,19 @@
+#!/usr/bin/env node
+// commitment-calendar-events — `gog calendar list|events …` across every
+// calendar that holds the owner's commitments (primary + the local `calendar`
+// config's `conflict_calendars`), printed as ONE merged list in the shape gog
+// prints. For Python and shell readers; JS readers use lib/commitment-calendars.cjs.
+//
+//   commitment-calendar-events <gog binary> calendar list --json --from … --to …
+//
+// Exit status and stderr are primary's (so "calendar unreadable" handling is
+// unchanged). See lib/commitment-calendars.cjs for the rules.
+"use strict";
+const path = require("node:path");
+const { readAcross } = require(path.join(__dirname, "..", "lib", "commitment-calendars.cjs"));
+const [gog, ...args] = process.argv.slice(2);
+if (!gog || !args.length) { process.stderr.write("usage: commitment-calendar-events <gog> calendar list|events [args…]\n"); process.exit(2); }
+const r = readAcross(gog, args);
+if (r.stderr) process.stderr.write(r.stderr);
+if (r.stdout) process.stdout.write(r.stdout);
+process.exit(r.error ? 1 : (r.status ?? 1));

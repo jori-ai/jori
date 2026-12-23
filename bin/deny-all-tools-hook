@@ -1,0 +1,8 @@
+#!/bin/sh
+# deny-all-tools-hook — a PreToolUse hook that refuses every tool call.
+# Used by review forks (lib/chat-turn-review.mjs): their tools stay listed, so
+# the request prefix matches the live session's and reads its prompt cache,
+# but nothing in a fork may act. Exit 2 = block; stderr goes back to the model.
+cat >/dev/null
+echo "Tools are off in this review fork. Answer in text only." >&2
+exit 2

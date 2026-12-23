@@ -1,0 +1,16 @@
+{
+  "name": "card-benefits",
+  "title": "Card benefits",
+  "description": "Tracks every credit and perk your credit cards give you, month by month, from your bank transactions: what you used, what is still open and its last safe day, and what you lost. A page shows each card's score against its fee; nothing is estimated.",
+  "version": "0.1.0",
+  "default": "disabled",
+  "requires": { "plugins": ["finance"], "bins": [], "commands": [], "env": ["SUPABASE_SERVICE_ROLE_KEY"] },
+  "config": { "name": "card-benefits", "schedules": false },
+  "settings": [],
+  "schedules": [
+    { "label": "card-benefits-sync", "cron": "7,37 * * * *", "run": "{node} bin/card-benefits sync --if-changed", "log": "agent/logs/card-benefits.log" }
+  ],
+  "provides_bins": ["card-benefits"],
+  "pages": { "module": "web/routes.mjs", "title": "Card benefits", "hostname": "benefits" },
+  "jobs": {}
+}

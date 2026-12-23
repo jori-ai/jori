@@ -1,0 +1,140 @@
+#!/usr/bin/env node
+// hotel-compare — Hotel prices and card credits (plugins/hotel-compare).
+//
+// The arithmetic half of jobs/hotel-compare.md. The agent reads prices; this
+// decides which card credits each price earns, ranks the options, and, for
+// several stays at once, spends every credit only once.
+//
+// Usage:
+//   hotel-compare settings
+//   hotel-compare credits                 what is left of each credit
+//   hotel-compare rank < stays.json       (or --file stays.json)
+// Input: { "today"?: "YYYY-MM-DD", "stays": [{ "name", "nights", "options": [
+//   { "source", "room", "total", "prepaid", "refundable", "cancel_by", "breakfast",
+//     "brand", "programs": [], "points", "perks", "perks_value", "current", "sunk" }] }] }
+// total: US dollars for the whole stay, taxes included. current: the booking the
+// user already holds. sunk: it cannot be refunded, so every other option costs its total on top.
+// perks_value: dollars the user would otherwise spend (breakfast, a hotel credit).
+"use strict";
+const fs = require("node:fs");
+const path = require("node:path");
+const { execFileSync } = require("node:child_process");
+const ROOT = path.join(__dirname, "..", "..", "..");
+const { localConfig } = require(path.join(ROOT, "lib", "instance.cjs"));
+const DEFAULTS = require("../config.defaults.json");
+
+const MAX_PLANS = 200000;
+const cents = (n) => Math.round(n * 100) / 100;
+const daysTo = (a, b) => Math.round((Date.parse(b) - Date.parse(a)) / 86400000);
+
+/** Does this price earn this credit? */
+function earns(credit, option, nights) {
+  if (option.current) return false; // already booked: nothing new is charged
+  if (credit.source !== option.source) return false;
+  if (credit.prepaid && !option.prepaid) return false;
+  if (nights < (credit.min_nights || 1)) return false;
+  if (credit.programs?.length && !credit.programs.some((p) => (option.programs || []).includes(p))) return false;
+  if (credit.brands?.length && !credit.brands.some((b) => b.toLowerCase() === String(option.brand || "").toLowerCase())) return false;
+  return true;
+}
+
+/** Cost of one option given what is left of each credit. Pure: `left` is not changed. */
+function price(option, stay, cfg, left, today) {
+  let due = option.total;
+  let held = 0; // ranking only: the part of a long-dated credit kept for a later stay
+  const used = [];
+  for (const c of cfg.credits) {
+    const l = left[c.id];
+    if (!l || l.left <= 0 || (l.ends && l.ends < today) || !earns(c, option, stay.nights)) continue;
+    const amount = cents(Math.min(l.left, c.per_stay || Infinity, due));
+    if (amount <= 0) continue;
+    due = cents(due - amount);
+    const expiring = Boolean(l.ends) && daysTo(today, l.ends) <= cfg.expiring_days;
+    if (!expiring) held += amount * (1 - cfg.later_value);
+    used.push({ id: c.id, card: c.card, amount, left_after: cents(l.left - amount), ends: l.ends || null, expiring, timing: c.timing || null });
+  }
+  const sunk = option.current ? 0 : (stay.options.find((o) => o.current && o.sunk)?.total || 0);
+  const net = cents(due + sunk);
+  return { ...option, credits: used, net, score: cents(net + held - (option.perks_value || 0)) };
+}
+
+function validate(stays) {
+  if (!Array.isArray(stays) || !stays.length) throw new Error("no stays given");
+  for (const s of stays) {
+    if (!(Number.isInteger(s.nights) && s.nights > 0)) throw new Error(`${s.name}: nights must be a whole number`);
+    if (!s.options?.length) throw new Error(`${s.name}: no options`);
+    for (const o of s.options) if (!(Number.isFinite(o.total) && o.total > 0)) throw new Error(`${s.name}: "${o.source}" has no dollar total`);
+    if (s.options.filter((o) => o.current).length > 1) throw new Error(`${s.name}: more than one current booking`);
+  }
+}
+
+/** Every stay ranked on its own, then the best set of choices with each credit spent once. */
+function rank(stays, cfg, left, today) {
+  validate(stays);
+  const plans = stays.reduce((n, s) => n * s.options.length, 1);
+  if (plans > MAX_PLANS) throw new Error(`${plans} combinations: pass fewer options per stay`);
+  const ranked = stays.map((s) => ({
+    name: s.name, nights: s.nights,
+    options: s.options.map((o) => price(o, s, cfg, left, today)).sort((a, b) => a.score - b.score),
+  }));
+  let best = null;
+  const walk = (i, bal, picks, score) => {
+    if (i === stays.length) {
+      if (!best || score < best.score - 0.005) best = { score, picks, bal };
+      return;
+    }
+    for (const o of stays[i].options) {
+      const p = price(o, stays[i], cfg, bal, today);
+      const next = { ...bal };
+      for (const u of p.credits) next[u.id] = { ...next[u.id], left: u.left_after };
+      // Changing a booking is work: it has to save at least switch_min.
+      const friction = !o.current && stays[i].options.some((x) => x.current) ? cfg.switch_min : 0;
+      walk(i + 1, next, [...picks, p], score + p.score + friction);
+    }
+  };
+  walk(0, left, [], 0);
+  return {
+    today, stays: ranked,
+    plan: best.picks.map((p, i) => {
+      const cur = stays[i].options.find((o) => o.current);
+      return { stay: stays[i].name, action: p.current ? "keep" : cur ? "switch" : "book", pick: p, saves: cur ? cents(cur.total - p.net) : null };
+    }),
+    credits_left: Object.fromEntries(Object.entries(best.bal).map(([k, v]) => [k, v.left])),
+  };
+}
+
+/** What is left of each configured credit; unknown counts as 0, never as full. */
+function balances(cfg) {
+  if (!cfg.credits_command?.length) return {};
+  const [cmd, ...args] = cfg.credits_command;
+  const rows = JSON.parse(execFileSync(cmd, args, { cwd: ROOT, encoding: "utf8", input: "{}", timeout: 60000 }));
+  return Object.fromEntries(rows.map((r) => [r.id, { left: Number(r.left) || 0, ends: r.ends || null }]));
+}
+
+function main(argv) {
+  const cfg = localConfig("hotel-compare", DEFAULTS);
+  let out;
+  try {
+    if (argv[0] === "settings") out = cfg;
+    else if (argv[0] === "credits") {
+      const b = balances(cfg);
+      out = cfg.credits.map((c) => ({ ...c, left: b[c.id]?.left ?? 0, ends: b[c.id]?.ends ?? null, known: Boolean(b[c.id]) }));
+    } else if (argv[0] === "rank") {
+      const i = argv.indexOf("--file");
+      const input = JSON.parse(fs.readFileSync(i > 0 ? argv[i + 1] : 0, "utf8"));
+      const today = input.today || new Intl.DateTimeFormat("en-CA").format(new Date());
+      out = rank(input.stays, cfg, balances(cfg), today);
+    } else {
+      process.stderr.write("usage: hotel-compare settings | credits | rank [--file stays.json]\n");
+      return 2;
+    }
+  } catch (e) {
+    process.stderr.write(`hotel-compare: ${e.message}\n`);
+    return 1;
+  }
+  process.stdout.write(JSON.stringify(out, null, 2) + "\n");
+  return 0;
+}
+
+if (require.main === module) process.exitCode = main(process.argv.slice(2));
+module.exports = { rank, price, earns, DEFAULTS };

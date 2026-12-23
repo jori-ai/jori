@@ -1,0 +1,149 @@
+#!/bin/bash
+# build-request — queue a "build this in Jori" request for an ephemeral Opus agent.
+#
+# WHY. A build asked for in chat used to be written by the chat agent itself
+# or POSTed to the ops supervisor, both on the lighter model. Builds belong on
+# the strongest model ($JORI_MODEL_OPUS). This is the chat
+# side of that: the chat agent calls it and ends its turn; launchd
+# (ai.claude.chat-build, QueueDirectories on the pending dir) notices the new
+# file and runs agent/scripts/trigger-chat-build.sh, which runs
+# jobs/chat-build.md on $JORI_MODEL_OPUS. The result comes back to the chat
+# channel when the build finishes.
+#
+# A FILE, NOT A DIRECT SPAWN: a `claude -p` has to start inside the GUI login
+# session to unlock the Max keychain (see lib/run-ephemeral-opus.sh), and a
+# queue file is what lets launchd own the run — it outlives a chat supervisor
+# restart, and builds run one at a time.
+#
+# Usage:
+#   build-request [--size small|large] [--model opus|sonnet|haiku] [--effort low|medium|high|xhigh|max] [--repo <dir> [--record <work record id>]] "<the full spec, written so it stands alone>"
+#   build-request status            # last 10 requests and where each one is
+#
+# --size (the chat agent's judgment, a model's call, never inferred here):
+#   small  a contained change to existing behaviour: a schedule, a threshold,
+#          a wording, a config value, a one- or two-file fix. Builds on the
+#          Sonnet id at high effort.
+#   large  (default) anything else: a new capability, job or channel, a change
+#          across components, or anything touching money, auth, the supervisors
+#          or the improvement pipeline. Builds on the Opus id at xhigh.
+#
+# --model / --effort: only when the user named them for this build in their own
+#   words ("run it on Opus, high"). The run uses them instead of the size's
+#   default, and the allowance governor does not step it down to a cheaper model;
+#   it can still hold the build when the week would run out (the user is then
+#   asked on its card, as for any build).
+# --repo: the change is to another of the user's own repositories, not to Jori
+#   (a sheet, a script, a site another session made and committed there). It must
+#   be a git checkout under one of the projects settings' `repo_roots`. The build
+#   runs inside it and lands as a branch and a draft pull request unless the work
+#   record says otherwise (jobs/chat-build.md § Another repository).
+# --record: the work record (bin/work-record) of the earlier work being changed;
+#   its "How to change it" section says where the sources are, how to rebuild
+#   and how a change may land.
+#
+# build-request --help (-h) prints the usage and queues nothing. Any other
+# word that starts with a dash is refused (exit 64) rather than queued as a
+# spec: on 2026-12-06 `build-request --help` was taken as the spec "--help" and
+# an Opus build ran on it. A spec that really starts with a dash goes after
+# `--`.
+#
+# Prints the request id. Exit 64 on bad usage.
+
+set -uo pipefail
+
+source "$(dirname "$0")/../agent/scripts/lib/root.sh"
+Q="$JORI_INSTALL/data/build-queue"
+MAX_CHARS=6000
+
+USAGE='usage: build-request [--size small|large] [--model opus|sonnet|haiku] [--effort low|medium|high|xhigh|max] [--repo <dir> [--record <work id>]] "<spec>" | build-request status'
+case "${1:-}" in
+  -h|--help|help) echo "$USAGE"; exit 0 ;;
+esac
+
+if [ "${1:-}" = "status" ]; then
+  for state in pending held running done failed; do
+    [ -d "$Q/$state" ] || continue
+    for f in "$Q/$state"/*.json; do
+      [ -e "$f" ] || continue
+      id="$(basename "$f" .json)"
+      spec="$(node -e 'try{process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).spec).replace(/\s+/g," ").slice(0,90))}catch{}' "$f" 2>/dev/null)"
+      echo "$id [$state] $spec"
+    done
+  done | sort -r | head -10
+  exit 0
+fi
+
+SIZE="large"; REPO=""; RECORD=""; MODEL=""; EFFORT=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --size)
+      case "${2:-}" in small|large) SIZE="$2" ;; *) echo 'build-request: --size is small or large' >&2; exit 64 ;; esac
+      shift 2 ;;
+    --model)
+      case "${2:-}" in opus|sonnet|haiku) MODEL="$2" ;; *) echo 'build-request: --model is opus, sonnet or haiku' >&2; exit 64 ;; esac
+      shift 2 ;;
+    --effort)
+      case "${2:-}" in low|medium|high|xhigh|max) EFFORT="$2" ;; *) echo 'build-request: --effort is low, medium, high, xhigh or max' >&2; exit 64 ;; esac
+      shift 2 ;;
+    --repo) REPO="${2:-}"; shift 2 ;;
+    --record) RECORD="${2:-}"; shift 2 ;;
+    -h|--help) echo "$USAGE"; exit 0 ;;
+    --) shift; break ;;
+    -?*) echo "build-request: unknown option $1 (the spec is plain text; put it after -- if it starts with a dash)" >&2; echo "$USAGE" >&2; exit 64 ;;
+    *) break ;;
+  esac
+done
+if [ -n "$RECORD" ] && [ -z "$REPO" ]; then
+  echo 'build-request: --record goes with --repo (a change to Jori itself needs no record)' >&2; exit 64
+fi
+if [ -n "$RECORD" ] && ! printf '%s' "$RECORD" | grep -Eq '^work_[A-Za-z0-9_-]+$'; then
+  echo "build-request: --record takes a work record id (work_<date>_<slug>), got: $RECORD" >&2; exit 64
+fi
+if [ -n "$REPO" ]; then
+  # One of the user's own checkouts, under a configured repo root, and not Jori.
+  REPO="$(node -e '
+    const fs = require("fs"), path = require("path"), os = require("os");
+    const [repo, cfgFile, jori] = process.argv.slice(1);
+    const tilde = (p) => p.replace(/^~(?=$|\/)/, os.homedir());
+    let roots = [];
+    try { roots = JSON.parse(fs.readFileSync(cfgFile, "utf8")).repo_roots || []; } catch {}
+    let real;
+    try { real = fs.realpathSync(path.resolve(tilde(repo))); } catch { console.error(`no such folder: ${repo}`); process.exit(2); }
+    if (!roots.length) { console.error("no repo_roots in the projects settings: another repository cannot be built in"); process.exit(2); }
+    const inRoot = roots.some((r) => { try { const rr = fs.realpathSync(tilde(r)); return real.startsWith(rr + path.sep); } catch { return false; } });
+    if (!inRoot) { console.error(`${real} is not under the projects repo_roots (${roots.join(", ")})`); process.exit(2); }
+    for (const jr of jori.split("\n")) {
+      let j = ""; try { j = fs.realpathSync(jr); } catch {}
+      if (j && (real === j || real.startsWith(j + path.sep))) { console.error("that is Jori itself: queue the build without --repo"); process.exit(2); }
+    }
+    process.stdout.write(real);
+  ' "$REPO" "$JORI_INSTALL_TOOLS/agent/local/config/projects.json" "$JORI_INSTALL"$'\n'"$JORI_ROOT"$'\n'"$(cd "$(dirname "$0")/.." && pwd)")" || { echo "build-request: --repo refused" >&2; exit 64; }
+  if ! git -C "$REPO" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    echo "build-request: $REPO is not a git checkout" >&2; exit 64
+  fi
+fi
+SPEC="${1:-}"
+if [ -z "${SPEC// /}" ]; then
+  echo "$USAGE" >&2
+  exit 64
+fi
+if [ "${#SPEC}" -gt "$MAX_CHARS" ]; then
+  echo "build-request: spec too long (${#SPEC} > $MAX_CHARS chars) — write a brief, not a document" >&2
+  exit 64
+fi
+
+mkdir -p "$Q/pending" "$Q/running" "$Q/done" "$Q/failed" "$Q/results"
+ID="$(date +%Y%m%d-%H%M%S)-$$"
+TMP="$Q/.$ID.json"
+node -e '
+  const [id, spec, size, repo, record, model, effort] = process.argv.slice(1);
+  const req = { id, spec, size, source: "chat", requested_at: new Date().toISOString() };
+  if (model) req.model = model;
+  if (effort) req.effort = effort;
+  if (repo) req.repo = repo;
+  if (record) req.record = record;
+  process.stdout.write(JSON.stringify(req, null, 2));
+' "$ID" "$SPEC" "$SIZE" "$REPO" "$RECORD" "$MODEL" "$EFFORT" > "$TMP" || { rm -f "$TMP"; echo "build-request: could not write the request" >&2; exit 1; }
+# Rename into place last, so launchd never sees a half-written file.
+mv "$TMP" "$Q/pending/$ID.json"
+echo "$ID"

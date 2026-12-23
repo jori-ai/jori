@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  city-events — launchd user agent, daily at 07:40 (StartCalendarInterval).
+  It carries its own schedule because a crontab write can hang on macOS
+  (a privacy prompt); a cron kick through trigger-city-events.sh as well is
+  harmless: a second kick while it runs is a no-op.
+  Off unless agent/local/config/city-events.json exists.
+
+  The schedule stays in cron: agent/scripts/trigger-city-events.sh kicks
+  this agent, handing the run to the GUI session, because bin/city-events
+  makes `claude -p` calls on the Max subscription (lib/max-judge.js) and only
+  the GUI session can unlock the keychain holding that credential.
+
+  Install:
+    agent/launch-agents/install.sh ai.claude.city-events
+  Run once, now:
+    launchctl kickstart gui/$(id -u)/ai.claude.city-events
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>ai.claude.city-events</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__JORI_TOOLS__/bin/cron-run</string>
+        <string>--label</string>
+        <string>city-events</string>
+        <string>--</string>
+        <string>/bin/bash</string>
+        <string>-c</string>
+        <string>__JORI_TOOLS__/bin/city-events tick &gt;&gt; __JORI_TOOLS__/logs/city-events.log 2&gt;&amp;1</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>__HOME__</string>
+        <key>PATH</key>
+        <string>__HOME__/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:__JORI_TOOLS__/bin</string>
+        <key>LANG</key>
+        <string>en_US.UTF-8</string>
+    </dict>
+    <key>WorkingDirectory</key>
+    <string>__JORI_TOOLS__</string>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>7</integer>
+        <key>Minute</key>
+        <integer>40</integer>
+    </dict>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>KeepAlive</key>
+    <false/>
+    <key>StandardOutPath</key>
+    <string>__JORI_TOOLS__/data/logs/city-events-launchd.log</string>
+    <key>StandardErrorPath</key>
+    <string>__JORI_TOOLS__/data/logs/city-events-launchd.log</string>
+</dict>
+</plist>

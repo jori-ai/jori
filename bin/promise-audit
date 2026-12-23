@@ -1,0 +1,203 @@
+#!/usr/bin/env node
+// promise-audit — shadow audit of Jori's own promises (harness W3).
+// Design and steps: lib/promise-audit.mjs. Writes only data/promise-audit/.
+//
+// Usage:
+//   promise-audit run [--dry] [--since ISO]   find uncovered promises since the watermark, then recheck due ones
+//   promise-audit recheck [--dry]             only the day-later "was it kept?" pass
+//   promise-audit stats [--days 7] [--json]   counts for the weekly review
+//   promise-audit list [--days 7]             the uncovered rows with their verdicts
+//
+// Exit 0 always for run/recheck (a reporting job is never a caller's failure);
+// failures go to data/promise-audit/runs.jsonl, never to a channel.
+
+import fs from "node:fs";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
+import * as A from "../lib/promise-audit.mjs";
+
+const require = createRequire(import.meta.url);
+const { installTools } = require("../lib/root.cjs");
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const DATA = process.env.PROMISE_AUDIT_DATA_DIR || installTools("data");
+const D = A.dirs(DATA);
+const args = process.argv.slice(2);
+const cmd = args[0] || "stats";
+const flag = (k) => args.includes(k);
+const opt = (k, d = null) => { const i = args.indexOf(k); return i >= 0 && args[i + 1] ? args[i + 1] : d; };
+const dry = flag("--dry");
+
+function names() {
+  try {
+    const inst = require("../lib/instance.cjs");
+    const owner = inst.instance().owner_name || "the owner";
+    return { assistant: inst.assistantName(), owner: owner.charAt(0).toUpperCase() + owner.slice(1) };
+  } catch { return { assistant: "Jori", owner: "the owner" }; }
+}
+
+async function model(prompt) {
+  if (process.env.PROMISE_AUDIT_MODEL_FIXTURE) {
+    // Tests: a JSON file of answers, consumed in order.
+    const f = process.env.PROMISE_AUDIT_MODEL_FIXTURE;
+    const list = JSON.parse(fs.readFileSync(f, "utf8"));
+    const next = list.shift();
+    fs.writeFileSync(f, JSON.stringify(list));
+    return next ?? null;
+  }
+  const { runToollessDetailed } = await import("../lib/jev-claude.mjs");
+  const { extractJsonObject } = await import("../lib/extract-json.mjs");
+  const { MODELS } = require("../lib/models.cjs");
+  // The allowance brake may step this run down (brakeHolds sets STEP).
+  const { out, error } = await runToollessDetailed({ model: STEP.model || MODELS.sonnet, prompt, timeoutMs: 180_000, effort: STEP.effort || "low" });
+  if (error) throw new Error(`model ${error.kind}`);
+  return extractJsonObject(out);
+}
+
+async function rest(q) {
+  if (process.env.PROMISE_AUDIT_MESSAGES_FIXTURE) {
+    const rows = JSON.parse(fs.readFileSync(process.env.PROMISE_AUDIT_MESSAGES_FIXTURE, "utf8"));
+    const since = /created_at=gt\.([^&]+)/.exec(q); // lang-regex-ok: our own query string
+    const conv = /conversation_id=eq\.([^&]+)/.exec(q); // lang-regex-ok: our own query string
+    const role = /role=eq\.([^&]+)/.exec(q); // lang-regex-ok: our own query string
+    return rows.filter((r) => (!since || r.created_at > decodeURIComponent(since[1]))
+      && (!conv || r.conversation_id === decodeURIComponent(conv[1])) && (!role || r.role === role[1]))
+      .sort((a, b) => a.created_at.localeCompare(b.created_at));
+  }
+  const r = require("../lib/supabase-rest.js");
+  return r.request(q, { timeoutMs: 20_000 });
+}
+
+function ledgerTasks() {
+  try {
+    const T = require("../plugins/projects/lib/project-tasks.js");
+    return Object.values(T.load().tasks || {});
+  } catch { return []; }
+}
+async function watchRules() {
+  if (process.env.PROMISE_AUDIT_NO_WATCHES === "1") return [];
+  try { const W = await import("../lib/watches.mjs"); return W.listRules({ all: true }); } catch { return []; }
+}
+
+/** A cheaper model the allowance brake chose for this run ({model, effort}), when it stepped down. */
+const STEP = { model: null, effort: null };
+
+function brakeHolds() {
+  if (process.env.PROMISE_AUDIT_NO_BRAKE === "1") return null;
+  try {
+    const r = spawnSync(path.join(HERE, "allowance-brake"), ["check", "promise-audit", "--tier", "sonnet", "--json"], { encoding: "utf8", timeout: 30_000 });
+    if (r.status === 4) { try { const j = JSON.parse(String(r.stdout).trim().split("\n").pop()); STEP.model = j.model || null; STEP.effort = j.effort || null; } catch { /* the usual model */ } }
+    return r.status === 3 ? (String(r.stdout || "").trim().slice(0, 200) || "held") : null;
+  } catch { return null; }
+}
+
+const logRun = (row) => { try { A.appendRows(D.log, [{ at: new Date().toISOString(), ...row }]); } catch { /* quiet */ } };
+const dayFile = (iso) => path.join(D.dir, `${iso.slice(0, 10)}.jsonl`);
+const allRows = () => { try { return fs.readdirSync(D.dir).filter((n) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(n)).sort().flatMap((n) => A.readRows(path.join(D.dir, n))); } catch { return []; } };
+
+async function find(nowMs) {
+  const st = A.readState(D.state);
+  const since = opt("--since") || st.through || new Date(nowMs - A.AUDIT.first_days * 86_400_000).toISOString();
+  const msgs = (await rest(`/rest/v1/jori_messages?select=id,content,created_at,channel,conversation_id&role=eq.assistant&created_at=gt.${encodeURIComponent(since)}&order=created_at.asc&limit=${A.AUDIT.max_messages}`)) || [];
+  const bs = A.batches(msgs);
+  const n = names();
+  const found = [];
+  let through = since;
+  for (const b of bs) {
+    const raw = await model(A.extractPrompt(b, n));
+    if (raw === null || raw === undefined) throw new Error("no model answer");
+    found.push(...A.validCommitments(raw, b));
+    through = b.at(-1).created_at; // only a batch that was read moves the watermark
+  }
+  const tasks = ledgerTasks();
+  const watches = await watchRules();
+  const rows = [];
+  let covered = 0;
+  for (const c of found) {
+    const cover = A.coverFor(c, { tasks, watches });
+    if (cover) { covered++; continue; }
+    rows.push({ id: A.rowId(c), ...c, found_at: new Date(nowMs).toISOString() });
+  }
+  if (!dry) {
+    const seen = new Set(allRows().map((r) => r.id));
+    const fresh = rows.filter((r) => !seen.has(r.id));
+    const byDay = new Map();
+    for (const r of fresh) { const f = dayFile(r.created_at); if (!byDay.has(f)) byDay.set(f, []); byDay.get(f).push(r); }
+    for (const [f, list] of byDay) A.appendRows(f, list);
+    if (msgs.length) A.writeState(D.state, { ...st, through, last_run: new Date(nowMs).toISOString() });
+  }
+  return { messages: msgs.length, batches: bs.length, commitments: found.length, covered, uncovered: rows.length, through, rows: dry ? rows : undefined };
+}
+
+function oneLine(s, n = 300) { return String(s || "").split("\n").map((x) => x.trim()).filter(Boolean).join(" / ").slice(0, n); }
+
+async function evidenceFor(row, nowMs) {
+  const parts = [];
+  try {
+    if (row.conversation_id) {
+      const later = (await rest(`/rest/v1/jori_messages?select=role,content,created_at&conversation_id=eq.${encodeURIComponent(row.conversation_id)}&created_at=gt.${encodeURIComponent(row.created_at)}&order=created_at.asc&limit=40`)) || [];
+      if (later.length) parts.push(`## Later in that conversation\n${later.map((m) => `- [${m.created_at}] ${m.role}: ${oneLine(m.content)}`).join("\n")}`);
+    }
+  } catch { /* fail-open */ }
+  try {
+    const t0 = Date.parse(row.created_at);
+    const sent = A.readRows(process.env.PROMISE_AUDIT_SENT_LOG || path.join(DATA, "email-sent.jsonl"))
+      .filter((e) => { const t = Date.parse(e.ts || ""); return t > t0 && t <= nowMs; }).slice(-15);
+    if (sent.length) parts.push(`## Sent mail since\n${sent.map((e) => `- [${e.ts}] to ${e.to || "?"} "${oneLine(e.subject, 100)}": ${oneLine(e.text, 200)}`).join("\n")}`);
+    const closed = ledgerTasks().filter((t) => Date.parse(t.closed_at || "") > t0).slice(-20);
+    if (closed.length) parts.push(`## Task list items closed since\n${closed.map((t) => `- [${t.closed_at}] ${t.status}: ${oneLine(t.title, 120)}${t.close_note ? ` (${oneLine(t.close_note, 120)})` : ""}`).join("\n")}`);
+  } catch { /* fail-open */ }
+  return parts.join("\n\n") || "(nothing found after it)";
+}
+
+async function recheck(nowMs) {
+  const due = A.dueForRecheck(allRows(), A.readRows(D.verdicts), nowMs);
+  const n = names();
+  const out = [];
+  for (const row of due) {
+    const ev = await evidenceFor(row, nowMs);
+    let raw;
+    try { raw = await model(A.recheckPrompt(row, ev, n)); } catch (e) { logRun({ cmd: "recheck", error: String(e.message || e).slice(0, 120), id: row.id }); break; }
+    out.push({ id: row.id, at: new Date(nowMs).toISOString(), ...A.validVerdict(raw, ev) });
+  }
+  if (!dry) A.appendRows(D.verdicts, out);
+  return { due: due.length, judged: out.length, verdicts: dry ? out : undefined };
+}
+
+async function main() {
+  const nowMs = Number(process.env.PROMISE_AUDIT_NOW_MS) || Date.now();
+  if (cmd === "run" || cmd === "recheck") {
+    if (fs.existsSync(D.off)) { process.stdout.write("promise-audit: off\n"); return; }
+    const held = brakeHolds();
+    if (held) { logRun({ cmd, held }); process.stdout.write(`promise-audit: held by the allowance brake\n`); return; }
+    const res = {};
+    if (cmd === "run") {
+      try { res.find = await find(nowMs); } catch (e) { res.find = { error: String(e.message || e).slice(0, 160) }; }
+    }
+    try { res.recheck = await recheck(nowMs); } catch (e) { res.recheck = { error: String(e.message || e).slice(0, 160) }; }
+    if (!dry) logRun({ cmd, ...(res.find || {}), rows: undefined, recheck: res.recheck && { due: res.recheck.due, judged: res.recheck.judged, error: res.recheck.error } });
+    process.stdout.write(JSON.stringify(res) + "\n");
+    return;
+  }
+  const days = Number(opt("--days", "7")) || 7;
+  const sinceMs = nowMs - days * 86_400_000;
+  if (cmd === "stats") {
+    const s = A.stats({ rows: allRows(), verdicts: A.readRows(D.verdicts), runs: A.readRows(D.log), sinceMs });
+    if (flag("--json")) { process.stdout.write(JSON.stringify(s) + "\n"); return; }
+    process.stdout.write(`Promise audit, last ${days} days (shadow): ${s.messages} messages read, ${s.commitments} promises, ${s.covered} covered by a task or watch, ${s.uncovered} uncovered. Rechecked ${s.rechecked}: ${s.kept_untracked} kept anyway, ${s.dropped} dropped, ${s.unclear} unclear.\n`);
+    return;
+  }
+  if (cmd === "list") {
+    const v = new Map(A.readRows(D.verdicts).map((x) => [x.id, x]));
+    for (const r of allRows().filter((x) => Date.parse(x.created_at) >= sinceMs)) {
+      const verdict = v.get(r.id);
+      process.stdout.write(`${r.created_at.slice(0, 16)}  ${verdict ? verdict.verdict.padEnd(14) : "pending".padEnd(14)} ${r.what}  "${oneLine(r.quote, 120)}"\n`);
+    }
+    return;
+  }
+  process.stderr.write("usage: promise-audit run|recheck|stats|list [--dry] [--since ISO] [--days N] [--json]\n");
+  process.exitCode = 2;
+}
+
+main().catch((e) => { logRun({ cmd, error: String(e?.message || e).slice(0, 160) }); process.stdout.write(`promise-audit: ${e?.message || e}\n`); });

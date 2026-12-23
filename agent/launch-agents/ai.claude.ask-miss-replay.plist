@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  ask-miss-replay — nightly "know before asking" baseline (harness W10f).
+  Design: lib/ask-miss.mjs. Replays questions through the speak gate as of their time; writes data/ask-miss/; sends nothing.
+
+  launchd, not cron: `bin/ask-miss-replay` runs speak-gate research sessions (`claude -p`) on
+  the Max subscription, and only the GUI session can unlock the keychain that
+  holds that credential (agent/CLAUDE.md § Auth Model). cron-run loads .env,
+  strips any Anthropic API key, and records the run to data/cron-runs.jsonl.
+  The allowance brake is asked first (job `ask-miss-replay`, list it as optional).
+
+  Install:
+    agent/launch-agents/install.sh ai.claude.ask-miss-replay
+  Run once, now:
+    launchctl kickstart gui/$(id -u)/ai.claude.ask-miss-replay
+  Off without uninstalling: touch data/.ask-miss-off
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>ai.claude.ask-miss-replay</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>__JORI_TOOLS__/bin/cron-run</string>
+        <string>--label</string>
+        <string>ask-miss-replay</string>
+        <string>--</string>
+        <string>/bin/bash</string>
+        <string>-c</string>
+        <string>__JORI_TOOLS__/bin/ask-miss-replay run &gt;&gt; __JORI_HOME__/data/logs/ask-miss-replay.log 2&gt;&amp;1</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>__HOME__</string>
+        <key>PATH</key>
+        <string>__HOME__/.local/bin:/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:__JORI_TOOLS__/bin</string>
+        <key>LANG</key>
+        <string>en_US.UTF-8</string>
+    </dict>
+    <key>WorkingDirectory</key>
+    <string>__JORI_HOME__</string>
+    <key>RunAtLoad</key>
+    <false/>
+    <key>KeepAlive</key>
+    <false/>
+    <key>StartCalendarInterval</key>
+    <dict>
+        <key>Hour</key>
+        <integer>3</integer>
+        <key>Minute</key>
+        <integer>20</integer>
+    </dict>
+    <key>StandardOutPath</key>
+    <string>__JORI_HOME__/data/logs/ask-miss-replay-launchd.log</string>
+    <key>StandardErrorPath</key>
+    <string>__JORI_HOME__/data/logs/ask-miss-replay-launchd.log</string>
+</dict>
+</plist>

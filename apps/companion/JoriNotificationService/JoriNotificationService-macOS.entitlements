@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
+	<!-- Shared with the app (same group as the iOS extension): the push
+	     relay's device key, which opens sealed pushes (PushCrypto.swift), the
+	     runtime pairing (display name), and AnnounceCache. -->
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)$(JORI_BUNDLE_ID).shared</string>
+	</array>
+</dict>
+</plist>

@@ -1,0 +1,97 @@
+#!/usr/bin/env node
+// wechat: read and send WeChat messages through the wechat-channel runner.
+//
+//   wechat chats                          chats with logged messages, newest first
+//   wechat read "<chat name>" [--limit N] one chat's logged messages (default 20)
+//   wechat search "<text>"                logged messages containing the text
+//   wechat send "<chat name>" "<text>" [--dry-run]
+//   wechat lookup <phone number>          the account WeChat shows for a number (adds nothing)
+//   wechat add <phone number> --name "<account name exactly as lookup showed>" --greeting "<text>"
+//   wechat health
+//
+// The log (data/wechat-inbox.jsonl) holds one-line previews read off WeChat's
+// window, since the channel started. `send` works on a chat visible in WeChat's
+// list, one paragraph up to 240 characters. Exit 1 = not sent, 3 = Return was
+// pressed but the message was not seen: never send it again, have someone look.
+// --dry-run types the text into the chat, checks it and clears it.
+// `add` sends a friend request (or adds at once, where the account allows it),
+// only when the account shown reads exactly as --name. Exit 1 = nothing sent,
+// 3 = something may have been sent: never try again, have someone look.
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import { installTools } from "../lib/root.cjs";
+import { linkGate } from "../lib/link-check.mjs";
+
+const require = createRequire(import.meta.url);
+const { localUrl } = require("../lib/ports.cjs");
+const INBOX = process.env.WECHAT_INBOX || installTools("data/wechat-inbox.jsonl");
+const argv = process.argv.slice(2);
+const cmd = argv.shift();
+const take = (f, has) => { const i = argv.indexOf(f); return i < 0 ? null : argv.splice(i, has ? 2 : 1).at(-1); };
+const limit = Number(take("--limit", true)) || 20;
+const name = take("--name", true), greeting = take("--greeting", true);
+const dryRun = !!take("--dry-run", false);
+
+function rows() {
+  try { return fs.readFileSync(INBOX, "utf8").split("\n").flatMap((l) => { try { return l ? [JSON.parse(l)] : []; } catch { return []; } }); } catch { return []; }
+}
+const who = (m) => (m.kind === "sent" ? "Me (sent by the assistant)" : m.from_me ? "Me (probably)" : m.sender_name || m.chat_name);
+const show = (m, chat = false) => console.log(`${new Date(m.ts).toLocaleString()}  ${chat ? `[${m.chat_name}] ` : ""}${who(m)}: ${m.text}`);
+// A send or an add that was delivered to the reader and then lost its answer
+// (the reader restarted, the socket dropped) may have gone: that is
+// "unconfirmed", never "not sent". Only a refused connection sent nothing.
+async function post(path, body) {
+  const nothing = path === "/send" ? "not-sent" : path === "/add" ? "not-added" : "not-done";
+  let res;
+  try {
+    res = await fetch(localUrl("wechat", path), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  } catch (err) {
+    if (err.cause?.code === "ECONNREFUSED") return { ok: false, state: nothing, error: "the WeChat reader on this Mac is not running" };
+    return { ok: false, state: path === "/lookup" ? nothing : "unconfirmed", error: `the answer was lost (${err.cause?.code || err.message})` };
+  }
+  if (res.status === 404) return { ok: false, state: nothing, error: "the WeChat reader is running older code: run `jori restart wechat-channel`, then try again" };
+  // The reader answers 200 or 409 with JSON; 403/415 are refused before anything is typed.
+  if (res.status === 403 || res.status === 415) return { ok: false, state: nothing, error: `the WeChat reader refused the request (${res.status})` };
+  try { return await res.json(); }
+  catch (err) { return { ok: false, state: path === "/lookup" ? nothing : "unconfirmed", error: `the answer could not be read (${err.message})` }; }
+}
+const has = (s, q) => String(s || "").toLowerCase().includes(String(q).toLowerCase());
+
+async function main() {
+  if (cmd === "chats") {
+    const last = new Map();
+    for (const m of rows()) last.set(m.chat_id, m);
+    for (const m of [...last.values()].sort((a, b) => b.ts.localeCompare(a.ts))) show(m, true);
+  } else if (cmd === "read" && argv[0]) {
+    const hits = rows().filter((m) => has(m.chat_name, argv[0]));
+    const names = new Set(hits.map((m) => m.chat_name));
+    for (const m of hits.slice(-limit)) show(m, names.size > 1);
+    if (!hits.length) console.log("(nothing logged for that chat)");
+  } else if (cmd === "search" && argv[0]) {
+    for (const m of rows().filter((x) => has(x.text, argv[0])).slice(-limit)) show(m, true);
+  } else if (cmd === "health") {
+    console.log(await (await fetch(localUrl("wechat", "/health"))).text());
+  } else if (cmd === "send" && argv.length === 2) {
+    if (!dryRun) await linkGate(argv[1], "wechat send");
+    const r = await post("/send", { to: argv[0], text: argv[1], dry_run: dryRun, originating_task: process.env.JORI_TASK_ID || null });
+    if (r.ok) { console.log(r.state === "dry-run" ? `Dry run OK: "${r.chat}" opened, text typed, checked and cleared. Nothing was sent.` : `Sent to "${r.chat}" and seen in the chat.`); return; }
+    console.error(`wechat send: ${r.state === "unconfirmed" ? "UNCONFIRMED" : "NOT SENT"}: ${r.error}`);
+    process.exit(r.state === "unconfirmed" ? 3 : 1);
+  } else if (cmd === "lookup" && argv.length === 1) {
+    const r = await post("/lookup", { phone: argv[0] });
+    if (r.ok) { console.log(`${r.phone}: "${r.name}"${r.details?.length ? ` (${r.details.join("; ")})` : ""}${r.state === "contact" ? " - already a contact" : " - not a contact yet"}`); return; }
+    console.error(`wechat lookup: ${r.error}`);
+    process.exit(1);
+  } else if (cmd === "add" && argv.length === 1 && name && greeting) {
+    if (dryRun) { console.error("wechat add: there is no dry run for a friend request; `wechat lookup` shows the account and adds nothing"); process.exit(2); }
+    await linkGate(greeting, "wechat add");
+    const r = await post("/add", { phone: argv[0], name, greeting });
+    if (r.ok) { console.log(r.state === "requested" ? `Friend request sent to "${r.name}"; they have to accept before a message can reach them.` : r.state === "added" ? `Added "${r.name}".` : `"${r.name}" is already a contact; nothing was sent.`); return; }
+    console.error(`wechat add: ${r.state === "unconfirmed" ? "UNCONFIRMED" : "NOT ADDED"}: ${r.error}`);
+    process.exit(r.state === "unconfirmed" ? 3 : 1);
+  } else {
+    console.log('usage: wechat chats | read "<chat>" [--limit N] | search "<text>" | send "<chat>" "<text>" [--dry-run] | lookup <number> | add <number> --name "<exact account name>" --greeting "<text>" | health');
+    process.exit(2);
+  }
+}
+main().catch((e) => { console.error(`wechat: ${e.cause?.code === "ECONNREFUSED" ? "the wechat-channel runner is not running" : e.message}`); process.exit(1); });

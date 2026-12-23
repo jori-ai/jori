@@ -1,0 +1,4 @@
+{
+  "_doc": "Card benefits (plugins/card-benefits). Copied to agent/local/config/card-benefits.json the first time the plugin is turned on. history_months: how far back the engine rebuilds usage from the bank rows. Who may open the page besides the owner: agent/local/config/plugin-pages.json {\"card-benefits\": {\"allow\": [emails]}}.",
+  "history_months": 24
+}

@@ -1,0 +1,955 @@
+#!/usr/bin/env node
+// jori-calendar — the only sanctioned path for writing to the user's calendar.
+//
+// THE RULE (agent/CLAUDE.md § Calendar Invitations, marked top-tier):
+// every calendar event Jori creates or updates has zero attendees other than
+// the user (the organizer). The only valid authorization is an explicit ask
+// from the user in this conversation or in the dispatched task.
+//
+// WHY THIS IS A BINARY AND NOT A PARAGRAPH. The rule's harm is the least
+// reversible in the whole system — a third party receives a notification and
+// nothing takes that back — and a written rule alone did not hold: events were
+// auto-inviting a default guest for weeks while the rule sat in
+// the prompt. Prose does not hold; this does.
+//
+// WHY THE FLAG TAKES A QUOTE. `--attendee-authorized "<what the user said>"`
+// requires pasting the user's actual words, not flipping a boolean. A boolean can be
+// set reflexively by an agent that believes it has authorization; a quote
+// cannot be produced unless something was actually said. The quote is also what
+// the nightly audit reads to tell an authorized invite from an unauthorized
+// one, so it is evidence, not ceremony.
+//
+// WHY THE GUARD READS EVERY ATTENDEE-CARRYING FLAG, NOT JUST --attendees
+// (2026-09-04). The guard used to key on `--attendees` alone, and everything it
+// did not recognise was forwarded to gog verbatim by the passthrough at the
+// bottom of this file. gog also has `--add-attendee` (additive; the flag you
+// reach for when adding one person to an event that already has guests), and
+// its parser accepts the `--flag=value` form of both. Either spelling walked
+// straight past the refusal below, was recorded in the audit log as
+// `attendees: []`, and — because the send-updates default keys off the same
+// empty list — was delivered with `--send-updates none`. That fired for real
+// in practice: several events had a guest added, silently, with the
+// audit log unable to say who had been invited. Nothing malicious; the
+// caller even passed the quote. But a guard you can miss by picking the more
+// correct-looking flag is not a guard. So: known attendee flags are parsed and
+// guarded, and any UNRECOGNISED attendee-carrying flag is refused outright
+// rather than forwarded (exit 6) — deny-by-default, so a future gog release
+// cannot quietly reopen this by adding a third spelling.
+//
+// WHY CREATE ALSO GUARDS AGAINST OVERLAP. Asked to put a lunch on the calendar,
+// an agent found a plain "Lunch" placeholder already in that exact slot,
+// created earlier the same day — and instead of amending it, created a second,
+// overlapping event. Same root
+// shape as the attendee bypass above: a decision that is pure geometry (does an
+// existing event's [start,end) overlap the one about to be created?) was left to
+// a single turn's judgment instead of being enforced in code (agent/CLAUDE.md
+// § Rule 0b — code owns geometry, a model owns language). So `create` now reads
+// the target window back from Google before writing, and refuses when an opaque
+// (busy) event already occupies that same slot, pointing the caller at `update`
+// instead (2026-12-03: the same slot, start and end within 15 minutes, on any of
+// the owner's commitment calendars; see the guard below).
+//
+// WHY CREATE ALSO GUARDS A BOOKING REFERENCE (2026-11-03). An
+// appointment was confirmed for a later day and triage put it on the calendar.
+// Minutes later the user moved it to an earlier day and the provider sent
+// a "details have changed" email with the same confirmation number. The
+// triage turn that read it was a fresh session (the tier had rotated), looked
+// for the booking "a day either side" of the NEW date, did not find the
+// original event, and created a second event. The overlap guard could not help: the old
+// event sat days away. Whether two events are the same booking is decided
+// by an identifier the provider issued, which is a fact, not a judgment — so
+// `--booking-ref <confirmation number>` makes `create` search the calendar
+// (from yesterday through the next ~18 months) for that reference, in an event
+// this wrapper stamped (private property jori_booking_ref) or anywhere in an
+// event's title, notes or location (events made by hand, or before the stamp),
+// and refuse, naming the event to `update` instead. Fails open on a read error,
+// like the overlap guard.
+//
+// WHY A DEPARTURE CARRIES WHERE ITS TIME CAME FROM (--transit, 2026-11-18). A
+// scheduled departure went on the calendar at a time no timetable stood behind, a
+// quarter of an hour off. The hum's calendar lane then counted down to it
+// ("starts in N min"), and the outbound gate checked that ping against the
+// same wrong entry, so nothing caught it. A confident countdown to a wrong
+// departure is how a boat or a train gets missed. So a scheduled departure
+// (ferry, train, bus, flight) is declared with `--transit`, and
+// `--transit-source "<timetable URL | confirmation number | operator page>"`
+// says where its time came from; both are stamped as private properties
+// (jori_transit=1, jori_transit_verified=1|0, jori_transit_source), the same
+// mechanism as jori_created and jori_booking_ref. A departure with no source is
+// SAVED, marked unverified (jori_transit_verified=0 plus a line in its notes),
+// not refused: a refusal would block the user who asked for it to be added, and
+// would teach a caller to drop `--transit`, which is the original bug. Moving a
+// departure's time without a source marks it unverified again; a
+// `--from-confirmation <messageId>` that sets the time counts as the source.
+// The calendar lane (agent/scripts/hum-harvesters/calendar.mjs) never counts
+// down to an unverified departure; it says to check the timetable instead.
+//
+// WHY AN INVITE CHECKS FOR THEIRS FIRST (2026-11-27). The user proposed a
+// meeting to an outside party by email; their contact answered that the time
+// worked and that they would send a calendar invite. Jori created its own event
+// and invited them and a colleague anyway, and their invite for the same hour
+// arrived two minutes later: two invitations for one meeting in three inboxes.
+// The user's rule: if someone already sent an invite, there is no need
+// to send our own; we should just use theirs. So an invite (create
+// with --attendees, or update adding guests) first reads the slot, give or take
+// three hours, and refuses (exit 10) when an event organized by one of the
+// invitees, or by a colleague at their company's domain, is already there
+// (lib/their-invite.mjs). `--overlap-ok` does not pass it; only
+// `--their-invite-ok "<why this is a separate meeting>"` does. Refined the
+// same day: if their invite comes first use theirs, but if they have not sent
+// one by the time we are about to send ours, send ours instead. So the check
+// is at send time only; theirs arriving later changes nothing.
+//
+// WHY A BOOKING GOES TO ITS TRIP'S OWN CALENDAR. A trip can keep
+// a calendar of its own (calendar_id in its settings), and then everything on
+// that trip belongs there. Every caller names `primary`, so the choice is made
+// here and not in a prompt: a create aimed at the owner's calendar is filed on
+// the trip's calendar when the trip already holds its confirmation number, or
+// when it falls on the trip's dates (lib/trip-calendars.mjs). When it is unclear
+// which of the two it belongs to, the trip's calendar wins. The duplicate check
+// reads those calendars too. An event that isn't a booking can stay on the
+// owner's calendar with --primary-ok "<why>"; a booking (--booking-ref or
+// --from-confirmation) can't. A meeting with guests that isn't a booking stays
+// where it was asked for.
+//
+// WHAT THIS DOES NOT CLOSE. Bash is open to every agent, so a determined turn
+// can call `gog calendar` directly. Three further layers cover that: the MCP
+// write tools are removed from every agent's grant (agent/config/
+// agents.json), a pre-commit lint fails new code that calls gog/gcal directly,
+// and `calendar-attendee-audit` reconciles Google against this binary's log
+// nightly. Prevention where possible, detection where not.
+//
+// Usage:
+//   jori-calendar create --calendar primary --summary "…" --from <RFC3339> --to <RFC3339> [gog flags…]
+//   jori-calendar update <eventId> --calendar primary [gog flags…]
+//   jori-calendar delete <eventId> --calendar primary
+//   …plus, only when the user actually asked:
+//     --attendees a@b.com,c@d.com     (create or update; on update this REPLACES the guest list)
+//     --add-attendee a@b.com          (update only; preserves existing guests)
+//     --attendee-authorized "invite Sam to dinner Friday"
+//   …and, only when a create's window genuinely should overlap an existing event:
+//     --overlap-ok "<why this really is a second, separate event>"
+//   …and for any booking with a confirmation number (create or update):
+//     --booking-ref <confirmation number>   create refuses if an event already carries it; stamps it
+//     --booking-dup-ok "<why>"               only when one booking really needs two separate events
+//     --primary-ok "<why>"                   an event on a trip's dates that isn't part of the trip (never a booking)
+//   …and, only when the invitees already sent an invite for this slot and this really is another meeting:
+//     --their-invite-ok "<why this is a separate meeting>"
+//   …and on update of an event the user made (see below):
+//     --from-confirmation <gmail messageId>   the booking's confirmation email licenses changing time/name/details
+//     --jori-event <job>                   this id came from <job>'s own earlier create
+//   …and for a scheduled departure (ferry, train, bus, flight), create or update:
+//     --transit                               this event is a departure
+//     --transit-source "<where the time came from>"   a timetable URL, a confirmation number,
+//                                             an operator page (implies --transit). Without
+//                                             one (or a --from-confirmation that sets the time)
+//                                             the departure is saved with its time unverified.
+
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
+import { findTheirInvites, describeEvent } from "../lib/their-invite.mjs";
+import { tripCalendars, tripCalendarFor } from "../lib/trip-calendars.mjs";
+
+const require = createRequire(import.meta.url);
+const { instance, localConfig, localDir } = require("../lib/instance.cjs");
+const ASSISTANT = require("../lib/instance.cjs").assistantName(); // the assistant's configured name (lib/instance.cjs)
+const { installRoot } = require("../lib/root.cjs");
+
+// gog: an explicit override, else a package-manager install (launchd's PATH
+// has neither), else PATH.
+const GOG = process.env.JORI_CALENDAR_GOG_BIN || process.env.GOG_BIN
+  || ["/opt/homebrew/bin/gog", "/usr/local/bin/gog"].find((p) => fs.existsSync(p)) || "gog";
+const LOG = process.env.JORI_CALENDAR_LOG_FILE || path.join(installRoot(), "data/logs/calendar-writes.jsonl");
+// The calendar account: the owner's address (agent/local/instance.json). None
+// configured: gog's own default account.
+const ACCOUNT = instance().owner_email;
+const ACCOUNT_ARGS = ACCOUNT ? ["--account", ACCOUNT] : [];
+// agent/local/config/calendar.json: `self_addresses` — the owner's other
+// addresses, which are the organizer too and never count as attendees;
+// `conflict_calendars` — the calendars besides primary that hold the owner's
+// commitments (ids, or {"id", "name"}), read by the overlap guard below and by
+// bin/calendar-conflict-check.
+const CAL = localConfig("calendar", { self_addresses: [], conflict_calendars: [] });
+// The guards that look for the same booking already being there (their
+// invite, booking reference) read every commitment calendar when the target is
+// one of them: the owner's calendars count as one (2026-12-08).
+const { commitmentCalendars: oneCalendar } = require("../lib/commitment-calendars.cjs");
+function guardCalendars(target) {
+  const t = String(target || "").toLowerCase();
+  const ids = oneCalendar(CAL).map((c) => c.id);
+  const own = new Set(["primary", "self", ...[ACCOUNT, ...(CAL.self_addresses || [])].filter(Boolean).map((a) => String(a).toLowerCase())]);
+  const isOne = own.has(t) || ids.some((id) => id.toLowerCase() === t);
+  if (!isOne) return [target];
+  return [target, ...ids.filter((id) => !(own.has(id.toLowerCase()) && own.has(t)) && id.toLowerCase() !== t)];
+}
+
+// `gog calendar events -j` prints {"events": [...]}. The read guards below once
+// read an `items` field that gog does not print, so every read came back empty
+// and the overlap, booking-reference and their-invite guards never refused
+// anything (their tests served `items`). Accept both shapes.
+function eventsOf(stdout) {
+  const j = JSON.parse(stdout);
+  return (j && (j.events || j.items)) || [];
+}
+
+// The user is the organizer, never an "attendee" in the sense this guard
+// cares about. Everyone else requires the user's explicit, quoted ask.
+const SELF = new Set(["primary", "self", ...[ACCOUNT, ...(CAL.self_addresses || [])].filter(Boolean).map((a) => String(a).toLowerCase())]);
+
+// This installation's standing invitation rules (who is covered, which helper
+// asks first), printed with the attendee refusal: a plain-text file in the
+// private local dir, agent/local/calendar/attendee-notes.txt. None = nothing extra.
+function attendeeNotes() {
+  try { return fs.readFileSync(path.join(localDir(), "calendar", "attendee-notes.txt"), "utf8").replace(/\n+$/, "").split("\n"); }
+  catch { return []; }
+}
+
+// A quote shorter than this is not a quote, it is a shrug. The point of the
+// flag is that it cannot be satisfied without something having been said.
+const MIN_AUTHORIZATION_CHARS = 12;
+
+// The overlap override is a much lower-harm class than the attendee one above —
+// nobody outside this calendar is ever notified, and a wrong call is fixable by
+// deleting the extra event — so this just needs to not be a reflexive shrug,
+// not to reproduce the user's literal words.
+const MIN_OVERLAP_OK_CHARS = 8;
+
+// gog flags that mention guests but cannot add one — permission toggles only.
+const GUEST_PERMISSION_FLAGS = new Set([
+  "--guests-can-invite",
+  "--guests-can-modify",
+  "--guests-can-see-others",
+]);
+
+// lang-regex-ok: matches a CLI FLAG NAME — machine-generated structure from
+// gog's own flag surface — never anything a person wrote. Deliberately broad
+// so an unknown future spelling is refused rather than forwarded.
+const ATTENDEE_FLAG_RE = /attendee|invitee|^--guests?$/;
+
+const argv = process.argv.slice(2);
+const cmd = argv.shift();
+
+// Accepts both `--name value` and `--name=value`; gog's parser takes either, so
+// a guard that only understood the spaced form was bypassable by typing an `=`.
+function flag(name, hasValue = true) {
+  const i = argv.findIndex((a) => a === name || (hasValue && typeof a === "string" && a.startsWith(`${name}=`)));
+  if (i < 0) return undefined;
+  const tok = argv[i];
+  if (!hasValue) { argv.splice(i, 1); return true; }
+  if (tok !== name) { argv.splice(i, 1); return tok.slice(name.length + 1); }
+  const v = argv[i + 1];
+  argv.splice(i, 2);
+  return v;
+}
+
+// Same lookup as flag(), but non-destructive: `--from`/`--to` are real gog
+// flags that must still reach gog via the argv passthrough at the bottom of
+// this file, so the overlap guard below only needs to READ them, never remove
+// them from argv.
+function peekFlag(name) {
+  const i = argv.findIndex((a) => a === name || (typeof a === "string" && a.startsWith(`${name}=`)));
+  if (i < 0) return undefined;
+  const tok = argv[i];
+  if (tok !== name) return tok.slice(name.length + 1);
+  return argv[i + 1];
+}
+
+function die(lines, code = 2) {
+  for (const l of [].concat(lines)) console.error(l);
+  process.exit(code);
+}
+
+function parseAttendees(raw) {
+  return (raw || "")
+    .split(",")
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean)
+    .filter((a) => !SELF.has(a));
+}
+
+if (!cmd || !["create", "update", "delete"].includes(cmd)) {
+  die([
+    "Usage: jori-calendar create|update|delete [<eventId>] --calendar <id> [gog flags…]",
+    "",
+    "This wraps `gog calendar` and enforces the attendee rule. Adding anyone other",
+    "than the user requires --attendee-authorized \"<the user's actual words>\".",
+    "See agent/CLAUDE.md § Calendar Invitations.",
+  ]);
+}
+
+const eventId = (cmd === "update" || cmd === "delete") ? argv.shift() : null;
+if ((cmd === "update" || cmd === "delete") && !eventId) die(`jori-calendar ${cmd}: <eventId> is required`);
+
+const askedCalendar = flag("--calendar") || "primary";
+let calendar = askedCalendar; // a create may be filed on its trip's calendar, below
+const attendeesRaw = flag("--attendees") || "";
+const addAttendeeRaw = flag("--add-attendee") || "";
+const authorization = flag("--attendee-authorized") || "";
+const sendUpdates = flag("--send-updates");
+const dryRun = flag("--dry-run", false);
+// Leave a Zoom link as text only (no video-conference field). Rarely right; see
+// the Zoom section at the bottom of this file.
+const noZoomConference = flag("--no-zoom-conference", false);
+const overlapOk = flag("--overlap-ok") || "";
+const fromConfirmation = flag("--from-confirmation") || "";
+const joriEventClaim = flag("--jori-event") || "";
+const bookingRefRaw = flag("--booking-ref") || "";
+const bookingDupOk = flag("--booking-dup-ok") || "";
+const theirInviteOk = flag("--their-invite-ok") || "";
+const primaryOk = flag("--primary-ok") || "";
+// How far apart in time the other side's invite may sit and still be the same
+// meeting (they may have picked 10:30 for an 11:00 we proposed).
+const THEIR_INVITE_SLACK_MS = 3 * 3600e3;
+
+// A provider's confirmation number, as printed ("#50012345", "ABC-123").
+// lang-regex-ok: the shape of a machine identifier, never anything a person wrote.
+const BOOKING_REF_RE = /^[A-Za-z0-9][A-Za-z0-9-]{3,63}$/;
+const bookingRef = bookingRefRaw.trim().replace(/^#/, "");
+if (bookingRefRaw && !BOOKING_REF_RE.test(bookingRef)) {
+  die([`jori-calendar: --booking-ref takes the provider's confirmation number (letters, digits, dashes; 4+ characters), got "${bookingRefRaw}".`]);
+}
+if (bookingRef && cmd === "delete") die(["jori-calendar delete: --booking-ref only applies to create and update."]);
+
+// ── The trip's own calendar (create only) ───────────────────────────────────
+// See the trip note in the header. Runs before every guard, so they all look at
+// the calendar the event will really be on.
+let tripCals = [];
+if (cmd === "create") {
+  const isBooking = Boolean(bookingRef || fromConfirmation);
+  const guests = parseAttendees(attendeesRaw).length > 0;
+  const read = await tripCalendars();
+  tripCals = read.trips;
+  if (SELF.has(String(askedCalendar).toLowerCase())) {
+    if (!read.ok && isBooking) {
+      die([
+        "REFUSED: could not read which trips keep their own calendar, so this booking can't be filed safely.",
+        "Nothing was written. Try again in a few minutes.",
+      ], 11);
+    }
+    const trip = isBooking || (!guests && primaryOk.trim().length < 8)
+      ? tripCalendarFor({ bookingRef, from: peekFlag("--from"), to: peekFlag("--to") }, tripCals) : null;
+    if (trip) {
+      calendar = trip.calendar;
+      console.error(`jori-calendar: filed on its trip's own calendar (${calendar}), not on "${askedCalendar}". Use that calendar to update it.`);
+    }
+  }
+}
+const filedOnTrip = calendar !== askedCalendar;
+
+// A scheduled departure and where its time came from (see the departure note in
+// the header). --transit-source alone implies --transit. An empty source is no
+// source (the departure is saved unverified); a too-short one is a shrug, and a
+// value that is itself a flag means the source was left out mid-command.
+const MIN_TRANSIT_SOURCE_CHARS = 4;
+const transitSourceGiven = argv.some((a) => a === "--transit-source" || (typeof a === "string" && a.startsWith("--transit-source=")));
+const transitSourceArg = String(flag("--transit-source") ?? "").trim();
+const transitDeclared = Boolean(flag("--transit", false) || transitSourceGiven);
+if (transitDeclared && cmd === "delete") die(["jori-calendar delete: --transit and --transit-source only apply to create and update."]);
+if (transitSourceArg && (transitSourceArg.length < MIN_TRANSIT_SOURCE_CHARS || transitSourceArg.startsWith("--"))) {
+  die([
+    `jori-calendar: --transit-source says where the departure time came from (a timetable URL, a confirmation number, an operator page), got "${transitSourceArg}".`,
+    "If there is no such source, leave it off: the departure is saved with its time marked unverified.",
+  ]);
+}
+
+// ── Positional sanity, before anything is logged ──────────────────────────
+// `jori-calendar update --help` used to shift "--help" in as the eventId and
+// write a real audit row for it; `jori-calendar update primary <id>` (gog's
+// own argument order) shifted the CALENDAR in as the eventId and sent gog a
+// malformed call. Both are in the live log. Neither is an invite, but an audit
+// trail with junk rows is a worse audit trail.
+if (eventId && eventId.startsWith("--")) {
+  die([
+    `jori-calendar ${cmd}: "${eventId}" is a flag, not an event id.`,
+    `Usage: jori-calendar ${cmd} <eventId> --calendar <id> [gog flags…]`,
+  ]);
+}
+if (eventId && eventId === calendar) {
+  die([
+    `jori-calendar ${cmd}: "${eventId}" is the calendar, not an event id.`,
+    "This wrapper takes the event id positionally and the calendar as a flag —",
+    "the opposite of `gog calendar update <calendarId> <eventId>`.",
+    `Usage: jori-calendar ${cmd} <eventId> --calendar ${calendar} [gog flags…]`,
+  ]);
+}
+
+const replaceAttendees = parseAttendees(attendeesRaw);
+const addAttendees = parseAttendees(addAttendeeRaw);
+const attendees = [...new Set([...replaceAttendees, ...addAttendees])];
+
+if (cmd === "create" && addAttendees.length) {
+  die([
+    "jori-calendar create: --add-attendee only exists on `update` (there is no",
+    "existing guest list to preserve on a new event). Use --attendees instead.",
+  ]);
+}
+
+// ── Nothing attendee-shaped may be forwarded unread ───────────────────────
+// Everything left in argv is passed to gog verbatim at the bottom of this file.
+// If any of it could carry a guest, the guard above never saw it — so refuse
+// instead of forwarding. This is the check that would have caught the silent guest adds above.
+const smuggled = argv.filter((tok) => {
+  if (typeof tok !== "string" || !tok.startsWith("--")) return false;
+  const name = tok.split("=")[0];
+  if (GUEST_PERMISSION_FLAGS.has(name)) return false;
+  return ATTENDEE_FLAG_RE.test(name);
+});
+if (smuggled.length) {
+  die([
+    `REFUSED: ${smuggled.join(", ")} would add guests without passing this guard.`,
+    "",
+    "Attendees must go through a flag this wrapper understands, so that the",
+    "authorization check runs and the audit log records who was actually invited:",
+    "  --attendees a@b.com,c@d.com   (create or update; on update REPLACES the list)",
+    "  --add-attendee a@b.com        (update only; preserves existing guests)",
+    "…each with --attendee-authorized \"<what the user actually said>\".",
+    "",
+    "If you are seeing this for a flag that cannot add anyone, it needs adding to",
+    "GUEST_PERMISSION_FLAGS in this file — deliberately, not reflexively.",
+    "See agent/CLAUDE.md § Calendar Invitations.",
+  ], 6);
+}
+
+// ── The attendee guard ─────────────────────────────────────────────────────
+if (attendees.length && authorization.trim().length < MIN_AUTHORIZATION_CHARS) {
+  die([
+    `REFUSED: this would invite ${attendees.length} person(s) other than the user: ${attendees.join(", ")}`,
+    "",
+    "Every calendar event " + ASSISTANT + " creates has zero attendees other than the user,",
+    "unless the user explicitly asked for someone to be added — in this conversation or",
+    "in the dispatched task. This is a top-tier rule and an irreversible action:",
+    "an unwanted invite reaches a real person and cannot be recalled.",
+    "",
+    "What does NOT count as authorization:",
+    "  · \"it's almost always the same person\" · two tickets implying a couple",
+    "  · an invitee list on a forwarded email · a pattern you have learned",
+    "",
+    ...(() => { const n = attendeeNotes(); return n.length ? [...n, ""] : []; })(),
+    "If the user asked, pass the user's words:",
+    '  --attendee-authorized "invite Sam to dinner Friday"',
+    "",
+    "If not, create it silent and ask:",
+    '  jori-send-curl "<event> — invite <person>? (yes/no)"',
+    "On yes, re-run with the authorization.",
+    "",
+    "See agent/CLAUDE.md § Calendar Invitations.",
+  ], 4);
+}
+
+// ── Their invite is already here (create, or update that adds guests) ───────
+// See the their-invite note in the header. Runs after the attendee guard (only
+// an authorized invite gets this far) and before the overlap guard, so
+// `--overlap-ok` cannot wave it through and the refusal names the real fix.
+// Fails open on a read error, like the overlap guard: refusing every invite
+// because one read hiccuped would block the user's own ask (their rule: when
+// theirs is not there, send ours).
+if (attendees.length && (cmd === "create" || cmd === "update")) {
+  let from = peekFlag("--from");
+  let to = peekFlag("--to");
+  let invitees = attendees;
+  if (cmd === "update") {
+    const probe = spawnSync(GOG, ["calendar", "event", calendar, eventId, ...ACCOUNT_ARGS, "--no-input", "-j"], { encoding: "utf8" });
+    let ev = null;
+    if (probe.status === 0 && probe.stdout) { try { const j = JSON.parse(probe.stdout); ev = j.event || j; } catch {} }
+    if (ev) {
+      from = from || ev.start?.dateTime || ev.start?.date;
+      to = to || ev.end?.dateTime || ev.end?.date;
+      const already = new Set((ev.attendees || []).map((a) => String(a.email || "").toLowerCase()));
+      invitees = attendees.filter((a) => !already.has(a));
+    }
+  }
+  if (from && to && invitees.length) {
+    const pad = (t, d) => { const v = Date.parse(t); return Number.isFinite(v) ? new Date(v + d).toISOString() : t; };
+    let items = [];
+    for (const cal of guardCalendars(calendar)) {
+      const probe = spawnSync(GOG, [
+        "calendar", "events", cal, ...ACCOUNT_ARGS, "--no-input", "-j",
+        "--from", pad(from, -THEIR_INVITE_SLACK_MS), "--to", pad(to, THEIR_INVITE_SLACK_MS),
+      ], { encoding: "utf8" });
+      if (probe.status === 0 && probe.stdout) { try { items.push(...eventsOf(probe.stdout)); } catch { /* fail open */ } }
+    }
+    const found = findTheirInvites(items, { invitees, from, to, owners: SELF, slackMs: THEIR_INVITE_SLACK_MS });
+    if (found.length && theirInviteOk.trim().length < MIN_OVERLAP_OK_CHARS) {
+      die([
+        `REFUSED: ${[...new Set(found.flatMap((f) => f.who))].join(", ")} already sent the user an invitation for this meeting:`,
+        "",
+        ...found.map((f) => `  · ${describeEvent(f.event)}`),
+        "",
+        "The user's rule (2026-11-27): when the other side already sent an invite,",
+        "do not send ours. Use theirs:",
+        "  · send nothing; their invitation is the meeting",
+        "  · if the time or place differs from what was agreed, tell the user instead",
+        "    of sending a competing invite",
+        "  · notes, links or a Zoom/Meet line for the user go in your reply to the user",
+        "    (their event's description is theirs to edit, not ours)",
+        "",
+        "Only if this genuinely is a different meeting with the same people, say why:",
+        '  --their-invite-ok "<why this is a separate meeting>"',
+        "",
+        "See agent/CLAUDE.md § Calendar Invitations.",
+      ], 10);
+    }
+  }
+}
+
+// ── The booking-reference guard (create only) ───────────────────────────────
+// See the booking note in the header. Runs before the overlap guard so a
+// rescheduled booking gets the message that names the real fix (move the
+// existing event), not a generic slot clash.
+function eventCarriesRef(e, ref) {
+  if (!e || e.status === "cancelled") return false;
+  const priv = (e.extendedProperties && e.extendedProperties.private) || {};
+  if (priv.jori_booking_ref === ref) return true;
+  // Google's free-text --query is fuzzy; keep only events that hold the
+  // identifier itself, bounded so 50012345 does not match 150012345.
+  const hay = [e.summary, e.description, e.location].filter(Boolean).join("\n");
+  const esc = ref.replace(/[-]/g, "\\-");
+  // lang-regex-ok: locating a machine identifier inside event text.
+  return new RegExp(`(^|[^A-Za-z0-9])${esc}([^A-Za-z0-9]|$)`, "i").test(hay);
+}
+if (cmd === "create" && bookingRef) {
+  const now = Date.now();
+  const winFrom = new Date(now - 86400e3).toISOString();
+  const winTo = new Date(now + 550 * 86400e3).toISOString();
+  const found = new Map();
+  const where = new Set([...guardCalendars(askedCalendar), calendar, ...tripCals.map((t) => t.calendar)]);
+  for (const cal of where) for (const extra of [["--private-prop-filter", `jori_booking_ref=${bookingRef}`], ["--query", bookingRef]]) {
+    const base = ["calendar", "events", cal, ...ACCOUNT_ARGS, "--no-input", "-j", "--from", winFrom, "--to", winTo, "--max", "50"];
+    const probe = spawnSync(GOG, [...base, ...extra], { encoding: "utf8" });
+    if (probe.status !== 0 || !probe.stdout) continue; // fail open, like the overlap guard
+    let items = [];
+    try { items = eventsOf(probe.stdout); } catch { items = []; }
+    for (const e of items) if (e && e.id && eventCarriesRef(e, bookingRef)) found.set(e.id, { ...e, _cal: cal });
+  }
+  if (found.size && bookingDupOk.trim().length < MIN_OVERLAP_OK_CHARS) {
+    die([
+      `REFUSED: booking ${bookingRef} is already on the owner's calendar:`,
+      "",
+      ...[...found.values()].map((e) => {
+        const start = e.start?.dateTime || e.start?.date || "?";
+        const end = e.end?.dateTime || e.end?.date || "?";
+        return `  · "${e.summary || "(untitled)"}"  ${start} → ${end}  (id: ${e.id}, calendar: ${e._cal})`;
+      }),
+      "",
+      "Same confirmation number = same booking. If the email you are handling",
+      "changes it (new date, time, place), MOVE that event — do not add a second:",
+      `  jori-calendar update <eventId> --calendar <its calendar, listed above> --from-confirmation <gmail messageId> --booking-ref ${bookingRef} --from <new start> --to <new end> [--location/--description …]`,
+      "If it is a reminder or a repeat of the same confirmation, the event is already right.",
+      "",
+      "Only if this one booking genuinely needs two separate events (e.g. two",
+      "visits under one reference), say why:",
+      '  --booking-dup-ok "<why this booking needs a second event>"',
+    ], 9);
+  }
+}
+
+// ── The overlap guard (create only) ─────────────────────────────────────────
+// See the overlap note in the header. Scoped to `create`: `update`/`delete` already
+// operate on a known eventId, so there is no "which event did you mean"
+// ambiguity for them to resolve. Scoped to OPAQUE (busy) existing events,
+// mirroring the calendar-scheduling skill's own busy/free rule — a transparent
+// awareness event sitting in the window is not a double-booking.
+//
+// Fails OPEN, unlike the attendee guard above: a missed duplicate is a
+// recoverable annoyance (delete the extra event), while refusing every create
+// because a single read call hiccuped would be a worse regression than the bug
+// this fixes. Only the irreversible-harm guard (inviting a third party) fails
+// closed in this file.
+// A create that is itself FREE (transparent) is never a double-booking either:
+// an awareness event such as a delivery's arrival window (email-triage-rules.md
+// § Shipping) is allowed to sit on top of a busy meeting (2026-11-04).
+//
+// It refuses only an existing busy event in the SAME SLOT (start and end each
+// within SAME_SLOT_MS of the new one's): that is what a duplicate looks like
+// (both incidents: a lunch over its own placeholder, an appointment over the
+// other side's invitation for it). A partial overlap is not refused: measured
+// over the month to 2026-12-03, 26 of the 27 creates that overlapped an older
+// busy event were real stacked events (a long event over a recurring call, a
+// multi-day stay over its first evening's plans), and free time is found with
+// `calendar-conflict-check` (and its --free-slots), not here.
+//
+// When the target is one of the owner's commitment calendars (primary, or one
+// listed in `conflict_calendars`), the other commitment calendars are read too:
+// the same appointment put on a second calendar is a duplicate just the same.
+// Each read fails open on its own, so a calendar that cannot be read never
+// blocks a create. A create on any other calendar checks only itself.
+const SAME_SLOT_MS = 15 * 60 * 1000;
+const createIsFree = ["transparent", "free"].includes(String(peekFlag("--transparency") || "").toLowerCase());
+const isPrimaryId = (id) => SELF.has(String(id || "").toLowerCase());
+const commitmentCalendars = [{ id: "primary", name: "primary" }];
+for (const c of Array.isArray(CAL.conflict_calendars) ? CAL.conflict_calendars : []) {
+  const id = String((c && typeof c === "object") ? c.id || "" : c || "").trim();
+  if (id && !isPrimaryId(id) && !commitmentCalendars.some((x) => x.id === id)) {
+    commitmentCalendars.push({ id, name: (c && typeof c === "object" && c.name) ? String(c.name) : id });
+  }
+}
+const sameCalendar = (a, b) => a === b || (isPrimaryId(a) && isPrimaryId(b));
+if (cmd === "create" && !createIsFree) {
+  const from = peekFlag("--from");
+  const to = peekFlag("--to");
+  if (from && to) {
+    const busyOn = (cal) => {
+      const probe = spawnSync(GOG, [
+        "calendar", "events", cal,
+        ...ACCOUNT_ARGS, "--no-input", "-j",
+        "--from", from, "--to", to,
+      ], { encoding: "utf8" });
+      // A failed or unparseable read fails open, per the comment above this
+      // block. A stderr note would just be noise here; the audit log below
+      // still records whether an override was passed.
+      if (probe.status !== 0 || !probe.stdout) return [];
+      let items = [];
+      try { items = eventsOf(probe.stdout); } catch { items = []; }
+      const newStart = Date.parse(from), newEnd = Date.parse(to);
+      const at = (p) => Date.parse(p?.dateTime || p?.date || "");
+      return items.filter((e) =>
+        e && e.status !== "cancelled" && (e.transparency || "opaque") !== "transparent"
+        && Math.abs(at(e.start) - newStart) <= SAME_SLOT_MS && Math.abs(at(e.end) - newEnd) <= SAME_SLOT_MS
+      );
+    };
+    const overlapping = busyOn(calendar);
+    const elsewhere = filedOnTrip || commitmentCalendars.some((c) => sameCalendar(c.id, calendar))
+      ? commitmentCalendars.filter((c) => !sameCalendar(c.id, calendar))
+        .flatMap((c) => busyOn(c.id).map((e) => ({ e, cal: c })))
+      : [];
+    const line = (e) => {
+      const start = e.start?.dateTime || e.start?.date || "?";
+      const end = e.end?.dateTime || e.end?.date || "?";
+      return `  · "${e.summary || "(untitled)"}"  ${start} → ${end}  (id: ${e.id})`;
+    };
+    if ((overlapping.length || elsewhere.length) && overlapOk.trim().length < MIN_OVERLAP_OK_CHARS) {
+      die([
+        ...(overlapping.length ? [
+          `REFUSED: ${overlapping.length} existing event(s) already occupy this slot on "${calendar}":`,
+          "",
+          ...overlapping.map(line),
+          "",
+          "Creating a second event here leaves two overlapping events on the calendar.",
+          "The correct move is almost always to AMEND the existing one instead:",
+          `  jori-calendar update <eventId> --calendar ${calendar} --summary "…" [--from/--to/--description …]`,
+          "",
+        ] : [
+          `REFUSED: an event already occupies this same slot on another of the user's calendars:`,
+          "",
+        ]),
+        ...elsewhere.map(({ e, cal }) => `${line(e)}  on "${cal.name}"`),
+        ...(elsewhere.length ? [
+          "",
+          "If that is this same appointment, do not add a second copy (amend that one;",
+          "a copy kept only for tracking goes on with --transparency transparent).",
+          "",
+        ] : []),
+        "If the overlap is genuinely intentional (the user wants two concurrent",
+        "events, or this really is a deliberate double-book), say why:",
+        '  --overlap-ok "<why this really is a second, separate event>"',
+        "",
+        "See agent/CLAUDE.md § Calendar Invitations and the calendar-scheduling skill.",
+      ], 7);
+    }
+  }
+}
+
+// ── Events the user made (update only) ────────────────────────────────────
+// The overlap guard above sends a duplicate-looking create to `update`, and
+// the user may ask Jori to update an event already on the calendar rather than
+// refuse and ask. The rule for an event the user created: Jori may change
+// anything — time, name, details — only when the new details come from a
+// confirmation email for the same booking; otherwise it may only ADD details
+// (a location where there is none, notes and ticket links appended to the
+// existing description, attachments, a source link).
+//
+// "Made by Jori" is a fact this wrapper stamps on every create
+// (private extended property jori_created=1, below; events created before
+// 2026-11-05 carry gandalf_created=1, which still counts); an event the user organizes without it is the
+// user's. Events created before the stamp carry none and are treated as the
+// user's — the safe side. Whether an email is the confirmation for the same
+// booking is the calling agent's judgment; the wrapper requires it to name that
+// email (`--from-confirmation <gmail messageId>`) and logs it.
+//
+// Events created before the stamp existed: any private extended property
+// marks a Jori event too — the Google Calendar UI never sets one. A job
+// updating an id it stored from its OWN earlier create declares it with
+// `--jori-event "<job>"`, which is logged. Never pass it for an event you
+// found on the calendar rather than created.
+//
+// Fails CLOSED for a restricted change: if the event cannot be read, a time /
+// name change or a description write without --from-confirmation is refused
+// (a wrong edit to the user's own entry is the thing that cannot be undone quietly).
+const ADDITIVE_FLAGS = new Set(["--location", "--description", "--attachment", "--source-url", "--source-title"]);
+const MIN_CONFIRMATION_ID_CHARS = 10;
+// lang-regex-ok: shape of a Gmail message id (machine identifier), not language.
+const CONFIRMATION_ID_RE = /^[A-Za-z0-9_-]+$/;
+
+function setFlag(name, value) {
+  const i = argv.findIndex((a) => a === name || (typeof a === "string" && a.startsWith(`${name}=`)));
+  if (i < 0) return;
+  if (argv[i] === name) argv[i + 1] = value; else argv[i] = `${name}=${value}`;
+}
+
+// Private properties this wrapper also stamps on the user's OWN events (update
+// --booking-ref, update --transit): they describe the booking or the departure,
+// so they never mark an event as Jori's.
+const USER_EVENT_STAMPS = new Set(["jori_booking_ref", "jori_transit", "jori_transit_verified", "jori_transit_source"]);
+
+// The event being updated, read from Google at most once per run (the owner
+// rule below and the departure stamps after it both need it). null = the read
+// failed or returned nothing parseable.
+let eventRead;
+function readEvent() {
+  if (eventRead !== undefined) return eventRead;
+  eventRead = null;
+  const probe = spawnSync(GOG, ["calendar", "event", calendar, eventId, ...ACCOUNT_ARGS, "--no-input", "-j"], { encoding: "utf8" });
+  if (probe.status === 0 && probe.stdout) { try { const j = JSON.parse(probe.stdout); eventRead = j.event || j; } catch {} }
+  return eventRead;
+}
+
+let ownerEvent = null;
+if (cmd === "update") {
+  const changed = argv.filter((t) => typeof t === "string" && t.startsWith("--")).map((t) => t.split("=")[0])
+    .filter((n) => !ADDITIVE_FLAGS.has(n) && !GUEST_PERMISSION_FLAGS.has(n));
+  const wantsDescription = peekFlag("--description") !== undefined;
+  const wantsLocation = peekFlag("--location") !== undefined;
+  const confirmed = fromConfirmation.trim().length >= MIN_CONFIRMATION_ID_CHARS && CONFIRMATION_ID_RE.test(fromConfirmation.trim());
+  if (fromConfirmation && !confirmed) {
+    die([`jori-calendar update: --from-confirmation takes the Gmail messageId of the confirmation email, got "${fromConfirmation}".`]);
+  }
+  if (joriEventClaim && joriEventClaim.trim().length < 3) {
+    die(["jori-calendar update: --jori-event takes the name of the job whose own create stored this event id."]);
+  }
+  if (!confirmed && !joriEventClaim && (changed.length || wantsDescription || wantsLocation)) {
+    const ev = readEvent();
+    const readFailed = !ev || !ev.id;
+    const organizerSelf = ev && ev.organizer && (ev.organizer.self || SELF.has(String(ev.organizer.email || "").toLowerCase()));
+    const priv = (ev && ev.extendedProperties && ev.extendedProperties.private) || {};
+    // jori_booking_ref and the departure stamps are put on the user's own events
+    // too (update --booking-ref / --transit), so they never mark an event as Jori's.
+    const joriMade = priv.jori_created === "1" || priv.gandalf_created === "1" || Object.keys(priv).some((k) => !USER_EVENT_STAMPS.has(k));
+    ownerEvent = readFailed ? null : Boolean(organizerSelf && !joriMade);
+    if (readFailed || ownerEvent) {
+      const refusals = [];
+      if (changed.length) refusals.push(`it changes ${[...new Set(changed)].join(", ")}`);
+      if (readFailed && (wantsDescription || wantsLocation)) refusals.push("the event could not be read, so its notes and location cannot be preserved");
+      if (!readFailed && wantsLocation && String(ev.location || "").trim()) refusals.push(`it replaces the location the user set ("${ev.location}")`);
+      if (refusals.length) {
+        die([
+          readFailed
+            ? `REFUSED: could not read event ${eventId} to check who made it, and ${refusals.join("; ")}.`
+            : `REFUSED: "${ev.summary || "(untitled)"}" is an event the user made, and this update ${refusals.join("; ")}.`,
+          "",
+          "The rule: on an event the user created, " + ASSISTANT + " may change anything",
+          "(time, name, details) ONLY when the new details come from a confirmation",
+          "email for the same booking. Otherwise it may only ADD details: a location",
+          "where there is none, notes and ticket links (appended to the description),",
+          "attachments, a source link.",
+          "",
+          "If a confirmation email for this same booking is where the new details come from:",
+          `  jori-calendar update ${eventId} --calendar ${calendar} --from-confirmation <gmail messageId> [same flags]`,
+          "Otherwise add only the details, e.g.:",
+          `  jori-calendar update ${eventId} --calendar ${calendar} --description "Tickets: <link>"`,
+        ], 8);
+      }
+      // Additive only: the user's notes stay, the new ones go underneath.
+      if (wantsDescription && String(ev.description || "").trim()) {
+        const add = String(peekFlag("--description") || "");
+        const mine = String(ev.description);
+        if (!add.startsWith(mine)) setFlag("--description", `${mine}\n\n${add}`);
+      }
+    }
+  }
+}
+
+// ── Departures: where the time came from (create and update) ──────────────
+// See the departure note in the header. Runs after the owner rule, so a
+// restricted change to the user's own event has already been refused, and an
+// allowed description edit already keeps their notes in front.
+//
+// The departure is known from this run's flags, or, on an update that moves the
+// time, from the event's own stamp. Its time counts as verified only with a
+// source: --transit-source, or --from-confirmation when this run sets the time
+// (the owner rule's licence: the new details come from that email). An update
+// that neither gives a source nor moves the time leaves the verification as it
+// was: what was checked is still the time on the event. The notes line is the
+// user-visible half of the mark; it is added while the time is unverified and
+// taken out once a source is given. On an update whose event cannot be read,
+// the stamps are still written (an unknown prior state is left untouched) and
+// the notes are left alone.
+const TRANSIT_UNVERIFIED_NOTE = "Heads-up: this departure time hasn't been checked against a timetable or a booking yet.";
+const transitProps = [];
+let transitVerified = null; // null: not a departure, or its state is not known
+let transitSource = "";
+if (cmd === "create" || cmd === "update") {
+  const setsTime = peekFlag("--from") !== undefined || peekFlag("--to") !== undefined;
+  const confirmationOk = fromConfirmation.trim().length >= MIN_CONFIRMATION_ID_CHARS && CONFIRMATION_ID_RE.test(fromConfirmation.trim());
+  transitSource = transitSourceArg || (confirmationOk && setsTime ? `confirmation email ${fromConfirmation.trim()}` : "");
+  let current = null;
+  if (cmd === "update" && (transitDeclared || setsTime)) {
+    const ev = readEvent();
+    current = ev && ev.id ? ev : null;
+  }
+  const currentPriv = (current && current.extendedProperties && current.extendedProperties.private) || {};
+  const keep = cmd === "update" && !transitSource && !setsTime;
+  if (transitDeclared || currentPriv.jori_transit === "1") {
+    transitProps.push("jori_transit=1");
+    if (!(keep && !current)) {
+      transitVerified = keep ? currentPriv.jori_transit_verified === "1" : Boolean(transitSource);
+      if (!(keep && transitVerified)) transitProps.push(`jori_transit_verified=${transitVerified ? 1 : 0}`);
+      if (transitVerified && !keep) transitProps.push(`jori_transit_source=${privatePropValue(transitSource)}`);
+      const given = peekFlag("--description");
+      const base = given !== undefined ? String(given) : cmd === "create" ? "" : current ? String(current.description || "") : null;
+      if (base !== null) {
+        const next = transitVerified ? withoutTransitNote(base) : withTransitNote(base);
+        if (next !== base) {
+          if (given !== undefined) setFlag("--description", next); else argv.push("--description", next);
+        }
+      }
+    }
+    if (transitVerified === false) {
+      console.error([
+        "jori-calendar: saved as a departure whose time is NOT verified (no --transit-source).",
+        "The hum will not count down to it; it will say to check the timetable. Once the time is",
+        "checked against a timetable or the booking, mark it:",
+        `  jori-calendar update ${eventId || "<eventId>"} --calendar ${calendar} --transit-source "<timetable URL | confirmation number | operator page>"`,
+      ].join("\n"));
+    }
+  }
+}
+
+function withTransitNote(text) {
+  if (text.includes(TRANSIT_UNVERIFIED_NOTE)) return text;
+  return text.trim() ? `${text}\n\n${TRANSIT_UNVERIFIED_NOTE}` : TRANSIT_UNVERIFIED_NOTE;
+}
+function withoutTransitNote(text) {
+  if (!text.includes(TRANSIT_UNVERIFIED_NOTE)) return text;
+  return text.split(`\n\n${TRANSIT_UNVERIFIED_NOTE}`).join("").split(TRANSIT_UNVERIFIED_NOTE).join("").trim();
+}
+
+// gog reads --private-prop as a comma-separated list of key=value pairs, and
+// Google caps a property's value (1024 characters): escape the three characters
+// that would break the pair (% , =) and stop short of the cap. The full source
+// is in the audit row.
+function privatePropValue(s) {
+  let out = "";
+  for (const ch of String(s)) {
+    const e = ch === "%" ? "%25" : ch === "," ? "%2C" : ch === "=" ? "%3D" : ch;
+    if (out.length + e.length > 1000) break;
+    out += e;
+  }
+  return out;
+}
+
+// ── Build the gog invocation ─────────────────────────────────────────────
+const gogArgs = ["calendar", cmd === "create" ? "create" : cmd, calendar];
+if (eventId) gogArgs.push(eventId);
+gogArgs.push(...ACCOUNT_ARGS, "--no-input");
+if (replaceAttendees.length) gogArgs.push("--attendees", replaceAttendees.join(","));
+if (addAttendees.length) gogArgs.push("--add-attendee", addAttendees.join(","));
+// Attendees exist, so they must actually be notified — an invite nobody is told
+// about is worse than none. (CLAUDE.md § Calendar Invitations.) This keys off
+// the merged list, so it now covers --add-attendee too; before 2026-09-04 an
+// --add-attendee invite got `none` and reached the guest with no notification.
+gogArgs.push("--send-updates", sendUpdates || (attendees.length ? "all" : "none"));
+// Stamp every event Jori creates, so the owner-event rule above can tell
+// Jori's events from the ones the user made.
+if (cmd === "create") gogArgs.push("--private-prop", "jori_created=1");
+// The booking's confirmation number, so the guard above finds it by its stamp.
+if (bookingRef) gogArgs.push("--private-prop", `jori_booking_ref=${bookingRef}`);
+// A departure, and whether its time is verified (the hum's calendar lane reads these).
+for (const p of transitProps) gogArgs.push("--private-prop", p);
+gogArgs.push(...argv);
+if (dryRun) gogArgs.push("--dry-run");
+
+// ── Write the audit row BEFORE the call ──────────────────────────────────
+// Before, not after: if gog succeeds and this process dies, an unlogged invite
+// is exactly the case the nightly audit must flag. An extra row for a failed
+// write is harmless; a missing row for a successful one is the blind spot.
+try {
+  fs.mkdirSync(path.dirname(LOG), { recursive: true });
+  fs.appendFileSync(LOG, JSON.stringify({
+    ts: new Date().toISOString(),
+    action: cmd,
+    calendar,
+    asked_calendar: filedOnTrip ? askedCalendar : null, // set when the trip's own calendar was used instead
+    event_id: eventId,
+    // `attendees` stays the merged set every reader already expects; the two
+    // split fields are what let the audit answer a PER-ATTENDEE question —
+    // "is this specific guest covered by an authorization?" — which it could
+    // not do while an --add-attendee write recorded an empty list.
+    attendees,
+    attendees_replace: replaceAttendees,
+    attendees_add: addAttendees,
+    authorization: authorization || null,
+    // Non-null only when a create's overlap guard was actually overridden —
+    // lets a future audit spot every deliberate double-book, same idea as the
+    // attendee authorization field above.
+    overlap_override: overlapOk || null,
+    // The confirmation email that licensed changing an event the user made,
+    // and whether this update touched one of the user's own events (null = not checked).
+    from_confirmation: fromConfirmation || null,
+    owner_event: ownerEvent,
+    jori_event_claim: joriEventClaim || null,
+    booking_ref: bookingRef || null,
+    booking_dup_override: bookingDupOk || null,
+    their_invite_override: theirInviteOk || null,
+    // A departure: whether its time was verified and where it came from
+    // (null = not a departure, or not known to be one).
+    transit_verified: transitVerified,
+    transit_source: transitVerified && transitSource ? transitSource : null,
+    dry_run: Boolean(dryRun),
+  }) + "\n");
+} catch (e) {
+  console.error(`jori-calendar: could not write the audit log (${e.message}) — refusing rather than writing an unauditable invite`);
+  if (attendees.length) process.exit(5);
+}
+
+// ── Zoom: set the event's video conference, not just a link ──────────────
+// The owner wants a Zoom meeting scheduled through Google Calendar to have its
+// video conferencing field set to Zoom, so that it connects their link
+// automatically. A create/update whose location or description carries a Zoom join
+// link gets that link attached as the event's conferenceData ("Zoom Meeting",
+// the same as picking the Zoom add-on in Calendar), so Calendar shows a Join
+// button. gog cannot set it, so lib/calendar-zoom.mjs PATCHes it right after
+// gog's write. An event that already has a video conference is left alone.
+const zoomLink = (cmd === "create" || cmd === "update") && !dryRun && !noZoomConference
+  && process.env.JORI_CALENDAR_ZOOM !== "off"
+  ? (await import("../lib/calendar-zoom.mjs")).findZoomLink(peekFlag("--location"), peekFlag("--description"))
+  : null;
+
+if (!zoomLink) {
+  const res = spawnSync(GOG, gogArgs, { stdio: "inherit" });
+  process.exit(res.status ?? 1);
+}
+
+const zoom = await import("../lib/calendar-zoom.mjs");
+// Capture stdout to learn a new event's id, then pass it through unchanged.
+const res = spawnSync(GOG, gogArgs, { stdio: ["inherit", "pipe", "inherit"], encoding: "utf8" });
+if (res.stdout) process.stdout.write(res.stdout);
+if (res.status !== 0) process.exit(res.status ?? 1);
+let zoomEventId = eventId || zoom.parseCreatedId(res.stdout);
+if (!zoomEventId) {
+  // Text output we could not read: find the event we just wrote by its window and title.
+  const from = peekFlag("--from"), to = peekFlag("--to"), summary = peekFlag("--summary");
+  if (from && to) {
+    const probe = spawnSync(GOG, ["calendar", "events", calendar, `--from=${from}`, `--to=${to}`, ...ACCOUNT_ARGS, "--no-input", "-j"], { encoding: "utf8" });
+    try {
+      const items = JSON.parse(probe.stdout || "{}").events || JSON.parse(probe.stdout || "{}").items || [];
+      const hit = items.filter((e) => e && e.summary === summary).pop();
+      if (hit) zoomEventId = hit.id;
+    } catch { /* fall through */ }
+  }
+}
+const passcode = zoom.findPasscode(peekFlag("--description"));
+const z = zoomEventId
+  ? await zoom.attachZoom({ gog: GOG, account: ACCOUNT, calendar, eventId: zoomEventId, link: zoomLink, passcode })
+  : { ok: false, reason: "could not tell which event was written" };
+// The event itself was written; a failed attach is reported, never fatal.
+if (!z.ok) console.error(`jori-calendar: event saved, but Zoom was not set as its video conference (${z.reason}). The link is still in the event.`);
+else if (!z.skipped) console.error("jori-calendar: Zoom set as the event's video conference.");
+// Its own log, not calendar-writes.jsonl: the attendee audit matches rows there by
+// event id, and a row with no guest data must never look like a covering write.
+try {
+  fs.appendFileSync(path.join(path.dirname(LOG), "calendar-zoom.jsonl"), JSON.stringify({ ts: new Date().toISOString(), action: "zoom-conference", calendar, event_id: zoomEventId || null, ok: z.ok, skipped: Boolean(z.skipped), reason: z.reason || null }) + "\n");
+} catch { /* audit row is best-effort here: no guest is involved */ }
+process.exit(0);

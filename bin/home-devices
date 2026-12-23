@@ -1,0 +1,1897 @@
+#!/usr/bin/env python3
+"""home-devices — heartbeat sweep of the installation's fixed home devices.
+
+    home-devices sweep [--dry-run [--daily-text]]   # probe every device, email on DOWN / back UP (cron, every 2 min)
+    home-devices status              # table of the last sweep's view
+    home-devices unlisted            # DHCP leases / client-list MACs NOT in the roster (to decide what to add)
+    home-devices outages [--device NAME] [--days N]   # how often each device dropped and how long it took to reconnect
+
+Requirement: watch every fixed device at each of the user's sites and email
+the user when one drops off or comes back. The host's OWN liveness is a
+separate, off-box concern (bin/minibeat + checkMinibeat in firebase), because
+a dead host can't report itself.
+
+The roster is agent/local/config/home-devices.json (private; see its `_doc`):
+`sites`, `devices`, `ignore`, `ring_battery_alert_pct`. With no roster the
+sweep is off: every command says "no home devices configured" and exits 0.
+
+How a device is judged, by site kind:
+
+  router  a LAN behind a router we can SSH into as root (`router_ssh`, e.g. an
+          OpenWrt box that is also the DHCP server). Devices are keyed by MAC
+          (DHCP addresses drift, MACs don't). Each sweep reads the router's
+          lease table to turn MAC -> IP, then, ON THE ROUTER:
+            1. ping once — most devices answer;
+            2. if not, drop the neighbour entry and ping again, then read the
+               ARP entry. An ARP answer from the right MAC proves the device is
+               on the LAN even when it ignores ICMP (cameras, TVs, ...). The
+               probe runs on the router because clearing an ARP entry needs root.
+          Every address is probed in parallel, on the interface the router
+          routes it through, so one sweep costs about one device's timeout.
+          `lan_iface` (default br-lan) may be a list: a router that also sits
+          on a second LAN (plugged into another router's LAN port) watches
+          both. A device that never gets a lease from this router (a fixed
+          address, or a LAN with its own DHCP server) carries `lease: false`,
+          so it doesn't count toward the broken-lease-list test, and may
+          carry `ip`, its known address, used like a remembered one.
+          A device behind a Wi-Fi extender may be answered for with the
+          extender's MAC: list it in `alt_macs`. Because an extender answers
+          for every device behind it, an alt MAC is looked for in the ARP
+          table only after the device's own MAC, its last good address and
+          its roster `ip` all came up empty.
+          A device with no lease record is looked for in the router's ARP
+          table, then at its roster `ip` AND its last good address (kept in the
+          state file): either may be the stale one. There
+          only an answer from its own MAC or an alt MAC counts (its own MAC
+          wins when both addresses answer): a ping says
+          something answers, not what, so a ping with no MAC to show is
+          "couldn't check", and another MAC means the address moved on. A
+          device found nowhere is "no DHCP lease" (a miss), unless the lease
+          list itself looks broken (missing at least half of the site's
+          devices that aren't already DOWN, and at least 2 of them, as after a
+          DHCP restart; a device already DOWN says nothing about the list):
+          then it is "couldn't check", not judged, so a failed lease list
+          can't call the LAN offline. A no-lease device still not found is
+          searched for once by its own MAC: the router pings every address
+          beside its own (scan_lan), at most once per SCAN_EVERY_MIN per site,
+          so a device whose address changed while it was quiet is found again.
+          A device that has an address and doesn't answer there is a
+          miss as always, however many fail in the same sweep.
+  remote  a site with no box of ours on its LAN, reached over a routed tunnel
+          (a subnet route through a device there). Devices are keyed by IP and
+          judged from HERE: ping, then a TCP connect to the device's `ports`,
+          all of the site's devices side by side.
+          Everything there depends on the device that carries the route, so it
+          is the site's ANCHOR: if it doesn't answer, the other devices are "not
+          judged" and the one email says the whole site is unreachable (the
+          site's `unreachable_cause` says what that can mean). A router site's
+          router is its anchor the same way.
+
+Cloud-judged devices (any site):
+
+  ring        cameras and doorbells stream only to their cloud, so there is
+              nothing local to probe: they are judged by the cloud's
+              `alerts.connection`, which also means a camera is still judged
+              while its site's anchor is down. One cloud query per sweep covers
+              every camera; the login is homectl's (refreshed in place).
+              `ring_name` is matched case-insensitively.
+  lock_cloud  a lock whose LAN presence proves nothing (behind an extender that
+              answers ARP for it) is judged by its cloud `connected` flag, via
+              the `device_state(lock)` of the installation's `lock_cloud_script`.
+              The entry's `lock` names which lock (none = the script's
+              default); every lock is read in one subprocess per sweep.
+
+  ttlock_internet  a home with nothing of ours on its network but TTLock lock
+              gateways (Wi-Fi boxes that talk only to TTLock's cloud) is judged
+              by those gateways: its internet is up while ANY of the entry's
+              `gateways` (TTLock gateway ids) is online, and down when all of
+              them are offline. So one flaky gateway raises nothing, and a power
+              cut or a dead router reads the same as the line going down (to a
+              tenant it is the same outage). One `lock-health gateways --json`
+              per sweep (`ttlock_gateways_command` overrides the path) reads
+              the whole account; when it can't be read the entry is "not
+              judged", never DOWN. When every gateway on the account is offline
+              at once, the detail says TTLock itself is the likelier cause.
+              `lock-health gateways --where` lists the ids with their homes.
+
+Listed devices (a LAN we can't route to, behind a router in router mode):
+
+  client_list judged by whether that router's own attached-devices page lists
+              the device's MAC. The site's `client_list` says how to read it;
+              the reading is cached and refreshed at most every `every_min`
+              (never under 10), with a logout after each read, because such
+              routers allow one admin session and a person may be in it. See
+              read_client_list for the rules (a refused password is not retried,
+              another session is never forced out, `paused_until`).
+
+Tiers: an entry with `tier: "daily"` is watched the same way but never emailed;
+its changes go into the daily summary once a day (flush_daily). Everything else
+is the immediate tier.
+
+One sweep at a time: a sweep takes an flock (`home-devices-state.json.lock`) and
+a sweep that finds it held skips (cron starts one every 2 minutes, and a slow
+one used to overlap the next, so both queued the daily section and could email
+a DOWN twice); a lock held 20 minutes is a wedged sweep and is ignored.
+
+A site's `witness` ({name, host, port}) is a second way in that does not go
+through its signal device (a server there with its own VPN address). It tells
+"the router is offline" from "the home's internet is down": see group_by_site.
+
+A site's `maintenance_until` (ISO with offset) turns its failures into "not
+judged" until then, so planned work (a router swap) sends no burst of
+Offline / Back online mail. An entry's `down_note` is printed under its
+Offline line (e.g. what else depends on it).
+
+Both cloud checks run under homectl's own interpreter: the python next to the
+homectl the installation binds at bin/homectl (HOMECTL_BIN, or `homectl_bin` /
+`homectl_python` / `homectl_dir` in the roster, override it). Without one they
+report "not judged", never DOWN.
+
+Camera batteries: the same cloud query reports each camera's battery when one
+is fitted (health.battery_present — mains-powered cameras report a fake 100).
+One email when a battery reaches ring_battery_alert_pct, and one "recharged"
+email once it is back above that +5, so a battery hovering at the threshold
+can't spam. A site's `ring_prefix` maps a camera name to the site.
+
+A device is reported DOWN after DOWN_AFTER consecutive failed sweeps (a Wi-Fi
+IoT device missing one 2-minute probe is normal), and UP on the first good
+sweep after that. A roster entry can raise that bar with `down_after_min`: it
+must ALSO have been failing continuously for that many minutes (a doorbell
+whose Wi-Fi power-save naps would otherwise flap Offline/Back online several
+times a day; alert only on an outage longer than the hold). A nap shorter than
+the hold sends nothing, neither the DOWN nor the matching UP.
+
+A roster entry can also LOWER the bar for a while with `down_after` (a count
+of failed sweeps, e.g. 1 to hear about every miss of a device being watched)
+and `down_after_until` (an ISO date-time with offset; after it the device is
+back on DOWN_AFTER on its own, so a temporary watch cannot outlive its reason).
+Without `down_after_until`, `down_after` holds until removed.
+
+Outage log: every DOWN and every UP also appends one line to
+data/home-devices-outages.jsonl, whether or not an email goes out. A device's
+row is {device, site, down_at, up_at, duration_seconds, last_seen}: when it
+goes DOWN a row with up_at and duration_seconds null; when it comes back a
+second row with the same down_at, now complete (the file is append-only; a
+reader pairs rows by device + down_at and the later one wins). `down_at` is the
+first missed sweep (the state's failing_since), not the moment the alert fired,
+and `up_at` is the first good sweep, so each time is good to about one sweep
+(2 minutes). `last_seen` is the last good sweep before the drop. A nap shorter
+than the hold or the DOWN_AFTER bar never goes DOWN and is not logged.
+`home-devices outages` reads it back.
+
+A home's internet outage is ONE email down and ONE back, not one per device:
+see group_by_site.
+
+Alerts go out as ONE email per sweep via email-send to the instance owner
+(`alert_to` in the roster overrides); if the send fails (e.g. the site's
+internet is down, which minibeat reports separately) they stay queued in the
+state file and go with the next successful sweep. They skip the speak gate
+(SPEAK_GATE_EMAIL=0, system/speak-gate.md § Live, email): the owner's
+choice, because the gate can fold a long outage of an access point
+into the next morning's summary as a "routine repeat flapper". A device alert
+is the whole point of this job and arrives as its own email, every time. If
+email-send still prints "Held:" it was not sent: the log says so and the
+events are dropped rather than re-held every two minutes. Plugs and bulbs that
+guests switch off at the wall are indistinguishable from dropped ones, so they
+are never emailed: they belong in the daily tier.
+"""
+import argparse
+import contextlib
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+HOME = os.path.expanduser("~")
+# cron's PATH has no /opt/homebrew/bin, and email-send is `#!/usr/bin/env node`.
+# cron's PATH is /usr/bin:/bin — no /sbin (ping) either.
+os.environ["PATH"] = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:" + os.environ.get("PATH", "")
+
+# The kernel tree this file runs from (it sits in <kernel>/bin/ in every
+# layout), and the installation's kernel tree, where state lives (the Python
+# twin of lib/root.cjs installTools(): JORI_HOME, else ~/Dev/jori, plus the
+# layout's KERNEL_SUBDIR read from root.cjs so it is written down once).
+CODE_TOOLS = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _kernel_subdir():
+    try:
+        with open(os.path.join(CODE_TOOLS, "lib", "root.cjs")) as f:
+            m = re.search(r'^const KERNEL_SUBDIR = "([^"]*)";', f.read(), re.M)
+        return m.group(1) if m else ""
+    except OSError:
+        return ""
+
+
+INSTALL = os.environ.get("JORI_HOME") or os.path.join(HOME, "Dev", "jori")
+INSTALL_TOOLS = os.path.join(INSTALL, _kernel_subdir())
+TOOLS = os.path.join(os.environ["JORI_HOME"], _kernel_subdir()) if os.environ.get("JORI_HOME") else CODE_TOOLS
+LOCAL = os.environ.get("JORI_LOCAL_DIR") or os.path.join(TOOLS, "agent", "local")
+ROSTER = os.path.join(LOCAL, "config", "home-devices.json")
+STATE = os.path.join(INSTALL_TOOLS, "data", "home-devices-state.json")
+OUTAGES = os.path.join(INSTALL_TOOLS, "data", "home-devices-outages.jsonl")
+EMAIL_SEND = os.environ.get("HOME_DEVICES_EMAIL_SEND") or os.path.join(TOOLS, "bin", "email-send")
+DOWN_AFTER = 3  # consecutive failed sweeps; at a 2-min cadence ~6 min
+NOT_CONFIGURED = "no home devices configured (agent/local/config/home-devices.json)"
+SCAN_EVERY_MIN = 30  # a router site's LAN is scanned for a lost device at most this often
+SWEEP_LOCK = STATE + ".lock"
+SWEEP_STALE_MIN = 20  # a sweep this old is wedged, not slow: the next one runs anyway
+
+
+def load(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return default
+
+
+def save(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
+def instance():
+    """The identity values this tool needs (lib/instance.cjs: local file, then env)."""
+    keys = {"owner_email": "JORI_OWNER_EMAIL", "tz": "JORI_TZ", "host": "JORI_HOST", "host_label": "JORI_HOST_LABEL"}
+    out = {"owner_email": "", "tz": "", "host": "", "host_label": "the host"}
+    f = load(os.path.join(LOCAL, "instance.json"), {})
+    for k, env in keys.items():
+        if f.get(k):
+            out[k] = f[k]
+        if os.environ.get(env):
+            out[k] = os.environ[env]
+    return out
+
+
+INST = instance()
+
+
+def load_env():
+    """cron-run loads .env for us; a hand run needs the same values (the cloud
+    checks' subprocesses inherit them)."""
+    try:
+        with open(os.path.join(INSTALL_TOOLS, ".env")) as f:
+            lines = f.read().splitlines()
+    except FileNotFoundError:
+        return
+    for line in lines:
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+def roster_cfg():
+    """The roster, or None when this installation has none."""
+    cfg = load(ROSTER, None)
+    if not isinstance(cfg, dict) or not cfg.get("devices"):
+        return None
+    return cfg
+
+
+def expand(p):
+    return os.path.expanduser(p) if isinstance(p, str) else p
+
+
+def homectl_env(cfg):
+    """(python, cwd) of the installation's homectl, or (None, None)."""
+    py, cwd = expand(cfg.get("homectl_python")), expand(cfg.get("homectl_dir"))
+    if py and cwd:
+        return py, cwd
+    bins = [os.environ.get("HOMECTL_BIN")] + [expand(b) for b in ([cfg["homectl_bin"]] if isinstance(cfg.get("homectl_bin"), str) else cfg.get("homectl_bin") or [])]
+    bins.append(os.path.join(INSTALL_TOOLS, "bin", "homectl"))
+    for b in bins:
+        if not b or not os.path.exists(b):
+            continue
+        # bin/homectl is a symlink to <tree>/.venv/bin/homectl: one level is the venv.
+        target = b
+        if os.path.islink(b):
+            target = os.readlink(b)
+            if not os.path.isabs(target):
+                target = os.path.join(os.path.dirname(b), target)
+        venv_bin = os.path.dirname(target)
+        return py or os.path.join(venv_bin, "python"), cwd or os.path.dirname(os.path.dirname(venv_bin))
+    return py, cwd
+
+
+def now_iso():
+    return dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")
+
+
+def local_time(iso):
+    t = dt.datetime.fromisoformat(iso)
+    try:
+        from zoneinfo import ZoneInfo
+        t = t.astimezone(ZoneInfo(INST["tz"])) if INST["tz"] else t.astimezone()
+    except Exception:
+        pass
+    return t.strftime("%b %-d, %-I:%M %p")
+
+
+# Runs on a router site's router (BusyBox ash). Reads "ip" lines on stdin,
+# prints "<ip> ping [<mac>]" | "<ip> arp <mac>" | "<ip> none" for each.
+# Every address is probed in its own background job and the lines are
+# collected at the end, so a sweep takes about as long as the slowest device
+# rather than the sum of them (a site with dozens of devices, several of them
+# off, took minutes probed one at a time). Each address is looked up on the
+# interface the router actually routes it through (`ip route get`), so one
+# router can probe several of its LANs; $IFACE is only the fallback.
+PROBE = r"""
+D=$(mktemp -d /tmp/hd-probe.XXXXXX)
+n=0
+while read ip; do
+  [ -n "$ip" ] || continue
+  n=$((n + 1))
+  (
+    dev=$(ip route get "$ip" 2>/dev/null | sed -n 's/.* dev \([^ ]*\).*/\1/p')
+    dev=${dev:-$IFACE}
+    if ping -c1 -W1 "$ip" >/dev/null 2>&1; then
+      # Say which MAC answered: at an address we only remember, a ping proves
+      # that something is there, not what.
+      echo "$ip ping $(ip neigh show "$ip" dev "$dev" | awk '/lladdr/ && !/FAILED|INCOMPLETE/ {print $3}')"
+      exit 0
+    fi
+    # Power-saving Wi-Fi devices (doorbells) need a few ARP tries and a moment
+    # to wake - a 1-ping/1-second window missed a doorbell while it was fine.
+    ip neigh del "$ip" dev "$dev" 2>/dev/null
+    ping -c3 -W1 "$ip" >/dev/null 2>&1
+    sleep 2
+    mac=$(ip neigh show "$ip" dev "$dev" | awk '/lladdr/ && !/FAILED|INCOMPLETE/ {print $3}')
+    if [ -n "$mac" ]; then echo "$ip arp $mac"; else echo "$ip none"; fi
+  ) > "$D/$n" 2>/dev/null &
+done
+wait
+cat "$D"/* 2>/dev/null
+rm -rf "$D"
+"""
+
+
+# Runs on a router site's router: pings every address of the /24 around the
+# router's own address on each interface in $IFACES, so the neighbour table
+# fills with whatever is there now, then prints that table. In batches, so a
+# small router isn't asked to run 254 pings at once.
+SCAN = r"""
+for dev in $IFACES; do
+  for addr in $(ip -4 addr show dev "$dev" | awk '/inet /{sub("/.*", "", $2); print $2}'); do
+    net=${addr%.*}
+    n=1
+    while [ $n -le 254 ]; do
+      [ "$net.$n" = "$addr" ] || ping -c1 -W1 "$net.$n" >/dev/null 2>&1 &
+      [ $((n % 64)) -eq 0 ] && wait
+      n=$((n + 1))
+    done
+    wait
+  done
+  ip neigh show dev "$dev"
+done
+"""
+
+
+def router_ssh(site, cmd, stdin=None, timeout=60):
+    return subprocess.run(
+        ["ssh", "-o", "ConnectTimeout=5", "-o", "BatchMode=yes", site["router_ssh"], cmd],
+        # A lease's hostname is whatever the client sent, not always UTF-8.
+        input=stdin, capture_output=True, text=True, errors="replace", timeout=timeout,
+    )
+
+
+def leases(site):
+    """MAC -> (ip, hostname) from the router's dnsmasq lease file."""
+    r = router_ssh(site, site.get("lease_file_cmd", "cat /tmp/dhcp.leases"))
+    if r.returncode != 0:
+        raise RuntimeError(r.stderr.strip() or f"ssh exit {r.returncode}")
+    out = {}
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 4:
+            out[parts[1].lower()] = (parts[2], parts[3])
+    return out
+
+
+def lan_ifaces(site):
+    """The router's LAN interface(s): `lan_iface` is one name or a list, for a
+    router that sits on more than one LAN (e.g. its own, plus the LAN of a
+    second router it is plugged into)."""
+    i = site.get("lan_iface", "br-lan")
+    return [i] if isinstance(i, str) else list(i)
+
+
+def neighbors(site):
+    """MAC -> IPv4 from the router's neighbour (ARP) table, for a device whose
+    DHCP lease record is missing (the lease file is only a convenience: a
+    dnsmasq restart that drops or rejects lines loses the records of devices
+    that are still on the LAN, and a device with a static address never had
+    one). A fresh entry beats a stale one; an unresolved one is no evidence.
+    Returns (MAC -> IPv4, the set of MACs seen at more than one address: a
+    Wi-Fi extender's, which answers for every device behind it)."""
+    try:
+        r = router_ssh(site, "; ".join(f"ip neigh show dev {i}" for i in lan_ifaces(site)))
+    except Exception:
+        return {}, set()
+    if r.returncode != 0:
+        return {}, set()
+    return parse_neighbors(r.stdout)
+
+
+def parse_neighbors(text):
+    """`ip neigh` lines -> what neighbors() returns."""
+    rank = {"REACHABLE": 0, "DELAY": 1, "PROBE": 1, "PERMANENT": 1, "STALE": 2}
+    best = {}
+    addrs = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 4 or "lladdr" not in parts or ":" in parts[0]:
+            continue
+        mac = parts[parts.index("lladdr") + 1].lower()
+        state = parts[-1]
+        if state not in rank:
+            continue  # FAILED / INCOMPLETE
+        addrs.setdefault(mac, set()).add(parts[0])
+        if mac not in best or rank[state] < best[mac][0]:
+            best[mac] = (rank[state], parts[0])
+    return {mac: ip for mac, (_, ip) in best.items()}, {m for m, a in addrs.items() if len(a) > 1}
+
+
+def scan_lan(site):
+    """MAC -> IPv4 of everything that answers on the router's LAN(s) now.
+    Best effort: {} when the scan fails, and the sweep judges without it."""
+    ifaces = lan_ifaces(site)
+    try:
+        r = router_ssh(site, f"IFACES='{' '.join(ifaces)}'\n" + SCAN, timeout=30 + 30 * len(ifaces))
+    except Exception:
+        return {}
+    return parse_neighbors(r.stdout)[0] if r.returncode == 0 else {}
+
+
+def scan_due(scans, key, t):
+    """May this site's LAN be scanned at `t` (ISO)? Says yes at most once per
+    SCAN_EVERY_MIN, and records the yes in `scans` (site key -> time)."""
+    last = scans.get(key)
+    if last and dt.timedelta(0) <= dt.datetime.fromisoformat(t) - dt.datetime.fromisoformat(last) < dt.timedelta(minutes=SCAN_EVERY_MIN):
+        return False
+    scans[key] = t
+    return True
+
+
+def probe(site, ips):
+    if not ips:
+        return {}
+    iface = lan_ifaces(site)[0]
+    r = router_ssh(site, f"IFACE={iface}\n" + PROBE, stdin="\n".join(ips) + "\n", timeout=30 + 4 * len(ips))
+    res = {}
+    for line in r.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            res[parts[0]] = parts[1:]
+    return res
+
+
+LOCKS = {"data": "unfetched"}
+DEFAULT_LOCK = "_default"
+
+
+def lock_cloud_states(cfg):
+    """Lock key -> True / False from the lock's cloud (None for one that
+    couldn't be asked), or None when the cloud couldn't be asked at all. Every
+    lock_cloud entry's `lock` (a key the script's device_state(lock) knows;
+    none = the script's own default lock) is read in ONE subprocess per sweep."""
+    if LOCKS["data"] != "unfetched":
+        return LOCKS["data"]
+    LOCKS["data"] = None
+    script = cfg.get("lock_cloud_script")
+    py, _ = homectl_env(cfg)
+    keys = sorted({d.get("lock") or DEFAULT_LOCK for d in cfg.get("devices", []) if d.get("check") == "lock_cloud"})
+    if not script or not py or not keys:
+        return None
+    script = expand(script)
+    if not os.path.isabs(script):
+        script = os.path.join(TOOLS, script)
+    code = (
+        "import importlib.util,json,sys;"
+        f"s=importlib.util.spec_from_file_location('h',{script!r});"
+        "h=importlib.util.module_from_spec(s);s.loader.exec_module(h);\n"
+        "out={}\n"
+        f"for k in {keys!r}:\n"
+        "    try:\n"
+        f"        d,a=h.device_state() if k=={DEFAULT_LOCK!r} else h.device_state(k)\n"
+        "        out[k]=d.get('connected')\n"
+        "    except Exception:\n"
+        "        out[k]=None\n"
+        "print(json.dumps(out))"
+    )
+    try:
+        r = subprocess.run([py, "-c", code], capture_output=True, text=True, timeout=45 + 15 * len(keys))
+        v = json.loads(r.stdout.strip().splitlines()[-1])
+        LOCKS["data"] = {k: (x if isinstance(x, bool) else None) for k, x in v.items()} if isinstance(v, dict) else None
+    except Exception:
+        LOCKS["data"] = None
+    return LOCKS["data"]
+
+
+TTLOCK_GW = {"data": "unfetched"}
+
+
+def ttlock_gateways(cfg):
+    """TTLock gateway id -> online (bool) for the whole account, or None when
+    the account couldn't be read. ONE `lock-health gateways --json` per sweep;
+    lock-health already holds the TTLock client id and borrows the hub's token."""
+    if TTLOCK_GW["data"] != "unfetched":
+        return TTLOCK_GW["data"]
+    TTLOCK_GW["data"] = None
+    cmd = expand(cfg.get("ttlock_gateways_command") or "bin/lock-health")
+    if not os.path.isabs(cmd):
+        cmd = os.path.join(TOOLS, cmd)
+    try:
+        r = subprocess.run([cmd, "gateways", "--json"], capture_output=True, text=True, timeout=90)
+        v = json.loads((r.stdout or "").strip().splitlines()[-1])
+        if isinstance(v, dict) and v.get("ok") and isinstance(v.get("gateways"), list):
+            TTLOCK_GW["data"] = {int(g["id"]): g.get("online") is True for g in v["gateways"] if isinstance(g, dict) and "id" in g}
+    except Exception:
+        TTLOCK_GW["data"] = None
+    return TTLOCK_GW["data"]
+
+
+def check_ttlock_internet(cfg, devs):
+    results = {}
+    if not devs:
+        return results
+    gws = ttlock_gateways(cfg)
+    everyone_off = bool(gws) and not any(gws.values())
+    for d in devs:
+        ids = [int(x) for x in d.get("gateways", [])]
+        if gws is None:
+            results[d["name"]] = (None, "TTLock cloud unavailable")
+            continue
+        known = [i for i in ids if i in gws]
+        if not known:
+            results[d["name"]] = (None, "none of its gateways are on the TTLock account")
+            continue
+        on = sum(1 for i in known if gws[i])
+        if on:
+            results[d["name"]] = (True, f"TTLock: {on} of {len(known)} gateways online")
+        elif everyone_off and len(gws) > len(known):
+            results[d["name"]] = (False, f"TTLock: all {len(known)} gateways offline, and so is every other gateway on the account: more likely TTLock itself than this internet")
+        else:
+            results[d["name"]] = (False, f"TTLock: all {len(known)} gateways offline")
+    return results
+
+
+def lock_cloud_result(cfg, d):
+    c = (lock_cloud_states(cfg) or {}).get(d.get("lock") or DEFAULT_LOCK)
+    return c, {True: "cloud: connected", False: "cloud: NOT connected", None: "cloud API unavailable"}[c]
+
+
+RING_Q = """
+import asyncio, json
+from homectl.devices.ring import RingClient
+async def main():
+    c = RingClient()
+    try:
+        d = (await c._get_ring()).devices()
+        out = {}
+        for x in list(d.doorbots) + list(d.stickup_cams):
+            h = x._attrs.get("health") or {}
+            batt = h.get("battery_percentage") if h.get("battery_present") else None
+            out[x.name] = {"conn": (x._attrs.get("alerts") or {}).get("connection"), "battery": batt}
+        print(json.dumps(out))
+    finally:
+        await c.close()
+asyncio.run(main())
+"""
+
+
+RING = {"data": "unfetched"}
+
+
+def ring_connections(cfg):
+    """Camera name -> {"conn": "online"/..., "battery": pct|None}, or None if
+    the cloud couldn't be asked. Fetched once per sweep, shared by the
+    connection and battery checks."""
+    if RING["data"] == "unfetched":
+        py, cwd = homectl_env(cfg)
+        if not py:
+            RING["data"] = None
+            return None
+        try:
+            r = subprocess.run([py, "-c", RING_Q], capture_output=True, text=True, timeout=90, cwd=cwd)
+            RING["data"] = json.loads(r.stdout.strip().splitlines()[-1])
+        except Exception:
+            RING["data"] = None
+    return RING["data"]
+
+
+def check_ring(cfg, devs):
+    results = {}
+    if not devs:
+        return results
+    conn = ring_connections(cfg)
+    by_name = {k.lower(): v for k, v in (conn or {}).items()}
+    for d in devs:
+        want = d["ring_name"].lower()
+        if conn is None:
+            results[d["name"]] = (None, "Ring cloud unavailable")
+        elif want not in by_name:
+            results[d["name"]] = (False, "not on the Ring account")
+        else:
+            c = by_name[want]["conn"]
+            results[d["name"]] = (c == "online", f"Ring: {c}")
+    return results
+
+
+def tcp_open(ip, ports):
+    for port in ports:
+        if subprocess.run(["nc", "-z", "-G2", ip, str(port)], capture_output=True).returncode == 0:
+            return port
+    return None
+
+
+def check_remote_device(d):
+    ip = d["ip"]
+    if subprocess.run(["ping", "-c2", "-t3", ip], capture_output=True).returncode == 0:
+        return True, f"{ip} ping"
+    port = tcp_open(ip, d.get("ports", []))
+    if port:
+        return True, f"{ip} tcp/{port}"
+    return False, f"{ip} no ping, no TCP"
+
+
+def at_last_address(d, ip, p):
+    """Verdict on a LAN device probed only at its last good address (no lease
+    record, no neighbour entry). The address may have moved to another device,
+    so only an answer from its own MAC or an alt MAC is up; a ping with no MAC
+    to show proves something answers, not what: "couldn't check". Nothing
+    answering there is a miss, as at a leased address. When another MAC
+    answers, returns a note instead of a verdict: the device is then as
+    unaccounted for as one found nowhere."""
+    via = " (no lease record, at its last good address)"
+    if not p:
+        return None, f"{ip}: probe returned nothing{via}"
+    if p[0] not in ("ping", "arp"):
+        return False, f"{ip} no ping, no ARP{via}"
+    if len(p) < 2:
+        return None, f"couldn't check: something answers ping at its last address {ip}, but the router showed no MAC"
+    if p[1].lower() in [m.lower() for m in [d["mac"]] + d.get("alt_macs", [])]:
+        return True, f"{ip} {'ping' if p[0] == 'ping' else 'ARP'}{via}"
+    return f"its last address {ip} now answers with another MAC {p[1]}"
+
+
+def at_known_addresses(d, ips, got):
+    """(verdict, ip) for a device looked for at each of its known addresses
+    (roster `ip`, last good one). Its own MAC anywhere wins, then an alt MAC,
+    then "couldn't check", then a miss; when every address now belongs to
+    something else, at_last_address's note."""
+    tried = [(at_last_address(d, ip, got.get(ip)), ip) for ip in ips]
+
+    def rank(t):
+        v, ip = t
+        if not isinstance(v, tuple):
+            return 4
+        if v[0]:
+            return 0 if got[ip][1].lower() == d["mac"].lower() else 1
+        return 2 if v[0] is None else 3
+    return min(tried, key=rank)  # the first of equals: the roster's address
+
+
+def check_router_site(cfg, site, devs, last_ip=None, addrs=None, down=(), may_scan=None):
+    """`last_ip`: name -> a LAN device's last good address; `down`: names already
+    DOWN; `addrs`, when given, gets name -> the address each LAN device is
+    judged up at; `may_scan()`, asked only when a no-lease device was not found,
+    says whether the LAN may be scanned for it now (none = never)."""
+    results = {}
+    last_ip = last_ip or {}
+    try:
+        lease = leases(site)
+    except Exception as e:
+        # The router itself isn't answering SSH. Ping it from here to tell
+        # "router down" from "SSH broke"; either way nothing behind it can be judged.
+        rip = site.get("router_ip") or site["router_ssh"].split("@")[-1]
+        alive = subprocess.run(["ping", "-c2", "-t3", rip], capture_output=True).returncode == 0
+        for d in devs:
+            if d.get("check") == "router":
+                results[d["name"]] = (alive, "answers ping, SSH failed" if alive else f"no response ({e})")
+            else:
+                results[d["name"]] = (None, "router unreachable, not judged")
+        return results
+
+    lan = [d for d in devs if d.get("check", "lan") == "lan"]
+    # A `lease: false` device's lease here, if any, is stale (e.g. a
+    # reservation kept from before it moved to another LAN): not used.
+    ip_of = {d["mac"]: (lease.get(d["mac"], (None, None))[0] if d.get("lease", True) else None) for d in lan}
+    # No lease record is not proof the device is gone: fall back to where the
+    # router's ARP table has its MAC (or an alt MAC), then probe that address as
+    # usual; failing that, probe its last good address (at_last_address). Only a
+    # device found nowhere is "no DHCP lease".
+    no_lease = {d["mac"] for d in lan if not ip_of[d["mac"]]}
+    # A lease list missing at least half the devices we expect in it (and at
+    # least 2) is more likely broken (dnsmasq restarted) than half the LAN gone
+    # at once, so a device found nowhere then is not judged rather than a miss.
+    # Only a device not already DOWN is expected there: one that is DOWN says
+    # nothing about the list.
+    # A device marked `lease: false` gets no lease from this router (a fixed
+    # address, or a second LAN with its own DHCP server), so it says nothing
+    # about whether the lease list is whole.
+    expected = [d for d in lan if d["name"] not in down and d.get("lease", True)]
+    missing = sum(1 for d in expected if d["mac"] in no_lease)
+    suspect = missing >= 2 and 2 * missing >= len(expected)
+    unsure = (None, f"couldn't check: the router's lease list is missing {missing} of {len(expected)} devices (DHCP restart?)")
+    remembered = {}  # MAC -> the known addresses to try
+    if no_lease:
+        seen, shared = neighbors(site)
+        for d in lan:
+            if d["mac"] not in no_lease:
+                continue
+            # 1. Its own MAC in the ARP table. 2. The roster's `ip` and its
+            # last good address: only its own MAC or an alt MAC counts there.
+            # 3. Only then an alt MAC in the ARP table. An alt MAC is usually a
+            # Wi-Fi extender's, which answers for EVERY device behind it, so
+            # its ARP entry may well be another device's address.
+            if seen.get(d["mac"]):
+                ip_of[d["mac"]] = seen[d["mac"]]
+                continue
+            # Both are tried: the roster's goes stale when the device is given
+            # another address, the remembered one when it goes back.
+            known = [ip for ip in dict.fromkeys((d.get("ip"), last_ip.get(d["name"]))) if ip]
+            if known:
+                remembered[d["mac"]] = known
+                continue
+            # An alt MAC seen at several addresses is an extender answering for
+            # several devices: which one is this device's is anybody's guess,
+            # so it is not taken (the device is then found nowhere).
+            for m in d.get("alt_macs", []):
+                if seen.get(m.lower()) and m.lower() not in shared:
+                    ip_of[d["mac"]] = seen[m.lower()]
+                    break
+    got = probe(site, sorted({ip for ip in ip_of.values() if ip} | {ip for ips in remembered.values() for ip in ips}))
+
+    for d in devs:
+        kind = d.get("check", "lan")
+        if kind == "router":
+            results[d["name"]] = (True, "SSH OK")
+        elif kind == "lock_cloud":
+            results[d["name"]] = lock_cloud_result(cfg, d)
+        else:
+            ip = ip_of[d["mac"]]
+            moved = None
+            if d["mac"] in remembered:
+                v, ip = at_known_addresses(d, remembered[d["mac"]], got)
+                if isinstance(v, tuple):
+                    results[d["name"]] = v
+                    if v[0] and addrs is not None:
+                        addrs[d["name"]] = ip
+                    continue
+                moved, ip = v, None
+            if not ip:
+                gone = "no DHCP lease" if d.get("lease", True) else "not found on the LAN (no address in the ARP table)"
+                results[d["name"]] = unsure if suspect else (False, gone + (f" ({moved})" if moved else ""))
+                continue
+            p = got.get(ip)
+            via = " (no lease record, from ARP table)" if d["mac"] in no_lease else ""
+            if not p:
+                results[d["name"]] = (None, f"{ip}: probe returned nothing{via}")
+            elif p[0] == "ping":
+                results[d["name"]] = (True, f"{ip} ping{via}")
+            elif p[0] == "arp" and len(p) > 1 and p[1].lower() in [d["mac"]] + d.get("alt_macs", []):
+                results[d["name"]] = (True, f"{ip} ARP{via}")
+            elif p[0] == "arp":
+                results[d["name"]] = (False, f"{ip} answered by another MAC {p[1]}{via}")
+            else:
+                results[d["name"]] = (False, f"{ip} no ping, no ARP{via}")
+            if results[d["name"]][0] and addrs is not None:
+                addrs[d["name"]] = ip
+    # A no-lease device found at none of those may have moved while it was too
+    # quiet for the ARP table: look for its own MAC over the whole LAN. An alt
+    # MAC proves nothing here (an extender answers at many addresses).
+    lost = [d for d in lan if d["mac"] in no_lease and not results[d["name"]][0]]
+    if lost and may_scan and may_scan():
+        seen = scan_lan(site)
+        found = {d["name"]: seen[d["mac"].lower()] for d in lost if seen.get(d["mac"].lower())}
+        got = probe(site, sorted(set(found.values())))
+        for d in lost:
+            ip = found.get(d["name"])
+            p = got.get(ip) or []
+            if len(p) > 1 and p[0] in ("ping", "arp") and p[1].lower() == d["mac"].lower():
+                results[d["name"]] = (True, f"{ip} {'ping' if p[0] == 'ping' else 'ARP'} (no lease record, found by a LAN scan)")
+                if addrs is not None:
+                    addrs[d["name"]] = ip
+    return results
+
+
+def check_remote_site(cfg, devs):
+    results = {}
+    anchor = next((d for d in devs if d.get("anchor")), None)
+    if anchor:
+        ok, detail = check_remote_device(anchor)
+        results[anchor["name"]] = (ok, detail)
+        if not ok:
+            for d in devs:
+                if d is not anchor:
+                    results[d["name"]] = (None, "site unreachable, not judged")
+            return results
+    # Probed side by side: one at a time, a site with dozens of devices (each
+    # silent one costing a ping timeout and a TCP timeout) took minutes.
+    from concurrent.futures import ThreadPoolExecutor
+    others = [d for d in devs if d is not anchor]
+    for d in others:
+        if d.get("check") == "lock_cloud":
+            results[d["name"]] = lock_cloud_result(cfg, d)
+    remote = [d for d in others if d.get("check") != "lock_cloud"]
+    if remote:
+        with ThreadPoolExecutor(max_workers=min(16, len(remote))) as pool:
+            for d, res in zip(remote, pool.map(check_remote_device, remote)):
+                results[d["name"]] = res
+    return results
+
+
+# ── Client lists: a router's own "attached devices" page ──────────────────
+#
+# A device that can't be reached from here (a LAN behind a router in router
+# mode: no route, no ping) is judged by whether that router lists it, by MAC.
+# The site carries `client_list` {reader_script, label, via, every_min,
+# password_env, paused_until, plus whatever its reader needs}; `via` is the
+# roster device that IS the router, and while it isn't answering nothing
+# behind it is judged. The login itself is the installation's reader_script.
+#
+# Routers like this allow ONE admin session, and a person may be using it, so:
+#   - at most one read per `every_min` (never under 10), timed from the last
+#     ATTEMPT and kept in its own file, so a dry run or a crash cannot read
+#     more often;
+#   - log out after every read;
+#   - a refused password is not tried again until the password in the env
+#     changes (a salted hash of the refused one is kept, not the password);
+#   - "another admin is logged in" backs off and never forces the login;
+#   - `paused_until` (ISO) holds off reads entirely, e.g. while someone works
+#     in the router's pages.
+# A page with no MACs at all, or none of the expected ones, is "not judged",
+# never a miss. Between reads a device keeps the last reading.
+
+CLIENT_LISTS = os.path.join(INSTALL_TOOLS, "data", "home-devices-client-lists.json")
+
+
+def _fp(salt, secret):
+    import hashlib
+    return hashlib.sha256((salt + secret).encode()).hexdigest()[:16]
+
+
+def load_reader(cl):
+    """The installation's reader for this list: `reader_script` (kernel-relative
+    or absolute), a Python module whose read(cl, password) logs in, reads the
+    attached-devices page, logs out, and returns {"macs": [...], "page"?: html}
+    or {"error": ..., "auth_failed"?: True, "busy"?: True}. The vendor's login
+    lives there, not here."""
+    import importlib.util
+    script = expand(cl.get("reader_script") or "")
+    if not script:
+        raise RuntimeError("the site's client_list has no reader_script")
+    if not os.path.isabs(script):
+        script = os.path.join(TOOLS, script)
+    spec = importlib.util.spec_from_file_location("client_list_reader", script)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.read
+
+
+def read_client_list(key, site, now):
+    """The site's cached reading, refreshed when it is due. Returns the cache entry."""
+    import fcntl
+    cl = site["client_list"]
+    every = max(10, int(cl.get("every_min", 10)))
+    os.makedirs(os.path.dirname(CLIENT_LISTS), exist_ok=True)
+    with open(CLIENT_LISTS + ".lock", "w") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        allc = load(CLIENT_LISTS, {})
+        c = allc.setdefault(key, {})
+        last = c.get("attempt_at")
+        due = not last or now - dt.datetime.fromisoformat(last) >= dt.timedelta(minutes=every)
+        paused = cl.get("paused_until")
+        if paused and now < dt.datetime.fromisoformat(paused):
+            c["skipped"] = f"paused until {local_time(paused)}"
+            due = False
+        password = os.environ.get(cl.get("password_env", ""), "")
+        if due and not password:
+            c["skipped"], due = f"no password ({cl.get('password_env')} not set)", False
+        if due and c.get("refused_fp") and c["refused_fp"] == _fp(c.get("salt", ""), password):
+            c["skipped"], due = "password refused earlier; not tried again until it changes", False
+        if due:
+            c.pop("skipped", None)
+            c["attempt_at"] = now.isoformat(timespec="seconds")
+            try:
+                r = load_reader(cl)(cl, password)
+            except Exception as e:
+                r = {"error": f"{type(e).__name__}: {e}"[:200]}
+            if r.get("page") is not None:
+                try:
+                    with open(os.path.join(os.path.dirname(CLIENT_LISTS), f"home-devices-client-list-{key}.html"), "w") as f:
+                        f.write(r["page"])
+                except OSError:
+                    pass
+            if r.get("macs"):
+                c.update(read_at=c["attempt_at"], macs=r["macs"])
+                c.pop("error", None)
+                c.pop("refused_fp", None)
+            else:
+                c["error"] = r.get("error")
+                if r.get("auth_failed"):
+                    c["salt"] = c.get("salt") or os.urandom(8).hex()
+                    c["refused_fp"] = _fp(c["salt"], password)
+        save(CLIENT_LISTS, allc)
+        return c
+
+
+def check_client_lists(cfg, devs, results, down=()):
+    out = {}
+    sites = cfg.get("sites", {})
+    now = dt.datetime.fromisoformat(now_iso())
+    for key in sorted({d["site"] for d in devs}):
+        site = sites.get(key) or {}
+        cl = site.get("client_list")
+        mine = [d for d in devs if d["site"] == key]
+        if not cl:
+            out.update({d["name"]: (None, "the site has no client_list") for d in mine})
+            continue
+        label = cl.get("label") or cl.get("via") or "router"
+        via = cl.get("via")
+        if via and results.get(via, (None,))[0] is not True:
+            out.update({d["name"]: (None, f"not judged: {via} not answering") for d in mine})
+            continue
+        c = read_client_list(key, site, now)
+        every = max(10, int(cl.get("every_min", 10)))
+        read_at = c.get("read_at")
+        if not read_at or now - dt.datetime.fromisoformat(read_at) > dt.timedelta(minutes=2 * every + 5):
+            why = c.get("skipped") or c.get("error") or "not read yet"
+            out.update({d["name"]: (None, f"{label} list not read{' since ' + local_time(read_at) if read_at else ''} ({why})") for d in mine})
+            continue
+        macs = set(c.get("macs") or [])
+        expected = [d for d in mine if d["name"] not in down]
+        if len(expected) >= 2 and not any(m in macs for d in expected for m in [d["mac"].lower()] + [x.lower() for x in d.get("alt_macs", [])]):
+            out.update({d["name"]: (None, f"couldn't check: the {label} list has none of the expected devices (read {local_time(read_at)})") for d in mine})
+            continue
+        for d in mine:
+            seen = any(m in macs for m in [d["mac"].lower()] + [x.lower() for x in d.get("alt_macs", [])])
+            out[d["name"]] = (seen, f"{'in' if seen else 'not in'} the {label} list (read {local_time(read_at)})")
+    return out
+
+
+def check_all(cfg, state=None, addrs=None):
+    """name -> (ok: True/False/None, detail). None = couldn't judge, don't count.
+    `state` (the sweep's) gives each LAN device's last good address and which
+    devices are already DOWN; `addrs`, when given, is filled with name -> the
+    address a LAN device was judged up at (cmd_sweep keeps it as the next last
+    good address)."""
+    roster = cfg.get("devices", [])
+    sites = cfg.get("sites", {})
+    RING["data"] = LOCKS["data"] = TTLOCK_GW["data"] = "unfetched"  # each sweep asks the clouds afresh
+    prior = {k: v for k, v in ((state or {}).get("devices") or {}).items() if isinstance(v, dict)}
+    last_ip = {k: v["ip"] for k, v in prior.items() if v.get("ip")}
+    down = {k for k, v in prior.items() if v.get("status") == "down"}
+    results = {}
+    ring = [d for d in roster if d.get("check") == "ring"]
+    listed = [d for d in roster if d.get("check") == "client_list"]
+    gateways = [d for d in roster if d.get("check") == "ttlock_internet"]
+    rest = [d for d in roster if d.get("check") not in ("ring", "client_list", "ttlock_internet")]
+    for key, site in sites.items():
+        devs = [d for d in rest if d["site"] == key]
+        if not devs:
+            continue
+        if site.get("kind") == "router":
+            # Without a state to keep the time in, nothing limits the scans: none.
+            may_scan = None if state is None else (
+                lambda key=key: scan_due(state.setdefault("lan_scans", {}), key, now_iso()))
+            results.update(check_router_site(cfg, site, devs, last_ip, addrs, down, may_scan))
+        else:
+            results.update(check_remote_site(cfg, devs))
+    for d in rest:
+        if d["name"] not in results:
+            results[d["name"]] = (None, f"site {d['site']!r} is not in the roster's sites")
+    results.update(check_ring(cfg, ring))
+    results.update(check_ttlock_internet(cfg, gateways))
+    # Last: a client list is read through its `via` device, judged above.
+    results.update(check_client_lists(cfg, listed, results, down))
+    return quiet_in_maintenance(cfg, results)
+
+
+def in_maintenance(site, t=None):
+    """The site's `maintenance_until` (ISO with offset) while it is still ahead, else None."""
+    until = (site or {}).get("maintenance_until")
+    if not until:
+        return None
+    try:
+        end = dt.datetime.fromisoformat(until)
+        now = dt.datetime.fromisoformat(t) if t else dt.datetime.now(dt.timezone.utc)
+        return until if now < end else None
+    except (TypeError, ValueError):
+        return None
+
+
+def quiet_in_maintenance(cfg, results):
+    """During a site's maintenance window (`maintenance_until`, e.g. while its
+    router is swapped) a failure there is "not judged", never a miss: the work
+    makes devices blink, and each blink would otherwise become an Offline / Back
+    online pair. A device that answers is still recorded as up, so one that was
+    DOWN before the window can still come back. The window ends on its own."""
+    sites = cfg.get("sites", {})
+    for d in cfg.get("devices", []):
+        until = in_maintenance(sites.get(d.get("site")), now_iso())
+        r = results.get(d["name"])
+        if until and r and r[0] is False:
+            results[d["name"]] = (None, f"{r[1]}; not judged, maintenance until {local_time(until)}")
+    return results
+
+
+def describe(e):
+    if e.get("anchor") and e["kind"] == "down":
+        return f"{e['site']} UNREACHABLE ({e['name']} not answering)"
+    return f"{e['site']} {e['name']}"
+
+
+def alert_to(cfg):
+    return cfg.get("alert_to") or INST["owner_email"]
+
+
+def deliver(to, subj, body):
+    """email-send, past the speak gate. Returns ("sent" | "held" | "failed", detail).
+    A held email exits 0 with "Held: not sent" on stdout, so exit status alone
+    is not proof it went out."""
+    r = subprocess.run(
+        [EMAIL_SEND, "--to", to, "--subject", subj, "--body", body],
+        capture_output=True, text=True, timeout=60,
+        env={**os.environ, "SPEAK_GATE_EMAIL": "0"},
+    )
+    out = (r.stdout or "").strip()
+    if r.returncode == 0 and "Held: not sent" in out:
+        return "held", out
+    return ("sent" if r.returncode == 0 else "failed"), (r.stderr or r.stdout or "").strip()
+
+
+def send_email(cfg, events):
+    downs = [e for e in events if e["kind"] == "down"]
+    ups = [e for e in events if e["kind"] == "up"]
+    lows = [e for e in events if e["kind"] == "battery"]
+    charged = [e for e in events if e["kind"] == "recharged"]
+    site_downs = [e for e in events if e["kind"] == "site_down"]
+    site_ups = [e for e in events if e["kind"] == "site_up"]
+    if site_downs or site_ups:
+        parts = []
+        dark = [e for e in site_downs if not e.get("online")]
+        if dark:
+            parts.append("Internet down at " + ", ".join(e["site"] for e in dark))
+        for e in site_downs:
+            if e.get("online"):
+                parts.append(f"{e['site']} is {'back' if e.get('net_back') else 'still'} online, but its {e['cause']} is offline")
+        for e in site_ups:
+            if e.get("online"):
+                parts.append(f"Back online: {e['site']} {e['cause']} (offline {fmt_span(_mins(e['since'], e['at']) * 60)})")
+                continue
+            parts.append(f"Internet back at {e['site']} (down {fmt_span(_mins(e['since'], e['at']) * 60)})")
+        others = len(downs) + len(ups) + len(lows) + len(charged)
+        subj = "; ".join(parts) + (f"; {others} other device alert{'s' if others != 1 else ''}" if others else "")
+    elif lows and not (downs or ups):
+        subj = "Low battery: " + "; ".join("%s %s%%" % (describe(e), e["pct"]) for e in lows)
+    elif charged and not (downs or ups or lows):
+        subj = f"Recharged: {'; '.join(describe(e) for e in charged)}"
+    elif downs and not ups:
+        subj = f"Offline: {'; '.join(describe(e) for e in downs)}"
+    elif ups and not downs:
+        subj = f"Back online: {'; '.join(describe(e) for e in ups)}"
+    else:
+        subj = f"Home devices: {len(downs)} offline, {len(ups)} back online"
+    if len(subj) > 120:
+        subj = subj[:117] + "..."
+    causes = {s.get("label", k): s.get("unreachable_cause") for k, s in cfg.get("sites", {}).items()}
+    lines = []
+    for e in [e for e in site_downs if e.get("online")]:
+        lines.append("OFFLINE, HOME STILL ONLINE")
+        lines.append(f"  - {e['site']} {e['cause']}: offline since {local_time(e['at'])} ({e['detail']})")
+        lines.append(f"    The internet there {'is back (since ' + local_time(e['net_back']) + ')' if e.get('net_back') else 'is working'}: {e['witness']} answers over its own connection.")
+        if e.get("note"):
+            lines.append(f"    {e['note']}")
+        lines.append(f"    Devices there that go offline meanwhile won't each email: one email when the {e['cause']} is back.")
+        lines.append("")
+    site_downs = [e for e in site_downs if not e.get("online")]
+    if site_downs:
+        lines.append("INTERNET DOWN")
+        for e in site_downs:
+            key = e.get("site_key")
+            lines.append(f"  - {e['site']}: down since {local_time(e['at'])} ({e['cause']}: {e['detail']})")
+            cause = (cfg.get("sites", {}).get(key) or {}).get("unreachable_cause")
+            if cause:
+                lines.append(f"    {cause}")
+            if e.get("note"):
+                lines.append(f"    {e['note']}")
+            lines.append(f"    The devices there go offline with it, so they won't each email: one email when {e['site']}'s internet is back.")
+        lines.append("")
+    for e in [e for e in site_ups if e.get("online")]:
+        lines.append("BACK ONLINE")
+        lines.append(f"  - {e['site']} {e['cause']}: back at {local_time(e['at'])}, was offline since {local_time(e['since'])}")
+        if e.get("still_down"):
+            lines.append(f"    Still offline there: {', '.join(e['still_down'])}. Each one emails on its own when it returns.")
+        lines.append("")
+    site_ups = [e for e in site_ups if not e.get("online")]
+    if site_ups:
+        lines.append("INTERNET BACK")
+        for e in site_ups:
+            lines.append(f"  - {e['site']}: back at {local_time(e['at'])}, down since {local_time(e['since'])} ({fmt_span(_mins(e['since'], e['at']) * 60)})")
+            if e.get("still_down"):
+                lines.append(f"    Still offline since the internet came back: {', '.join(e['still_down'])}. Each one emails on its own when it returns.")
+            else:
+                lines.append("    Every device there is back online.")
+        lines.append("")
+    if downs:
+        lines.append("OFFLINE")
+        for e in downs:
+            lines.append(f"  - {describe(e)}: last seen {local_time(e['last_seen']) if e.get('last_seen') else 'never'} ({e['detail']})")
+            if e.get("anchor"):
+                lines.append(f"    Everything else at {e['site']} is reached through it, so nothing there can be checked until it's back.")
+                if causes.get(e["site"]):
+                    lines.append(f"    {causes[e['site']]}")
+            if e.get("note"):
+                lines.append(f"    {e['note']}")
+        lines.append("")
+    if lows:
+        lines.append("LOW BATTERY")
+        for e in lows:
+            lines.append(f"  - {describe(e)}: {e['pct']}% (alert threshold {e['thresh']}%). Charge or swap the battery; one email per drop.")
+        lines.append("")
+    if charged:
+        lines.append("RECHARGED")
+        for e in charged:
+            lines.append(f"  - {describe(e)}: back to {e['pct']}%")
+        lines.append("")
+    if ups:
+        lines.append("BACK ONLINE")
+        for e in ups:
+            lines.append(f"  - {describe(e)}: back at {local_time(e['at'])}, was down since {local_time(e['since'])}")
+        lines.append("")
+    held = any(d.get("down_after_min") for d in cfg.get("devices", []))
+    lines.append(f"Checked from {INST['host_label']} every 2 minutes; a device is called offline after {DOWN_AFTER} missed checks"
+                 + (" (a device with a hold only after it has failed that long)" if held else "")
+                 + ("; a device being watched closely sooner." if any(x.get("down_after") for x in cfg.get("devices", [])) else "."))
+    where = INSTALL_TOOLS.replace(HOME, "~", 1).rstrip("/")
+    lines.append(f"Current view: {'ssh ' + INST['host'] + ' ' if INST['host'] else ''}{where}/bin/home-devices status")
+    to = alert_to(cfg)
+    if not to:
+        print(f"no alert recipient (owner_email / alert_to) — {subj}\n" + "\n".join(lines))
+        return "sent", "printed (no recipient)"
+    return deliver(to, subj, "\n".join(lines))
+
+
+def ring_site(cfg, rname):
+    low = rname.lower()
+    for k, s in cfg.get("sites", {}).items():
+        pre = (s.get("ring_prefix") or "").lower()
+        if pre and low.startswith(pre):
+            return s.get("label", k)
+    return "Ring"
+
+
+def down_after(d, t):
+    """Failed sweeps before `d` is called DOWN at time `t` (ISO): its own
+    `down_after` while `down_after_until` has not passed, else DOWN_AFTER."""
+    n, until = d.get("down_after"), d.get("down_after_until")
+    if not n:
+        return DOWN_AFTER
+    if until and dt.datetime.fromisoformat(t) > dt.datetime.fromisoformat(until):
+        return DOWN_AFTER
+    return int(n)
+
+
+def log_outages(rows):
+    """Append rows to the outage log. Never fatal: a full disk must not stop the sweep."""
+    if not rows:
+        return
+    try:
+        os.makedirs(os.path.dirname(OUTAGES), exist_ok=True)
+        with open(OUTAGES, "a") as f:
+            for r in rows:
+                f.write(json.dumps(r) + "\n")
+    except OSError as e:
+        print(f"outage log not written: {e}", file=sys.stderr)
+
+
+# ── One email per home when its internet goes ──────────────────────────────
+#
+# When a home's internet drops, every device there drops with it, each on its
+# own clock (the anchor after 3 sweeps, Ring's cloud a few minutes later, a
+# lock with a hold later still), and each came back on its own clock too. That
+# was an Offline email per device and a Back online email per device for one
+# outage. The owner wants a single email saying the internet to that property
+# is down when it drops at any property, not multiple emails about each device.
+#
+# So a site has an internet SIGNAL: its anchor (a remote site's routed device,
+# a router site's router), its `ttlock_internet` entry, or any entry marked
+# `internet: true`. A site with no signal falls back to "every immediate-tier
+# device there is DOWN" (at least 2 of them).
+#
+#   - While a site's signal is failing but not yet DOWN, a device's DOWN at
+#     that site is held (at most HOLD_MIN), so a camera that trips one sweep
+#     before the anchor does not get its own email.
+#   - When the signal goes DOWN: ONE "Internet down at <home>" event, and every
+#     device DOWN at that site (held, queued or still to come) is folded into
+#     it instead of emailed.
+#   - When the signal is back: the home is "recovering" until every folded
+#     device is back too, or SETTLE_MIN has passed, so the devices that
+#     reconnect a few minutes after the line does are not each a Back online
+#     email. Then ONE "Internet back at <home>" event, naming any device still
+#     offline; from then on those are watched one by one again.
+#   - A signal that drops again while recovering is the same outage.
+#
+# The signal can be a box that fails on its own (the router we SSH into) while
+# the home stays online. A site may name a `witness`: something else there with
+# its own way in, tried (one TCP connect) in every sweep where the signal fails.
+#   - It answered in every one of them: the email says the signal device is
+#     offline and the home is still online, not "Internet down". A witness that
+#     missed even once on the way down is no proof, so the email stays "Internet
+#     down" (an outage ending just then brings the witness back first).
+#   - While the signal stays down, DOWN_AFTER contrary answers in a row change
+#     the verdict, with one email: the home went offline too, or came back
+#     without the signal device.
+#
+# Every device still gets its own outage-log rows and `status` line; only the
+# email is grouped. The site's state is state["sites"][key].
+
+HOLD_MIN = 10
+SETTLE_MIN = 10
+
+
+def site_signals(cfg, key):
+    return [d for d in cfg.get("devices", []) if d.get("site") == key and d.get("tier") != "daily"
+            and (d.get("internet") or d.get("anchor") or d.get("check") in ("router", "ttlock_internet"))]
+
+
+def witness_up(w):
+    """Does the site's witness take a TCP connection? Two tries."""
+    for _ in range(2):
+        try:
+            if subprocess.run(["nc", "-z", "-G", "4", w["host"], str(w["port"])], capture_output=True, timeout=8).returncode == 0:
+                return True
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+    return False
+
+
+def ask_witness(site, seen, key, t):
+    """Try the site's witness and keep the run of equal answers in seen[key]:
+    {up, n (answers in a row), since (the run's first), always (never missed)}."""
+    w = site.get("witness")
+    if not w:
+        seen.pop(key, None)
+        return None
+    up, r = witness_up(w), seen.get(key)
+    if not r:
+        r = seen[key] = {"up": up, "n": 0, "since": t, "always": up}
+    if r["up"] != up:
+        r.update(up=up, n=0, since=t)
+    r["n"] += 1
+    r["always"] = r["always"] and up
+    return r
+
+
+def _ev_site(e, by_label):
+    return e.get("site_key") or by_label.get(e.get("site"))
+
+
+def _mins(a, b):
+    return (dt.datetime.fromisoformat(b) - dt.datetime.fromisoformat(a)).total_seconds() / 60
+
+
+def group_by_site(cfg, state, t):
+    sites = cfg.get("sites", {})
+    by_label = {v.get("label", k): k for k, v in sites.items()}
+    devs = state["devices"]
+    sstate = state.setdefault("sites", {})
+    held = state.setdefault("held", [])
+    seen = state.setdefault("witness", {})
+    pending = state["pending"]
+    for key, site in sites.items():
+        label = site.get("label", key)
+        immediate = [d for d in cfg.get("devices", []) if d.get("site") == key and d.get("tier") != "daily"]
+        if not immediate:
+            continue
+        signals = site_signals(cfg, key)
+        st = lambda d: devs.get(d["name"], {})
+        if signals:
+            down_sigs = [d for d in signals if st(d).get("status") == "down"]
+            sig_down = bool(down_sigs)
+            failing = any(st(d).get("status") == "up" and st(d).get("fails") for d in signals)
+        else:
+            down_sigs = [d for d in immediate if st(d).get("status") == "down"]
+            sig_down = len(immediate) >= 2 and len(down_sigs) == len(immediate)
+            failing = len(immediate) >= 2 and any(st(d).get("status") == "up" and st(d).get("fails") for d in immediate)
+        mine = lambda e: _ev_site(e, by_label) == key and e.get("kind") in ("down", "up")
+        s = sstate.get(key)
+        wit = None
+        if signals and (sig_down or failing):
+            wit = ask_witness(site, seen, key, t)
+        else:
+            seen.pop(key, None)
+
+        if sig_down and (not s or s.get("status") == "recovering"):
+            if s:  # dropped again while recovering: the same outage
+                s["status"] = "down"
+                s.pop("back_at", None)
+            else:
+                since = min((st(d).get("since") or t) for d in down_sigs)
+                cause = down_sigs[0]
+                online = bool(wit and wit["always"])
+                s = sstate[key] = {"status": "down", "since": since, "folded": [], "cause": cause["name"],
+                                   **({"online": True} if online else {})}
+                pending.append({"kind": "site_down", "site": label, "site_key": key, "at": since,
+                                "cause": cause["name"], "detail": st(cause).get("detail", ""),
+                                "last_seen": st(cause).get("last_seen"),
+                                **({"online": True, "witness": site["witness"]["name"]} if online else {}),
+                                **({"note": cause["down_note"]} if cause.get("down_note") else {})})
+        elif sig_down and wit and wit["n"] >= DOWN_AFTER and wit["up"] != bool(s.get("online")):
+            # The witness has changed its mind: the home went offline too, or
+            # is back online without the signal device.
+            cause, wname = down_sigs[0], site["witness"]["name"]
+            s["online"] = wit["up"]
+            if not wit["up"]:
+                s["net_since"] = wit["since"]
+            pending.append({"kind": "site_down", "site": label, "site_key": key,
+                            "at": s["since"] if wit["up"] else wit["since"], "cause": cause["name"],
+                            "detail": st(cause).get("detail", "") if wit["up"] else f"{wname} stopped answering too",
+                            "last_seen": st(cause).get("last_seen"),
+                            **({"online": True, "witness": wname, "net_back": wit["since"]} if wit["up"] else {}),
+                            **({"note": cause["down_note"]} if cause.get("down_note") else {})})
+        if s and s["status"] in ("down", "recovering"):
+            # Fold this site's device events (queued, held, or new) into the outage.
+            for q in (pending, held):
+                keep = []
+                for e in q:
+                    if mine(e):
+                        if e["kind"] == "down" and e["name"] not in s["folded"]:
+                            s["folded"].append(e["name"])
+                        elif e["kind"] == "up" and e["name"] not in s["folded"]:
+                            keep.append(e)  # announced down before the outage: its return is news
+                        continue
+                    keep.append(e)
+                q[:] = keep
+            if s["status"] == "down" and not sig_down:
+                s["status"], s["back_at"] = "recovering", t
+            if s["status"] == "recovering":
+                still = [n for n in s["folded"] if devs.get(n, {}).get("status") == "down"]
+                if not still or _mins(s["back_at"], t) >= SETTLE_MIN:
+                    pending.append({"kind": "site_up", "site": label, "site_key": key,
+                                    "since": s["since"] if s.get("online") else s.get("net_since", s["since"]),
+                                    "at": s["back_at"], "still_down": still,
+                                    **({"online": True, "cause": s.get("cause", "the router")} if s.get("online") else {})})
+                    del sstate[key]
+            continue
+
+        # No outage: hold this site's device DOWNs while its signal is failing.
+        if failing:
+            for e in [e for e in pending if mine(e) and e["kind"] == "down"]:
+                pending.remove(e)
+                held.append({**e, "held_at": t})
+        keep = []
+        for e in held:
+            if _ev_site(e, by_label) == key and (not failing or _mins(e.get("held_at", t), t) >= HOLD_MIN):
+                e = {k: v for k, v in e.items() if k != "held_at"}
+                pending.append(e)
+            else:
+                keep.append(e)
+        held[:] = keep
+    # Sites dropped from the roster take their state with them.
+    for key in [k for k in sstate if k not in sites]:
+        del sstate[key]
+    if not held:
+        state.pop("held", None)
+    if not sstate:
+        state.pop("sites", None)
+    for key in [k for k in seen if k not in sites]:
+        del seen[key]
+    if not seen:
+        state.pop("witness", None)
+
+
+# ── The daily tier ─────────────────────────────────────────────────────────
+#
+# A device with `tier: "daily"` is watched like any other (state, outage log,
+# `status`), but its changes are never emailed: they wait in
+# state["daily_events"], and once a day, at the first sweep after the roster's
+# `daily_summary_at` (local HH:MM, default 23:50, so the section is in before
+# the day ends), one section goes into the daily summary's held list through
+# `speak-gate-live digest`. Things guests switch off at the wall (plugs,
+# bulbs) live here: an outage is worth a line the next morning, not an email.
+
+DIGEST = os.environ.get("HOME_DEVICES_DIGEST") or os.path.join(TOOLS, "bin", "speak-gate-live")
+
+
+def _local(iso):
+    t = dt.datetime.fromisoformat(iso)
+    try:
+        from zoneinfo import ZoneInfo
+        return t.astimezone(ZoneInfo(INST["tz"])) if INST["tz"] else t.astimezone()
+    except Exception:
+        return t.astimezone()
+
+
+def _clock(iso, ref):
+    """"3:10 PM" on the reference day, "Nov 16, 3:10 PM" otherwise."""
+    t = _local(iso)
+    return t.strftime("%-I:%M %p") if t.date() == _local(ref).date() else local_time(iso)
+
+
+# Above this many device lines in one site's section, the section is grouped
+# (daily_text): a device that is still offline is always named, but devices of
+# the same type share a line, and devices that came back are one count.
+DAILY_DETAIL_MAX = 5
+
+_HEX = set("0123456789abcdefABCDEF")
+
+
+def _kind_and_id(name):
+    """Split a roster name like "Smart plug 0a:1b:2c (Den)" into its type
+    ("Smart plug"), its address fragment ("0a:1b:2c") and the rest ("(Den)"),
+    from the name's own shape: the first word made of two-character hex
+    groups joined by colons. A name with no such word has no type."""
+    words = name.split()
+    for i, w in enumerate(words):
+        bits = w.split(":")
+        if len(bits) >= 2 and all(len(b) == 2 and set(b) <= _HEX for b in bits):
+            return (" ".join(words[:i]) or None), w, " ".join(words[i + 1:])
+    return None, name, ""
+
+
+def _when(sinces, t, one, many):
+    """" since 3:10 PM" / " since between ... and ..." (or the `at`/`between`
+    pair given), from the earliest and latest time; "" when none is known."""
+    sinces = sorted(x for x in sinces if x)
+    if not sinces:
+        return ""
+    lo, hi = _clock(sinces[0], t), _clock(sinces[-1], t)
+    return f" {one} {lo}" if lo == hi else f" {many} {lo} and {hi}"
+
+
+def _grouped(rows, t):
+    """The long form of one site's section: one line per type for devices that
+    were already offline at the last summary, one per type for devices that
+    went offline since, each device still named; single devices, devices never
+    seen yet and devices first seen today keep their own line; devices that
+    were offline and are back are one count line."""
+    lines, back = [], []
+    stale, fresh = {}, {}
+    for r in rows:
+        if r["cls"] == "back":
+            back.append(r)
+        elif r["cls"] == "still":
+            kind, ident, rest = _kind_and_id(r["name"])
+            key = (kind, rest) if kind else ("\0" + r["name"], "")
+            (fresh if r["new"] else stale).setdefault(key, []).append((r, ident))
+        else:
+            lines.append(r["line"])
+    out = []
+    for groups, what, one, many in ((stale, "still offline", "since", "since between"),
+                                    (fresh, "went offline", "at", "between")):
+        for (kind, rest), members in groups.items():
+            if len(members) == 1 or kind.startswith("\0"):
+                out += [m[0]["line"] for m in members]
+                continue
+            label = f"{kind} {rest}".strip()
+            when = _when([m[0]["since"] for m in members], t, one, many)
+            ids = ", ".join(m[1] for m in members)
+            out.append(f"- {label}: {len(members)} {what}{when}: {ids}.")
+    out += lines
+    if back:
+        counts = {}
+        for r in back:
+            k = _kind_and_id(r["name"])[0] or r["name"]
+            counts[k] = counts.get(k, 0) + 1
+        kinds = ", ".join(f"{k}: {n}" for k, n in counts.items())
+        out.append(f"- {len(back)} {'was' if len(back) == 1 else 'were'} offline for a while and came back ({kinds}); "
+                   "the times are in the device outage log.")
+    return out
+
+
+def daily_text(cfg, state, t):
+    """The daily summary's section: per site, what went offline, came back, or
+    is still offline since the last section. One line when all is well. Up to
+    DAILY_DETAIL_MAX device lines are listed one per device; above that the
+    section is grouped (_grouped), so a day after a Wi-Fi change does not list
+    every plug and bulb, and a device still offline is never left out."""
+    labels = {k: v.get("label", k) for k, v in cfg.get("sites", {}).items()}
+    devs = [d for d in cfg.get("devices", []) if d.get("tier") == "daily"]
+    events = state.get("daily_events", [])
+    lists = load(CLIENT_LISTS, {})
+    blocks = []
+    for key in sorted({d["site"] for d in devs}):
+        label = labels.get(key, key)
+        mine = [d for d in devs if d["site"] == key]
+        lines = []
+        rows = []
+        for d in mine:
+            s = state["devices"].get(d["name"], {})
+            evs = [e for e in events if e["name"] == d["name"]]
+            spans = []
+            for e in evs:
+                if e["kind"] == "down":
+                    spans.append([e.get("at"), None])
+                elif spans and spans[-1][1] is None:
+                    spans[-1][1] = e["at"]
+                else:
+                    spans.append([e.get("since"), e["at"], e.get("seeded")])
+            parts = []
+            came_back = False
+            for sp in spans:
+                down_at, up_at = sp[0], sp[1]
+                if up_at and len(sp) > 2 and sp[2]:
+                    parts.append(f"missing when the watch began, first seen at {_clock(up_at, t)}")
+                elif up_at:
+                    came_back = True
+                    parts.append(f"offline from {_clock(down_at, t)} to {_clock(up_at, t)}")
+            cls = "back" if came_back else "other"
+            if s.get("status") == "down":
+                since = s.get("since")
+                if s.get("seeded"):
+                    cls = "other"
+                    parts.append(f"not seen since the watch began ({local_time(since)})" if since else "not seen yet")
+                else:
+                    cls = "still"
+                    parts.append(f"offline since {_clock(since, t)}" if since else "offline")
+            if parts:
+                line = f"- {d['name']}: {'; '.join(parts)}."
+                lines.append(line)
+                rows.append({"name": d["name"], "line": line, "cls": cls, "since": s.get("since"),
+                             # went offline since the last summary: its open span started in this window
+                             "new": bool(spans and spans[-1][1] is None)})
+        if len(lines) > DAILY_DETAIL_MAX:
+            lines = _grouped(rows, t)
+        cl = (cfg["sites"].get(key) or {}).get("client_list")
+        c = lists.get(key, {})
+        unread = None
+        if cl:
+            read_at = c.get("read_at")
+            if not read_at or dt.datetime.fromisoformat(t) - dt.datetime.fromisoformat(read_at) > dt.timedelta(hours=6):
+                why = c.get("skipped") or c.get("error") or "not read yet"
+                unread = (f"The {cl.get('label') or cl.get('via') or 'router'} device list has not been read"
+                          + (f" since {local_time(read_at)}" if read_at else "") + f" ({why}), so these could not be checked.")
+        n_ok = len(mine) - len(rows)
+        if unread:
+            blocks.append(f"{label}, daily device watch: {unread}" + ("\n" + "\n".join(lines) if lines else ""))
+        elif not lines:
+            blocks.append(f"{label}, daily device watch: all {len(mine)} devices online since the last summary.")
+        else:
+            head = f"{label}, daily device watch (not urgent: plugs and bulbs are often switched off at the wall):"
+            blocks.append(head + "\n" + "\n".join(lines) + (f"\nThe other {n_ok} {'was' if n_ok == 1 else 'were'} online." if n_ok else ""))
+    return "\n\n".join(blocks)
+
+
+def flush_daily(cfg, state, t, force=False):
+    """Queue the daily section once a day, after `daily_summary_at`. Events stay
+    queued until the hand-off succeeds."""
+    if not any(d.get("tier") == "daily" for d in cfg.get("devices", [])):
+        return
+    now = _local(t)
+    hh, mm = (cfg.get("daily_summary_at") or "23:50").split(":")
+    if not force and (state.get("daily_digest_on") == now.date().isoformat()
+                      or (now.hour, now.minute) < (int(hh), int(mm))):
+        return
+    text = daily_text(cfg, state, t)
+    if not text:
+        return
+    r = subprocess.run([DIGEST, "digest"], input=json.dumps({"text": text, "sender": "home-devices",
+                       "reason": "home-devices daily tier: queued for the daily summary by design, not judged"}),
+                       capture_output=True, text=True, timeout=60)
+    try:
+        ok = json.loads(r.stdout.strip().splitlines()[-1]).get("ok")
+    except Exception:
+        ok = False
+    if ok:
+        state["daily_events"] = []
+        state["daily_digest_on"] = now.date().isoformat()
+        print(f"{t} daily device section queued for the daily summary")
+    else:
+        print(f"{t} daily device section NOT queued, kept for the next sweep: {(r.stdout or r.stderr).strip()[:300]}", file=sys.stderr)
+
+
+@contextlib.contextmanager
+def sweep_lock():
+    """Yields True when this sweep may run, False when another one is still going.
+
+    cron starts a sweep every 2 minutes, a sweep reads the state when it starts and
+    writes it when it ends, and one that takes longer than 2 minutes (a slow router
+    login or cloud read) overlapped the next. Both then held the same old state, so
+    the daily section was queued twice, two minutes apart (2026-11-20), and a DOWN
+    alert could go out twice. The lock is an flock, so it goes with the process
+    when it dies. One held for SWEEP_STALE_MIN minutes is a wedged sweep, which
+    must not silence the watch, so a later sweep runs anyway."""
+    os.makedirs(os.path.dirname(SWEEP_LOCK), exist_ok=True)
+    f = open(SWEEP_LOCK, "a+")
+    try:
+        run = True
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            age_min = (time.time() - os.path.getmtime(SWEEP_LOCK)) / 60
+            run = age_min >= SWEEP_STALE_MIN
+            if run:
+                print(f"{now_iso()} the sweep holding the lock has run {age_min:.0f} min; sweeping anyway", file=sys.stderr)
+        else:
+            f.seek(0)
+            f.truncate()
+            f.write(f"{os.getpid()}\n")  # also stamps the lock's age
+            f.flush()
+        yield run
+    finally:
+        f.close()  # releases the flock
+
+
+def cmd_sweep(args, cfg):
+    if getattr(args, "dry_run", False):
+        return _sweep(args, cfg)  # reads and prints only: nothing to collide
+    with sweep_lock() as run:
+        if not run:
+            print(f"{now_iso()} sweep skipped: the previous one is still running")
+            return
+        return _sweep(args, cfg)
+
+
+def _sweep(args, cfg):
+    roster = cfg.get("devices", [])
+    labels = {k: v.get("label", k) for k, v in cfg.get("sites", {}).items()}
+    state = load(STATE, {"devices": {}, "pending": []})
+    addrs = {}
+    results = check_all(cfg, state, addrs)
+    t = now_iso()
+    outage_rows = []
+    for d in roster:
+        name = d["name"]
+        tag = {"site": labels.get(d["site"], d["site"]), "site_key": d["site"],
+               "anchor": bool(d.get("anchor") or d.get("check") == "router")}
+        daily = d.get("tier") == "daily"
+        # A daily-tier change waits for the daily summary (flush_daily); the
+        # rest is emailed now.
+        queue = state.setdefault("daily_events", []) if daily else state["pending"]
+        ok, detail = results[name]
+        s = state["devices"].setdefault(name, {"status": "up", "fails": 0})
+        s["detail"], s["checked"] = detail, t
+        if ok is None:
+            s["not_judged"] = True  # `status` shows it as such, not as a miss
+            continue
+        s.pop("not_judged", None)
+        if ok:
+            prev_seen = s.get("last_seen")
+            s["last_seen"] = t
+            if addrs.get(name):
+                s["ip"] = addrs[name]  # its last good address, tried when it has no lease record
+            if s["status"] == "down":
+                down_at = s.get("since", t)
+                queue.append({**tag, "kind": "up", "name": name, "at": t, "since": down_at, "seeded": bool(s.get("seeded"))})
+                outage_rows.append({"device": name, "site": tag["site"], "down_at": down_at, "up_at": t,
+                                    "duration_seconds": int((dt.datetime.fromisoformat(t) - dt.datetime.fromisoformat(down_at)).total_seconds()),
+                                    "last_seen": prev_seen, **({"tier": "daily"} if daily else {})})
+            s.update(status="up", fails=0)
+            for k in ("since", "failing_since", "seeded"):
+                s.pop(k, None)
+        elif daily and not s.get("last_seen") and not s.get("fails") and s["status"] == "up":
+            # A daily-tier device missing at its very first check was already
+            # gone when the watch began: recorded as offline, nothing reported
+            # as a change (the summary lists it as not seen since then).
+            s.update(status="down", since=t, failing_since=t, fails=1, seeded=True)
+        else:
+            s["fails"] = s.get("fails", 0) + 1
+            s.setdefault("failing_since", t)
+            held = dt.datetime.fromisoformat(t) - dt.datetime.fromisoformat(s["failing_since"])
+            if (s["status"] == "up" and s["fails"] >= down_after(d, t)
+                    and held >= dt.timedelta(minutes=d.get("down_after_min", 0))):
+                s.update(status="down", since=s["failing_since"])
+                queue.append({**tag, "kind": "down", "name": name, "detail": detail, "last_seen": s.get("last_seen"),
+                              "at": s["failing_since"], **({"note": d["down_note"]} if d.get("down_note") else {})})
+                outage_rows.append({"device": name, "site": tag["site"], "down_at": s["failing_since"], "up_at": None,
+                                    "duration_seconds": None, "last_seen": s.get("last_seen"), **({"tier": "daily"} if daily else {})})
+    # Drop devices removed from the roster.
+    names = {d["name"] for d in roster}
+    state["devices"] = {k: v for k, v in state["devices"].items() if k in names}
+    state["last_sweep"] = t
+    group_by_site(cfg, state, t)
+
+    thresh = cfg.get("ring_battery_alert_pct")
+    ring = ring_connections(cfg) if thresh and any(d.get("check") == "ring" for d in roster) else None
+    if ring:
+        bstate = state.setdefault("ring_battery", {})
+        for rname, info in ring.items():
+            pct = info.get("battery")
+            if pct is None:
+                continue
+            pct = int(pct)
+            b = bstate.setdefault(rname, {"alerted": False})
+            b["pct"], b["checked"] = pct, t
+            site = ring_site(cfg, rname)
+            if pct <= thresh and not b["alerted"]:
+                b["alerted"] = True
+                state["pending"].append({"kind": "battery", "site": site, "anchor": False, "name": rname, "pct": pct, "thresh": thresh})
+            elif pct >= thresh + 5 and b["alerted"]:
+                b["alerted"] = False
+                state["pending"].append({"kind": "recharged", "site": site, "anchor": False, "name": rname, "pct": pct})
+
+    if args.dry_run:
+        if ring:
+            print("ring batteries:", {k: v.get("battery") for k, v in ring.items() if v.get("battery") is not None})
+        tiers = {d["name"]: d.get("tier") for d in roster}
+        for name, (ok, detail) in results.items():
+            print(f"{'OK  ' if ok else ('??  ' if ok is None else 'FAIL')} {name:34} {detail}{'  [daily]' if tiers.get(name) == 'daily' else ''}")
+        print("pending:", json.dumps(state["pending"]))
+        print("daily events:", json.dumps(state.get("daily_events", [])))
+        if getattr(args, "daily_text", False):
+            print("--- daily summary section ---\n" + daily_text(cfg, state, t))
+        return
+
+    log_outages(outage_rows)
+    if state["pending"]:
+        status, info = send_email(cfg, state["pending"])
+        if status == "sent":
+            print(f"{t} emailed {len(state['pending'])} event(s)")
+            state["pending"] = []
+        elif status == "held":
+            print(f"{t} NOT emailed, held by the speak gate; dropping {len(state['pending'])} event(s): {info}", file=sys.stderr)
+            state["pending"] = []
+        else:
+            print(f"{t} email failed, keeping {len(state['pending'])} queued: {info}", file=sys.stderr)
+    flush_daily(cfg, state, t)
+    save(STATE, state)
+
+
+def cmd_status(_args, cfg):
+    state = load(STATE, {"devices": {}})
+    daily = {d["name"] for d in cfg.get("devices", []) if d.get("tier") == "daily"}
+    print(f"last sweep: {local_time(state['last_sweep']) if state.get('last_sweep') else 'never'}")
+    for name, s in sorted(state["devices"].items()):
+        tag = "DOWN" if s["status"] == "down" else ("??" if s.get("not_judged") else ("miss" if s.get("fails") else "up"))
+        held = f"  (failing since {local_time(s['failing_since'])})" if s.get("failing_since") and s["status"] != "down" else ""
+        print(f"  {tag:4} {name:28} {s.get('detail', '')}{held}{'  [daily]' if name in daily else ''}")
+    for key, c in sorted(load(CLIENT_LISTS, {}).items()):
+        note = c.get("skipped") or c.get("error")
+        print(f"  list {key}: read {local_time(c['read_at']) if c.get('read_at') else 'never'}, {len(c.get('macs') or [])} MACs"
+              + (f"; last attempt {local_time(c['attempt_at'])}" if c.get("attempt_at") else "") + (f" ({note})" if note else ""))
+    if state.get("daily_events"):
+        print(f"daily tier, waiting for the summary: {len(state['daily_events'])} change(s)")
+    for rname, b in sorted(state.get("ring_battery", {}).items()):
+        print(f"  batt {rname:28} {b.get('pct')}%{'  (low-battery alert sent)' if b.get('alerted') else ''}")
+    labels = {k: v.get("label", k) for k, v in cfg.get("sites", {}).items()}
+    for key, ss in sorted(state.get("sites", {}).items()):
+        if ss.get("online"):
+            what = f"online, {ss.get('cause', 'its router')} DOWN" if ss["status"] == "down" else f"{ss.get('cause', 'its router')} back {local_time(ss['back_at'])}, waiting for its devices"
+        else:
+            what = "internet DOWN" if ss["status"] == "down" else f"internet back {local_time(ss['back_at'])}, waiting for its devices"
+        print(f"  site {labels.get(key, key)}: {what} (since {local_time(ss['since'])}); folded: {', '.join(ss['folded']) or 'none'}")
+    if state.get("held"):
+        print(f"held while their home's internet is in doubt: {', '.join(e['name'] for e in state['held'])}")
+    if state.get("pending"):
+        print(f"queued, not yet emailed: {len(state['pending'])}")
+
+
+def fmt_span(seconds):
+    seconds = int(round(seconds))
+    if seconds < 90:
+        return f"{seconds}s"
+    m = round(seconds / 60)
+    if m < 120:
+        return f"{m}m"
+    h, m = divmod(m, 60)
+    if h < 48:
+        return f"{h}h {m:02d}m"
+    d, h = divmod(h, 24)
+    return f"{d}d {h}h"
+
+
+def read_drops(device=None, days=30):
+    """Drops from the outage log, one per (device, down_at): the recovered row
+    replaces the open one. Sorted oldest first; limited to `days` back from now."""
+    drops = {}
+    try:
+        with open(OUTAGES) as f:
+            for line in f:
+                try:
+                    r = json.loads(line)
+                    key = (r["device"], r["down_at"])
+                    dt.datetime.fromisoformat(r["down_at"])
+                except (ValueError, KeyError, TypeError):
+                    continue
+                if key not in drops or r.get("up_at") or not drops[key].get("up_at"):
+                    drops[key] = r
+    except FileNotFoundError:
+        return []
+    cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)
+    rows = [r for r in drops.values() if dt.datetime.fromisoformat(r["down_at"]) >= cutoff]
+    if device:
+        rows = [r for r in rows if device.lower() in r["device"].lower()]
+    return sorted(rows, key=lambda r: r["down_at"])
+
+
+def cmd_outages(args, _cfg):
+    import statistics
+    days = args.days
+    rows = read_drops(args.device, days)
+    scope = f"last {days} days" + (f", devices matching {args.device!r}" if args.device else "")
+    if not rows:
+        print(f"no drops logged ({scope}); log: {OUTAGES}")
+        return
+    now = dt.datetime.now(dt.timezone.utc)
+    print(f"drops, {scope} (times {INST['tz'] or 'local'}; each good to about one 2-minute sweep)")
+    by = {}
+    for r in rows:
+        by.setdefault((r.get("site", ""), r["device"]), []).append(r)
+    for (site, name), rs in sorted(by.items()):
+        done = [r["duration_seconds"] for r in rs if r.get("up_at") and r.get("duration_seconds") is not None]
+        ongoing = len(rs) - len(done)
+        line = f"\n{site + ' ' if site else ''}{name}: {len(rs)} drop{'s' if len(rs) != 1 else ''}"
+        if ongoing:
+            line += f" ({ongoing} still down)"
+        print(line)
+        if done:
+            print(f"  time to reconnect: total {fmt_span(sum(done))}, median {fmt_span(statistics.median(done))}, longest {fmt_span(max(done))}")
+        for r in rs[-20:]:
+            if r.get("up_at"):
+                tail = f"back {local_time(r['up_at'])} ({fmt_span(r['duration_seconds'])})"
+            else:
+                tail = f"still down ({fmt_span((now - dt.datetime.fromisoformat(r['down_at'])).total_seconds())} so far)"
+            print(f"  down {local_time(r['down_at'])}  {tail}")
+        if len(rs) > 20:
+            print(f"  ({len(rs) - 20} older drops not listed)")
+
+
+def cmd_unlisted(_args, cfg):
+    known = {d["mac"] for d in cfg.get("devices", []) if "mac" in d}
+    known |= set(cfg.get("ignore", {}).keys())
+    lists = load(CLIENT_LISTS, {})
+    for key, site in cfg.get("sites", {}).items():
+        if site.get("client_list"):
+            # From the last reading: never a login of its own.
+            for mac in lists.get(key, {}).get("macs") or []:
+                if mac not in known:
+                    print(f"  {site.get('label', key)}  {mac}  (in the {site['client_list'].get('label', 'router')} list)")
+        if site.get("kind") != "router":
+            continue
+        for mac, (ip, host) in sorted(leases(site).items(), key=lambda kv: kv[1][0]):
+            if mac not in known:
+                print(f"  {site.get('label', key)}  {mac}  {ip:15}  {host}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sw = sub.add_parser("sweep")
+    sw.add_argument("--dry-run", action="store_true", help="probe and print; no email, no state write (a due client-list read still happens, and is timed)")
+    sw.add_argument("--daily-text", action="store_true", help="with --dry-run: also print the daily summary section as it would be queued now")
+    sub.add_parser("status")
+    sub.add_parser("unlisted")
+    ou = sub.add_parser("outages")
+    ou.add_argument("--device", help="only devices whose name contains this (case-insensitive)")
+    ou.add_argument("--days", type=int, default=30, help="how far back to look (default 30)")
+    args = ap.parse_args()
+    cfg = roster_cfg()
+    if cfg is None:
+        print(NOT_CONFIGURED)
+        return
+    load_env()
+    if args.cmd != "sweep" or args.dry_run:
+        return {"sweep": cmd_sweep, "status": cmd_status, "unlisted": cmd_unlisted, "outages": cmd_outages}[args.cmd](args, cfg)
+    # A sweep that crashes leaves the user silently unmonitored, so say so —
+    # at most every 6 hours, so a persistent bug is one email, not 180.
+    try:
+        cmd_sweep(args, cfg)
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        state = load(STATE, {"devices": {}, "pending": []})
+        last = state.get("crash_emailed")
+        to = alert_to(cfg)
+        if to and (not last or dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(last) > dt.timedelta(hours=6)):
+            where = INSTALL_TOOLS.replace(HOME, "~", 1).rstrip("/")
+            status, _ = deliver(to, "Home device monitor is failing",
+                                f"The home-devices sweep on {INST['host_label']} crashed, so devices are NOT being checked.\n\n{type(e).__name__}: {e}\n\nLog: {where}/logs/home-devices.log")
+            if status == "sent":
+                state["crash_emailed"] = now_iso()
+                save(STATE, state)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

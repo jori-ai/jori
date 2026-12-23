@@ -1,0 +1,29 @@
+#!/usr/bin/env node
+// gmail-draft-guard — Claude Code PreToolUse hook for Jori's own sessions:
+// refuse a Gmail draft written by a route that skips gmail-action's checks (the
+// Gmail connector's create_draft / update_draft, `gog gmail drafts
+// create|update`) and point to gmail-action draft / draft-reply / update-draft.
+// Logic: lib/gmail-draft-guard.mjs. Wired in next to the other guards by
+// lib/rollback-guard-settings.mjs (supervisors and fork launchers). Kill
+// switch: the file data/.gmail-draft-guard-off.
+//
+//   echo '{"tool_name":"mcp__claude_ai_Gmail__update_draft","tool_input":{}}' | gmail-draft-guard
+//   gmail-draft-guard --check '<bash command>'   # what it would refuse, for a shell test
+
+import { runHook, gogDraftWrite } from "../lib/gmail-draft-guard.mjs";
+
+const ci = process.argv.indexOf("--check");
+if (ci >= 0) {
+  const hit = gogDraftWrite(process.argv[ci + 1] || "");
+  if (hit) console.log(hit);
+  process.exit(hit ? 1 : 0);
+}
+
+let input = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (c) => { input += c; });
+process.stdin.on("end", () => {
+  const r = runHook(input);
+  if (r.stderr) process.stderr.write(r.stderr + "\n");
+  process.exit(r.code);
+});

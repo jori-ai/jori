@@ -1,0 +1,98 @@
+#!/usr/bin/env node
+"use strict";
+// finance-review-compose — turn a finance-review packet (+ an optional model
+// summary) into the email HTML, and record the run.
+//
+//   finance-review-compose --packet P.json [--summary S.json] --out review.html
+//       Verifies the summary against packet.facts (finance-review-verify.js).
+//       A summary that fails is DROPPED — the email goes with tables only — and
+//       the problems are printed and stored. Renders, writes the HTML, inserts a
+//       fin_review_runs row, prints JSON: {run_id, html, subject, pointer,
+//       summary_used, problems}.
+//   finance-review-compose ... --resolve R.json
+//       The job's investigation (playbook Step 2): per attention id, what was
+//       checked, what was repaired, and the one thing left for the admin:
+//         {"attention": {"a2": {"checked": "...", "fixed": "...", "action": "..."}},
+//          "questions": {"txn:abc": {"tried": "...", "todo": "..."}}}
+//       Merged onto packet.attention (an `action` here replaces the packet's);
+//       the flag text itself is never changed. Stored with the run.
+//   finance-review-compose --mark-sent <run_id>
+//
+// The pointer text is built here, from the top attention flag verbatim, so the
+// phone message cannot say anything the email does not.
+
+const fs = require("node:fs");
+const { loadEnv } = require("../lib/load-env.js");
+const { request } = require("../lib/supabase-rest.js");
+const { verifySummary } = require("../lib/finance-review-verify.js");
+const { renderReview } = require("../lib/finance-review-render.js");
+loadEnv();
+
+const arg = (k) => { const i = process.argv.indexOf(`--${k}`); return i > -1 ? process.argv[i + 1] : null; };
+
+async function main() {
+  const sentId = arg("mark-sent");
+  if (sentId) {
+    await request(`/rest/v1/fin_review_runs?id=eq.${encodeURIComponent(sentId)}`, { method: "PATCH", body: { sent: true }, prefer: "return=minimal" });
+    console.log(JSON.stringify({ run_id: Number(sentId), sent: true }));
+    return;
+  }
+  const packetPath = arg("packet"), summaryPath = arg("summary"), outPath = arg("out");
+  if (!packetPath || !outPath) { console.error("usage: finance-review-compose --packet P.json [--summary S.json] [--resolve R.json] --out review.html"); process.exit(2); }
+  const packet = JSON.parse(fs.readFileSync(packetPath, "utf8"));
+  const resolvePath = arg("resolve");
+  if (resolvePath) {
+    let r = null;
+    try { r = JSON.parse(fs.readFileSync(resolvePath, "utf8")); } catch (e) { console.error(`finance-review-compose: --resolve ${resolvePath} unreadable (${e.message}); composing without it`); }
+    const notes = r?.attention || {};
+    const clean = (x) => (typeof x === "string" && x.trim() ? x.trim().slice(0, 600) : null);
+    for (const a of packet.attention || []) {
+      const n = notes[a.id];
+      if (!n) continue;
+      if (clean(n.checked)) a.checked = clean(n.checked);
+      if (clean(n.fixed)) a.fixed = clean(n.fixed);
+      if (clean(n.action) && !a.optional) a.action = clean(n.action); // an optional action (a renewal: cancel only if unwanted) is the packet's
+      // Settled by the review itself: nothing is left for the user, so it is
+      // housekeeping (shown once, with what was fixed), never "act on".
+      // Settled by the review itself with nothing left for the user: it leaves
+      // the email (the check called such lines noise); the run keeps the record.
+      if (n.resolved === true && clean(n.fixed) && !clean(n.action)) a.resolved = true;
+    }
+    packet.resolved_attention = (packet.attention || []).filter((a) => a.resolved);
+    packet.attention = (packet.attention || []).filter((a) => !a.resolved);
+    // A spend increase the investigation settled (two different policies, not
+    // one bill that went up) leaves the Recurring table's "Amount
+    // changes" too: the same row stated again there read as the price rise the
+    // flag had just said was not one (2026-11-29, caught by the memory read).
+    const settledChanges = new Set(packet.resolved_attention.filter((a) => a.ref?.kind === "price_change").map((a) => `${a.ref.name}|${a.ref.on}`));
+    if (settledChanges.size && packet.recurring?.price_changes) packet.recurring.price_changes = packet.recurring.price_changes.filter((c) => !settledChanges.has(`${c.name}|${c.on_fmt}`));
+    packet.meta.resolved = { attention: Object.keys(notes).length, questions: Object.keys(r?.questions || {}).length };
+  }
+
+  let summary = null, verify = { ok: true, problems: [], skipped: true };
+  if (summaryPath) {
+    try { summary = JSON.parse(fs.readFileSync(summaryPath, "utf8")); }
+    catch (e) { summary = null; verify = { ok: false, problems: [{ sentence: null, issue: `summary is not valid JSON: ${e.message}` }] }; }
+    if (summary) verify = verifySummary(packet, summary);
+  }
+  const used = summary && verify.ok ? summary : null;
+  const html = renderReview(packet, used);
+  fs.writeFileSync(outPath, html);
+
+  const rows = await request("/rest/v1/fin_review_runs", {
+    method: "POST", prefer: "return=representation",
+    body: [{ week_end: packet.meta.week_end, packet, summary, verify, html, sent: false }],
+  });
+  const top = (packet.attention || []).find((a) => a.tag !== "questions");
+  const weekEnd = new Date(`${packet.meta.week_end}T12:00:00Z`).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+  console.log(JSON.stringify({
+    run_id: rows?.[0]?.id ?? null,
+    html: outPath,
+    subject: `Weekly finance review — week ending ${weekEnd}`,
+    pointer: `Weekly finance review is in your inbox${top ? ` — ${top.text}` : " — nothing urgent this week."}${packet.questions?.length ? ` (${packet.questions.length} open questions in your Questions tab.)` : ""}`,
+    summary_used: !!used,
+    problems: verify.problems,
+  }, null, 2));
+}
+
+main().catch((e) => { console.error(`finance-review-compose error: ${e.message}`); process.exit(1); });

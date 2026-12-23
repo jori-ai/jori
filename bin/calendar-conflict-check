@@ -1,0 +1,336 @@
+#!/usr/bin/env node
+// calendar-conflict-check — flag when a candidate event's date/time overlaps
+// something already on the user's calendar, so an event-recommending lane can
+// say "heads up, this overlaps with X" instead of handing over two same-night
+// ideas as if both were wide open (a candidate once collided with an event
+// already on the calendar and nothing caught it). Shared check every event lane
+// runs right before delivery, alongside the city-on-date travel gate
+// (`travel in-city`) and the headliner bypass — see ops-agent/CLAUDE.md
+// § Travel Timeline & Event Geo-Gating, and its sibling § Event Pre-Send Checks.
+//
+// This is a pure date/time-overlap computation (code owns geometry, Rule 0b)
+// — no language judgment involved, so no model call here. The companion
+// "is this still available" question (reading a ticket page for sold-out
+// language) is a model judgment and is handled inline by the job's own turn,
+// documented alongside this tool rather than wrapped in a second binary.
+//
+// Usage:
+//   calendar-conflict-check <YYYY-MM-DD> [--time HH:MM] [--duration-hours N] [--tz <IANA>] [--json]
+//   calendar-conflict-check --free-slots <YYYY-MM-DD> [<YYYY-MM-DD>] [--duration-min N]
+//                           [--between HH:MM-HH:MM] [--tz <IANA>] [--json]
+//
+// <date> and --time are wall-clock values in --tz, the zone the event itself
+// is in (default: the installation's home zone, instance().tz, so every
+// home-city caller passes nothing). A lane abroad once passed local show times
+// that this tool read in the home zone, so an evening show was checked at the
+// wrong hour, flagged an unrelated item and missed the real conflict.
+// The date is the event's own local date, so a 01:00 show listed
+// on the 16th is checked at 01:00 on the 16th in that zone.
+//
+// <date> required. --time is the candidate event's local start time (24h
+// HH:MM) if known. When omitted, the check falls back to a typical
+// evening-show window (18:00-23:00 in --tz) rather than the whole day — most
+// discovery-stage candidates (a concert, a comedy set, a theater booking)
+// don't carry a showtime yet, but a whole-day check would flag every routine
+// daytime meeting as a "conflict" and drown the one that matters. --duration-
+// hours defaults to 2.5 (matches the ticket-confirmation calendar sizing
+// convention in email-triage-rules.md § Ticket Confirmation Emails) and only
+// applies when --time is given.
+//
+// Exit: 0 = clear (no overlapping event), 1 = conflict found, 2 = usage error;
+// --free-slots: 0 = listed (possibly none), 3 = the primary calendar could not be read.
+// On a lookup/API failure: FAIL OPEN (exit 0, warning to stderr) — same
+// posture as every other gate in this system (travel, headliner). A missed
+// conflict costs a redundant suggestion; a false one costs a wrongly
+// suppressed item, which is the worse failure for a check this new.
+//
+// Reads every calendar that holds the user's commitments: gog's default
+// (primary) calendar plus the installation's own list,
+// agent/local/config/calendar.json `conflict_calendars` (calendar ids, or
+// {"id", "name"} objects). An installation that keeps some commitments only on
+// a second calendar (a work calendar, say) is otherwise checked blind: a time
+// was offered that collided with events that lived only there. Imported
+// Weather/Holiday calendars are noise here, not commitments, so they are never
+// listed. An event on a listed calendar that is a copy of one already counted
+// (same title, same start) is counted once. A listed calendar that cannot be
+// read is skipped, named in `unchecked_calendars` and on stderr; only a failed
+// read of the primary calendar fails the whole check open.
+//
+// Transparent ("free") events never count as a conflict — matches the
+// busy/free convention in the calendar-scheduling skill: a transparent event
+// is deliberately not a commitment. A busy all-day event counts for its whole
+// day. An all-day event's date is read as a day in --tz too (Google's all-day
+// dates carry no zone; it is "that day wherever the user is").
+//
+// --free-slots lists the free time instead, so whoever offers meeting times
+// picks them from a computed list rather than composing one by eye: every
+// stretch of at least --duration-min minutes (default 60) inside --between
+// (default 09:00-18:00, in --tz) on each day from the first date through the
+// second (at most 31 days), clear on every conflict calendar. Time already
+// past is never offered. Unlike the conflict check it does NOT fail open: a
+// failed primary read prints no slots and exits 3, because an empty calendar
+// is the one answer a failed read must never give.
+//
+// Node builtins only, on purpose (plus the instance zone, read inside a
+// try): any uncaught throw exits 1, which callers that read only the exit
+// status (some venue lanes) take as "conflict" and drop the pick, so a
+// broken import of some shared helper would silently drop every candidate there.
+
+import { execFileSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+
+const DEFAULT_DURATION_HOURS = 2.5;
+const PAD_HOURS = 3; // query window padding so an event straddling the edge is never missed
+
+const argv = process.argv.slice(2);
+const jsonOut = argv.includes('--json');
+const freeSlots = argv.includes('--free-slots');
+const dates = argv.filter(a => /^\d{4}-\d{2}-\d{2}$/.test(a));
+const date = dates[0];
+
+function flag(name) {
+  const i = argv.indexOf(name);
+  return i >= 0 ? argv[i + 1] : null;
+}
+
+function usage(msg) {
+  if (msg) process.stderr.write(msg + '\n');
+  process.stderr.write('usage: calendar-conflict-check <YYYY-MM-DD> [--time HH:MM] [--duration-hours N] [--tz <IANA>] [--json]\n');
+  process.stderr.write('       calendar-conflict-check --free-slots <YYYY-MM-DD> [<YYYY-MM-DD>] [--duration-min N] [--between HH:MM-HH:MM] [--tz <IANA>] [--json]\n');
+  process.exit(2);
+}
+
+if (!date) usage('missing <YYYY-MM-DD>');
+
+// The installation's home zone; any failure reading it falls back to the host's zone.
+function homeTz() {
+  try { return createRequire(import.meta.url)('../lib/instance.cjs').instance().tz; }
+  catch { try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch { return 'UTC'; } }
+}
+
+// The calendars besides primary that hold commitments (see the header); any
+// failure reading the list means primary only, never a crash.
+function extraCalendars() {
+  try {
+    const cfg = createRequire(import.meta.url)('../lib/instance.cjs').localConfig('calendar', { conflict_calendars: [] });
+    const out = [];
+    for (const c of Array.isArray(cfg.conflict_calendars) ? cfg.conflict_calendars : []) {
+      const id = String((c && typeof c === 'object') ? c.id || '' : c || '').trim();
+      if (!id || id === 'primary' || out.some(x => x.id === id)) continue;
+      out.push({ id, name: (c && typeof c === 'object' && c.name) ? String(c.name) : id });
+    }
+    return out;
+  } catch { return []; }
+}
+const DEFAULT_TZ = homeTz();
+const tz = flag('--tz') || DEFAULT_TZ;
+try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); } catch { usage(`--tz must be an IANA zone (e.g. Europe/Paris), got "${tz}"`); }
+
+const timeArg = flag('--time');
+// 24:00 stays legal (next day 00:00), as it was when this parsed an ISO string.
+if (timeArg && !/^(([01]\d|2[0-3]):[0-5]\d|24:00)$/.test(timeArg)) usage(`--time must be HH:MM (24h, in --tz), got "${timeArg}"`);
+
+const durationArg = flag('--duration-hours');
+const durationHours = durationArg ? Number(durationArg) : DEFAULT_DURATION_HOURS;
+if (!Number.isFinite(durationHours) || durationHours <= 0) usage(`--duration-hours must be a positive number, got "${durationArg}"`);
+
+// Wall clock -> instant, DST-correct for any zone (Intl; no fixed offsets).
+// This was once a fixed -04:00 for March-November and -05:00 otherwise: an
+// hour off in early March and in November around the daylight-saving changes.
+function zoneOffsetMs(ms) {
+  const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', {
+    timeZone: tz, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit',
+  }).formatToParts(new Date(ms)).filter(x => x.type !== 'literal').map(x => [x.type, Number(x.value)]));
+  return Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second) - Math.floor(ms / 1000) * 1000;
+}
+
+/** `ymd` (YYYY-MM-DD) at `hhmm` on the wall clock of --tz -> epoch ms, or NaN for an impossible date. */
+function wallMs(ymd, hhmm) {
+  const [y, m, d] = String(ymd).split('-').map(Number);
+  const [hh, mm] = hhmm.split(':').map(Number);
+  const guess = Date.UTC(y, m - 1, d, hh, mm);
+  if (!Number.isFinite(guess) || new Date(Date.UTC(y, m - 1, d)).toISOString().slice(0, 10) !== ymd) return NaN;
+  let ms = guess - zoneOffsetMs(guess);
+  ms = guess - zoneOffsetMs(ms); // second pass settles a DST edge
+  return ms;
+}
+
+const EVENING_START = '18:00';
+const EVENING_END = '23:00';
+const MAX_FREE_DAYS = 31;
+
+if (!Number.isFinite(wallMs(date, '00:00'))) usage(`invalid date "${date}"`);
+
+function isoPad(ms) { return new Date(ms).toISOString(); }
+
+function eventBounds(part, fallbackMs) {
+  if (!part) return fallbackMs;
+  if (part.dateTime) return new Date(part.dateTime).getTime();
+  if (part.date) { const ms = wallMs(part.date, '00:00'); return Number.isFinite(ms) ? ms : fallbackMs; }
+  return fallbackMs;
+}
+
+/** One calendar's events in [fromIso, toIso); throws when the read fails. No id = gog's default (primary). */
+function readCalendar(id, fromIso, toIso, allPages = false) {
+  const out = execFileSync('gog', ['calendar', 'list', ...(id ? [id] : []),
+    '--from', fromIso, '--to', toIso, '--max=250', ...(allPages ? ['--all-pages'] : []), '--json'],
+    { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 20_000 });
+  const parsed = JSON.parse(out);
+  return parsed.events || parsed.items || [];
+}
+
+/**
+ * Busy events across the conflict calendars, each as {e, startMs, endMs, calendar}.
+ * Primary first; a later calendar's event with the same title and start as one
+ * already kept is the same commitment copied, and is dropped. Throws only when
+ * the primary read fails; a listed calendar that fails is returned in `unchecked`.
+ */
+function busyEvents(fromIso, toIso, allPages = false) {
+  const kept = [];
+  const seen = new Set();
+  const unchecked = [];
+  const take = (events, calendar) => {
+    for (const e of events) {
+      if (!e || e.status === 'cancelled') continue;
+      if (e.transparency === 'transparent') continue; // deliberately not a commitment
+      const startMs = eventBounds(e.start, null);
+      const endMs = eventBounds(e.end, startMs);
+      if (startMs == null) continue;
+      const key = `${String(e.summary || '').trim().toLowerCase()}\u0000${startMs}`;
+      if (calendar !== 'primary' && seen.has(key)) continue;
+      seen.add(key);
+      kept.push({ e, startMs, endMs, calendar });
+    }
+  };
+  take(readCalendar(null, fromIso, toIso, allPages), 'primary');
+  for (const cal of extraCalendars()) {
+    try { take(readCalendar(cal.id, fromIso, toIso, allPages), cal.id); }
+    catch (err) {
+      unchecked.push(cal.name);
+      process.stderr.write(`calendar-conflict-check: could not read calendar "${cal.name}" (${String(err.message || err).split('\n')[0]}) — checked without it\n`);
+    }
+  }
+  return { kept, unchecked };
+}
+
+// ── --free-slots ────────────────────────────────────────────────────────────
+if (freeSlots) {
+  const lastDate = dates[1] || date;
+  if (!Number.isFinite(wallMs(lastDate, '00:00'))) usage(`invalid date "${lastDate}"`);
+  const durArg = flag('--duration-min');
+  const durMin = durArg ? Number(durArg) : 60;
+  if (!Number.isFinite(durMin) || durMin <= 0) usage(`--duration-min must be a positive number, got "${durArg}"`);
+  const between = flag('--between') || '09:00-18:00';
+  const bm = between.match(/^(([01]\d|2[0-3]):[0-5]\d)-(([01]\d|2[0-3]):[0-5]\d|24:00)$/);
+  if (!bm || bm[3] <= bm[1]) usage(`--between must be HH:MM-HH:MM (24h, in --tz, start before end), got "${between}"`);
+  const days = [];
+  for (let d = date; d <= lastDate; ) {
+    days.push(d);
+    if (days.length > MAX_FREE_DAYS) usage(`--free-slots covers at most ${MAX_FREE_DAYS} days`);
+    const [y, m, dd] = d.split('-').map(Number);
+    d = new Date(Date.UTC(y, m - 1, dd + 1)).toISOString().slice(0, 10);
+  }
+  if (!days.length) usage('the second date must not be before the first');
+  const now = Math.ceil(Date.now() / 900e3) * 900e3; // offer times on the quarter hour, never one already past
+  const windows = days.map(d => ({ date: d, from: Math.max(wallMs(d, bm[1]), now), to: wallMs(d, bm[3]) }));
+  let busy;
+  try {
+    busy = busyEvents(isoPad(wallMs(date, '00:00') - PAD_HOURS * 3600e3), isoPad(wallMs(lastDate, '24:00') + PAD_HOURS * 3600e3), true);
+  } catch (e) {
+    const reason = `calendar query failed: ${String(e.message || e).split('\n')[0]}`;
+    process.stderr.write(`calendar-conflict-check: ${reason} — no free slots listed\n`);
+    if (jsonOut) console.log(JSON.stringify({ from: date, to: lastDate, tz, error: reason, slots: [] }));
+    else console.log(`UNKNOWN ${date}..${lastDate} — the calendar could not be read, so no slots are offered: ${reason}`);
+    process.exit(3);
+  }
+  const slots = [];
+  for (const w of windows) {
+    if (!(w.to > w.from)) continue;
+    const blocks = busy.kept.filter(b => b.startMs < w.to && b.endMs > w.from)
+      .map(b => [Math.max(b.startMs, w.from), Math.min(b.endMs, w.to)]).sort((a, b) => a[0] - b[0]);
+    let cursor = w.from;
+    const push = (a, b) => { if (b - a >= durMin * 60e3) slots.push({ date: w.date, from: new Date(a).toISOString(), to: new Date(b).toISOString(), minutes: Math.round((b - a) / 60e3) }); };
+    for (const [a, b] of blocks) { if (a > cursor) push(cursor, a); cursor = Math.max(cursor, b); }
+    if (w.to > cursor) push(cursor, w.to);
+  }
+  const hhmm = (iso) => new Intl.DateTimeFormat('en-GB', { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(iso));
+  if (jsonOut) {
+    console.log(JSON.stringify({ from: date, to: lastDate, tz, between, duration_min: durMin,
+      calendars: ['primary', ...extraCalendars().map(c => c.name)], unchecked_calendars: busy.unchecked,
+      slots: slots.map(s => ({ ...s, local: `${hhmm(s.from)}-${hhmm(s.to)}` })) }));
+  } else {
+    if (!slots.length) console.log(`NO_FREE_SLOTS ${date}..${lastDate} (${between} ${tz}, ${durMin} min)`);
+    for (const s of slots) console.log(`FREE ${s.date} ${hhmm(s.from)}-${hhmm(s.to)} ${tz} (${s.minutes} min)`);
+    if (busy.unchecked.length) console.log(`NOT CHECKED: ${busy.unchecked.join(', ')}`);
+  }
+  process.exit(0);
+}
+
+// ── the conflict check ──────────────────────────────────────────────────────
+let checkStart, checkEnd;
+if (timeArg) {
+  checkStart = new Date(wallMs(date, timeArg));
+  checkEnd = new Date(checkStart.getTime() + durationHours * 3600 * 1000);
+} else {
+  checkStart = new Date(wallMs(date, EVENING_START));
+  checkEnd = new Date(wallMs(date, EVENING_END));
+}
+
+const queryFrom = isoPad(checkStart.getTime() - PAD_HOURS * 3600 * 1000);
+const queryTo = isoPad(checkEnd.getTime() + PAD_HOURS * 3600 * 1000);
+
+function failOpen(reason) {
+  process.stderr.write(`calendar-conflict-check: ${reason} — failing open (no conflict)\n`);
+  if (jsonOut) console.log(JSON.stringify({ date, time: timeArg, tz, conflict: false, error: reason }));
+  else console.log(`NO_CONFLICT ${date}${timeArg ? ' ' + timeArg : ''} — check failed, failing open: ${reason}`);
+  process.exit(0);
+}
+
+let busy;
+try {
+  busy = busyEvents(queryFrom, queryTo);
+} catch (e) {
+  failOpen(`calendar query failed: ${e.message}`);
+}
+
+const conflicts = [];
+for (const { e, startMs, endMs, calendar } of busy.kept) {
+  const overlaps = startMs < checkEnd.getTime() && endMs > checkStart.getTime();
+  if (overlaps) {
+    conflicts.push({
+      summary: e.summary || '(untitled)',
+      start: e.start?.dateTime || e.start?.date,
+      end: e.end?.dateTime || e.end?.date,
+      location: e.location || null,
+      // Identity + shape fields, so a caller with its own soft-block rule (a
+      // movable recurring call, all-day/tentative placeholders) can apply
+      // it without a second calendar read.
+      id: e.id || null,
+      recurringEventId: e.recurringEventId || null,
+      status: e.status || null,
+      all_day: !e.start?.dateTime,
+      calendar,
+      attendees: (e.attendees || []).map((a) => ({ email: a.email || null, displayName: a.displayName || null })),
+    });
+  }
+}
+
+const result = {
+  date,
+  time: timeArg,
+  tz,
+  window: { from: checkStart.toISOString(), to: checkEnd.toISOString() },
+  conflict: conflicts.length > 0,
+  events: conflicts,
+  ...(busy.unchecked.length ? { unchecked_calendars: busy.unchecked } : {}),
+};
+
+if (jsonOut) {
+  console.log(JSON.stringify(result));
+} else if (conflicts.length > 0) {
+  console.log(`CONFLICT ${date}${timeArg ? ' ' + timeArg : ''} — overlaps: ${conflicts.map(c => `"${c.summary}" (${c.start})`).join('; ')}`);
+} else {
+  console.log(`NO_CONFLICT ${date}${timeArg ? ' ' + timeArg : ''}`);
+}
+process.exit(conflicts.length > 0 ? 1 : 0);
