@@ -143,7 +143,7 @@ if command -v claude >/dev/null 2>&1 || [[ -x $HOME/.local/bin/claude ]]; then
 else
   # Into ~/.local when npm's global folder isn't writable (Linux, a system node).
   prefix=(); [[ -w "$(npm config get prefix 2>/dev/null)/lib" ]] || prefix=(--prefix "$HOME/.local")
-  npm install -g "${prefix[@]}" @anthropic-ai/claude-code >/dev/null 2>&1 || die "Couldn't install Claude Code. Try: npm install -g @anthropic-ai/claude-code"
+  npm install -g ${prefix[@]+"${prefix[@]}"} @anthropic-ai/claude-code >/dev/null 2>&1 || die "Couldn't install Claude Code. Try: npm install -g @anthropic-ai/claude-code"
   ok "installed"
 fi
 note "You'll sign in on the setup page."

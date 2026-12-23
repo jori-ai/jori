@@ -93,16 +93,18 @@ ok "data/, logs/, agent/logs/, supervisor state/, agent/local/, secrets/, creden
 hr
 info "Installing npm dependencies"
 
+# --no-save: some npm versions rewrite package-lock.json, and `jori update`
+# won't pull over a changed file.
 # Root deps (light — for top-level scripts)
 if [[ -f package.json ]]; then
-  npm install --silent --no-audit --no-fund --no-progress
+  npm install --no-save --silent --no-audit --no-fund --no-progress
   ok "(root) package.json"
 fi
 
 # Each agent subpackage has its own package.json
 for d in agent agent/supervisor agent/tools-mcp agent/webhook-channel agent/phone-channel agent/whatsapp-channel agent/dispatch-bridge browsing-skills bin; do
   if [[ -f "$d/package.json" ]]; then
-    (cd "$d" && npm install --silent --no-audit --no-fund --no-progress)
+    (cd "$d" && npm install --no-save --silent --no-audit --no-fund --no-progress)
     ok "$d/"
   fi
 done
@@ -110,14 +112,9 @@ done
 # ── permissions ───────────────────────────────────────────────────────────
 hr
 info "Marking CLIs + scripts executable"
-chmod +x bin/* 2>/dev/null || true
-chmod +x agent/bin/*.sh agent/bin/*.py agent/bin/*.mjs 2>/dev/null || true
-chmod +x agent/scripts/*.sh agent/scripts/*.mjs 2>/dev/null || true
-chmod +x agent/scripts/hum-harvesters/*.mjs 2>/dev/null || true
-chmod +x agent/scripts/lib/*.sh 2>/dev/null || true
-chmod +x agent/launch-agents/*.sh 2>/dev/null || true
-chmod +x scripts/*.sh 2>/dev/null || true
-chmod +x system/test-jori.sh 2>/dev/null || true
+# Exactly the files git records as executable. Marking any other would read as an
+# uncommitted change, and `jori update` would refuse to pull.
+git ls-files -s 2>/dev/null | awk -F'\t' '$1 ~ /^100755 / {print $2}' | tr '\n' '\0' | xargs -0 chmod +x 2>/dev/null || true
 ok "executable bits set"
 
 # ── .env scaffolding ──────────────────────────────────────────────────────
