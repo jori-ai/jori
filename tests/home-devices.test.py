@@ -234,7 +234,7 @@ class HomeDevicesTest(unittest.TestCase):
         self.assertEqual(self.fake.emails, [])
         self.assertEqual(self.state()["devices"]["Cable internet"]["detail"], "TTLock: 1 of 2 gateways online")
         self.fake.gateways[102] = False
-        for _ in range(2):
+        for _ in range(4):  # 6 and 8 min: the kept reading; 10 and 12: two misses
             self.sweep(mod)
         self.assertEqual(self.fake.emails, [])
         self.sweep(mod)
@@ -243,8 +243,44 @@ class HomeDevicesTest(unittest.TestCase):
         self.assertIn("TTLock: all 2 gateways offline", body)
         self.assertIn("Codes queue until it is back.", body)
         self.fake.gateways[102] = True
+        for _ in range(5):  # once DOWN it is back to one reading every 10 min
+            self.sweep(mod)
+        self.assertEqual(self.subjects()[-1], "Internet back at Flat (down 14m)")
+
+    def ttlock_reads(self):
+        return sum(1 for a in self.fake.calls if os.path.basename(a[0]) == "lock-health")
+
+    def test_ttlock_is_read_every_ten_minutes_not_every_sweep(self):
+        mod = self.load()
+        for _ in range(30):  # an hour of sweeps
+            self.sweep(mod)
+        self.assertEqual(self.ttlock_reads(), 6)
+        self.assertEqual(self.state()["devices"]["Cable internet"]["checked"], self.state()["last_sweep"])
+
+    def test_ttlock_refusing_every_call_is_not_asked_every_sweep(self):
+        mod = self.load()
+        self.fake.gateways = None
+        for _ in range(30):
+            self.sweep(mod)
+        self.assertEqual(self.ttlock_reads(), 6)
+        self.assertEqual(self.fake.emails, [])
+
+    def test_ttlock_blip_needs_three_readings_of_its_own(self):
+        mod = self.load()
+        self.fake.gateways.update({101: False, 102: False})
         self.sweep(mod)
-        self.assertEqual(self.subjects()[-1], "Internet back at Flat (down 6m)")
+        self.fake.gateways[102] = True  # back before the second reading
+        for _ in range(4):
+            self.sweep(mod)
+        self.assertEqual(self.fake.emails, [])
+        self.assertEqual(self.ttlock_reads(), 2)
+
+    def test_ttlock_every_min_is_the_rosters_to_set(self):
+        self.write("config/home-devices.json", {**ROSTER, "ttlock_every_min": 20})
+        mod = self.load()
+        for _ in range(30):
+            self.sweep(mod)
+        self.assertEqual(self.ttlock_reads(), 3)
 
     def test_ttlock_internet_unreadable_or_account_wide_outage(self):
         mod = self.load()
@@ -254,7 +290,7 @@ class HomeDevicesTest(unittest.TestCase):
         self.assertEqual(self.fake.emails, [])
         self.assertEqual(self.state()["devices"]["Cable internet"]["detail"], "TTLock cloud unavailable")
         self.fake.gateways = {101: False, 102: False, 201: False, 301: False}
-        for _ in range(3):
+        for _ in range(4):
             self.sweep(mod)
         body = self.fake.emails[0][self.fake.emails[0].index("--body") + 1]
         self.assertIn("more likely TTLock itself", body)

@@ -88,9 +88,15 @@ Cloud-judged devices (any site):
               them are offline. So one flaky gateway raises nothing, and a power
               cut or a dead router reads the same as the line going down (to a
               tenant it is the same outage). One `lock-health gateways --json`
-              per sweep (`ttlock_gateways_command` overrides the path) reads
-              the whole account; when it can't be read the entry is "not
-              judged", never DOWN. When every gateway on the account is offline
+              (`ttlock_gateways_command` overrides the path) reads the whole
+              account; when it can't be read the entry is "not judged", never
+              DOWN. TTLock allows a limited number of API calls a month (30,000
+              on its free plan, shared with whatever sets the door codes) and
+              takes about 10 minutes to notice a gateway leaving, so the reading
+              is kept in the state file and taken again only every
+              `ttlock_every_min` minutes (roster, default 10, never under 5).
+              Only while an entry is failing but not yet DOWN is it read on
+              every sweep, so each miss is a reading of its own. When every gateway on the account is offline
               at once, the detail says TTLock itself is the likelier cause.
               `lock-health gateways --where` lists the ids with their homes.
 
@@ -517,11 +523,43 @@ def lock_cloud_states(cfg):
 
 
 TTLOCK_GW = {"data": "unfetched"}
+TTLOCK_EVERY_MIN = 10  # minutes between TTLock reads while nothing is being confirmed
+
+
+def ttlock_reading(cfg, state, devs):
+    """ttlock_gateways, at most one API call per `ttlock_every_min`: the last
+    reading (a failed one too, so a refused account isn't asked every sweep) is
+    kept in `state`. A site failing but not yet DOWN is read afresh, so its
+    misses are separate readings, not one reading counted three times."""
+    if state is None:
+        return ttlock_gateways(cfg)
+    try:
+        every = max(5, int(cfg.get("ttlock_every_min", TTLOCK_EVERY_MIN)))
+    except (TypeError, ValueError):
+        every = TTLOCK_EVERY_MIN
+    now = now_iso()
+    seen = state.get("devices") or {}
+    confirming = any(s.get("fails") and s.get("status") != "down" for s in (seen.get(d["name"]) or {} for d in devs))
+    c = state.get("ttlock_gateways") or {}
+    try:
+        age = dt.datetime.fromisoformat(now) - dt.datetime.fromisoformat(c["read_at"])
+        # 30 s of slack: sweeps start a few seconds early or late.
+        fresh = dt.timedelta(0) <= age < dt.timedelta(minutes=every, seconds=-30)
+        g = c["gateways"]
+        kept = None if g is None else {int(k): v is True for k, v in g.items()}
+    except (KeyError, TypeError, ValueError, AttributeError):
+        fresh = False
+    if fresh and (kept is None or not confirming):
+        return kept
+    gws = ttlock_gateways(cfg)
+    state["ttlock_gateways"] = {"read_at": now, "gateways": None if gws is None else {str(k): v for k, v in gws.items()}}
+    return gws
 
 
 def ttlock_gateways(cfg):
     """TTLock gateway id -> online (bool) for the whole account, or None when
-    the account couldn't be read. ONE `lock-health gateways --json` per sweep;
+    the account couldn't be read. ONE `lock-health gateways --json`, which is
+    one TTLock API call: go through ttlock_reading, which limits how often.
     lock-health already holds the TTLock client id and borrows the hub's token."""
     if TTLOCK_GW["data"] != "unfetched":
         return TTLOCK_GW["data"]
@@ -539,11 +577,11 @@ def ttlock_gateways(cfg):
     return TTLOCK_GW["data"]
 
 
-def check_ttlock_internet(cfg, devs):
+def check_ttlock_internet(cfg, devs, state=None):
     results = {}
     if not devs:
         return results
-    gws = ttlock_gateways(cfg)
+    gws = ttlock_reading(cfg, state, devs)
     everyone_off = bool(gws) and not any(gws.values())
     for d in devs:
         ids = [int(x) for x in d.get("gateways", [])]
@@ -967,7 +1005,7 @@ def check_all(cfg, state=None, addrs=None):
     good address)."""
     roster = cfg.get("devices", [])
     sites = cfg.get("sites", {})
-    RING["data"] = LOCKS["data"] = TTLOCK_GW["data"] = "unfetched"  # each sweep asks the clouds afresh
+    RING["data"] = LOCKS["data"] = TTLOCK_GW["data"] = "unfetched"  # each sweep asks the clouds afresh (TTLock: when due, ttlock_reading)
     prior = {k: v for k, v in ((state or {}).get("devices") or {}).items() if isinstance(v, dict)}
     last_ip = {k: v["ip"] for k, v in prior.items() if v.get("ip")}
     down = {k for k, v in prior.items() if v.get("status") == "down"}
@@ -991,7 +1029,7 @@ def check_all(cfg, state=None, addrs=None):
         if d["name"] not in results:
             results[d["name"]] = (None, f"site {d['site']!r} is not in the roster's sites")
     results.update(check_ring(cfg, ring))
-    results.update(check_ttlock_internet(cfg, gateways))
+    results.update(check_ttlock_internet(cfg, gateways, state))
     # Last: a client list is read through its `via` device, judged above.
     results.update(check_client_lists(cfg, listed, results, down))
     return quiet_in_maintenance(cfg, results)

@@ -34,7 +34,7 @@
 //                                            exit 0 ready, 1 a problem, 2 can't tell
 //   lock-health gateways [--where] [--json]  every TTLock gateway and whether it is online
 //                                            (--where: the homes its locks serve). Read by
-//                                            home-devices' ttlock_internet check every sweep;
+//                                            home-devices' ttlock_internet check every 10 min;
 //                                            exit 0 read, 1 TTLock unreadable, 2 TTLock off here
 //
 // Config: agent/local/config/lock-health.json (none = nothing to check).
@@ -137,6 +137,7 @@ async function ttlockReadings({ db, availability, state, needKeys, forceKeys, no
   const units = ttlockUnits(availability);
   state.probes = state.probes || {};
   state.last_ops = state.last_ops || {};
+  state.gateway_pairs = state.gateway_pairs || {};
   const readings = [];
   let probed = 0;
   for (const l of locks) {
@@ -154,7 +155,11 @@ async function ttlockReadings({ db, availability, state, needKeys, forceKeys, no
     if (!r.has_gateway) r.last_gateway_offline = lh.lastGatewayOffline(state.last_gateway?.[key]?.name, gateways);
     if (r.has_gateway) {
       try {
-        const paired = await client.gatewaysForLock(l.lockId);
+        let paired = lh.keptPairs(state.gateway_pairs[key], gwById, nowMs);
+        if (!paired) {
+          paired = (await client.gatewaysForLock(l.lockId)).map((p) => ({ gatewayId: p.gatewayId, gatewayName: p.gatewayName }));
+          state.gateway_pairs[key] = { at: new Date(nowMs).toISOString(), gateways: paired };
+        }
         const known = paired.map((p) => gwById.get(p.gatewayId) || { gatewayId: p.gatewayId, gatewayName: p.gatewayName });
         const online = known.find((g) => g.isOnline === 1);
         const g = online || known[0];
